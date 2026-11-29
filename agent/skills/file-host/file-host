@@ -137,7 +137,9 @@ do_start() {
   ready_by=$(deadline "$READY_BUDGET")
   until expired "$ready_by"; do
     kill -0 "$pid" 2>/dev/null || abandon "$pid" "file-host exited during startup; see $LOG"
-    if curl -m 2 -fsS -o /dev/null "http://localhost:$PORT" 2>/dev/null; then
+    # Any HTTP status means the server is up; only a refused or timed-out connection is not.
+    code=$(curl -m 2 -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT" 2>/dev/null || true)
+    if [ -n "$code" ] && [ "$code" != "000" ]; then
       echo '{"status":"started"}'; return 0
     fi
     sleep 0.5
