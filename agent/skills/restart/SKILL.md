@@ -9,6 +9,10 @@ Read `/run/vestad-env` so the values are in your context (Read tool, not bash).
 
 Run `~/agent/skills/restart/start-daemons.sh`. It brings up every daemon this container runs and is safe to re-run: it starts only what is down. Then check User State in MEMORY.md and reach out on their preferred channel. Match the moment: new day → warm; mid-convo restart → brief; crash → mention it; middle of the night → wait.
 
+## Host restart or this container alone
+
+When the reason reads "the system service restarted", check whose restart it was before reading your own logs: `curl -sk "https://$BOX_HOST:$VESTAD_PORT/gateway/logs?tail=200" -H "X-Agent-Token: $AGENT_TOKEN"`. `shutdown signal received, stopping all agents before exit` followed by `stopping for vestad shutdown` for every agent means vestad itself was restarted on the host, so every box on it bounced together: nothing to fix inside, count it and move on. Any other `stopping for ... agent=<name>` line names the reason for this container alone.
+
 ## Daemons
 
 The daemons this container runs live in `~/agent/skills/restart/daemons.sh`, one line per daemon. `start-daemons.sh` reads that file and runs every line, so the file is the one source of truth. Never retype these lines from memory, and never hand-start a daemon that belongs in the file.
