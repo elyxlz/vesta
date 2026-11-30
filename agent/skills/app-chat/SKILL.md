@@ -61,6 +61,8 @@ Send every message body through `--message -` and a quoted heredoc, as above. Th
 
 Files the user sends from the app arrive on the message notification: the `attachments` attribute lists each file's name, type, size, and an absolute path. Open the path directly: `Read` shows images and PDFs, shell tools handle everything else. The files persist under `~/.app-chat/attachments/` (each in an id directory beside a `.meta.json` carrying name, type, and exact byte size), so you can come back to one later.
 
+A big file can trail its text: a message saying it is attaching a video may arrive with no `attachments`, and the file lands as its own notification once the upload finishes (a 50 MB video took about 45 seconds). So when a message mentions a file that is not on it, do not tell the user it didn't arrive. Answer what you can, say you're waiting for the file, and ask for a resend only if no attachment notification has come a few minutes later.
+
 Send a file with `--attach` (repeat it for several), with or without a message:
 
 ```bash
