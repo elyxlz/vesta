@@ -1,9 +1,11 @@
 //! Which agents to tell about the user's device context, and once per change. An agent hears about
 //! a device zone that is neither its own zone nor the last zone it was told, and about a device
-//! position whose macro place differs from the last place it was told (or that moved far enough
-//! with no place to compare). One memory per agent, nothing per device: two devices arriving in the
-//! same zone are one fact, and the agent's own zone is read live on every report, so it decides
-//! what to do and is nudged again only when something changes. The registry stores the facts; this
+//! position whose macro place differs from the last place it was told for that device (or that
+//! moved far enough with no place to compare). The zone memory is one per agent, nothing per
+//! device: two devices arriving in the same zone are one fact, and the agent's own zone is read
+//! live on every report, so it decides what to do and is nudged again only when something changes.
+//! The position memory is per device: a position is a fact about one device, so two devices that
+//! sit in different places are not a move. The registry stores the facts; this
 //! module only decides who hears about a change, over in-memory state, so a vestad restart re-tells
 //! at most once.
 
@@ -24,12 +26,12 @@ const LOCATION_NOTIFY_MIN_KM: f64 = 25.0;
 
 const EARTH_RADIUS_KM: f64 = 6371.0;
 
-/// What one agent was last told: the device zone, and the place (or point) of the last position.
+/// What one agent was last told: the device zone, and per device the place (when it had one) and
+/// the point of the last position told.
 #[derive(Debug, Default)]
 struct Told {
     zone: Option<String>,
-    place: Option<String>,
-    point: Option<(f64, f64)>,
+    positions: HashMap<String, (Option<String>, (f64, f64))>,
 }
 
 /// One agent to notify that a device is in `device_zone` while the agent runs on `agent_zone`.
@@ -65,10 +67,10 @@ impl UserContext {
             .collect()
     }
 
-    /// The agents to tell that a device is at `position`: the macro place differs from the last one
-    /// told, or, when either side has no place, the point moved at least `LOCATION_NOTIFY_MIN_KM`
-    /// from the last told point. The ones returned are marked told.
-    pub(crate) fn location_changes(&self, position: &DevicePosition, agent_zones: &AgentZones) -> Vec<String> {
+    /// The agents to tell that `device_id` is at `position`: the macro place differs from the last
+    /// one told for that device, or, when either side has no place, the point moved at least
+    /// `LOCATION_NOTIFY_MIN_KM` from its last told point. The ones returned are marked told.
+    pub(crate) fn location_changes(&self, device_id: &str, position: &DevicePosition, agent_zones: &AgentZones) -> Vec<String> {
         let mut told = self.told.lock().expect("user context mutex");
         let place = position.place.as_ref().and_then(DevicePlace::macro_label);
         let point = (position.latitude, position.longitude);
@@ -76,14 +78,13 @@ impl UserContext {
             .keys()
             .filter(|agent| {
                 let entry = told.entry((*agent).clone()).or_default();
-                let moved = match (&place, &entry.place, entry.point) {
-                    (Some(now), Some(before), _) => now != before,
-                    (_, _, Some(before)) => distance_km(point, before) >= LOCATION_NOTIFY_MIN_KM,
-                    (_, _, None) => true,
+                let moved = match (&place, entry.positions.get(device_id)) {
+                    (Some(now), Some((Some(before), _))) => now != before,
+                    (_, Some((_, before))) => distance_km(point, *before) >= LOCATION_NOTIFY_MIN_KM,
+                    (_, None) => true,
                 };
                 if moved {
-                    entry.place.clone_from(&place);
-                    entry.point = Some(point);
+                    entry.positions.insert(device_id.to_string(), (place.clone(), point));
                 }
                 moved
             })
@@ -94,9 +95,10 @@ impl UserContext {
     /// Who to tell about a report, gated by presence. A store-only report (an unfocused frame or a
     /// resync replay) records the device facts but is news to no agent, so both lists are empty and
     /// nothing is marked told. Otherwise: the agents a new zone is news to, and the agents a new
-    /// position is news to. The returned agents are marked told.
+    /// position of `device_id` is news to. The returned agents are marked told.
     pub(crate) fn recipients(
         &self,
+        device_id: &str,
         context: &DeviceContext,
         presence: UserPresence,
         agent_zones: &AgentZones,
@@ -109,7 +111,7 @@ impl UserContext {
             None => Vec::new(),
         };
         let location = match &context.position {
-            Some(PositionReport::At(position)) => self.location_changes(position, agent_zones),
+            Some(PositionReport::At(position)) => self.location_changes(device_id, position, agent_zones),
             _ => Vec::new(),
         };
         (timezone, location)
@@ -134,7 +136,7 @@ pub(crate) async fn report_device_context(state: &SharedState, device_id: &str, 
     let device = state.device_registry.report_context(device_id, context.clone(), now)?;
     // Serving agents with a reported zone: the ones vestad holds a current picture of.
     let agent_zones = state.agent_status_cache.serving_timezones();
-    let (timezone_changes, location_changes) = state.user_context.recipients(&context, presence, &agent_zones);
+    let (timezone_changes, location_changes) = state.user_context.recipients(device_id, &context, presence, &agent_zones);
     if let Some(zone) = &context.timezone {
         for change in timezone_changes {
             deliver(state, &change.agent, &user_timezone(&device, zone, &change.agent_zone)).await;
@@ -283,18 +285,32 @@ mod tests {
     fn a_first_position_is_told_then_only_a_new_place() {
         let context = UserContext::default();
         let fleet = zones(&[("scout", "Europe/London")]);
-        assert_eq!(context.location_changes(&at(51.5, -0.12, Some("London")), &fleet), ["scout"]);
-        assert!(context.location_changes(&at(51.51, -0.13, Some("London")), &fleet).is_empty(), "same city");
-        assert_eq!(context.location_changes(&at(35.68, 139.65, Some("Tokyo")), &fleet), ["scout"]);
+        assert_eq!(context.location_changes("phone", &at(51.5, -0.12, Some("London")), &fleet), ["scout"]);
+        assert!(context.location_changes("phone", &at(51.51, -0.13, Some("London")), &fleet).is_empty(), "same city");
+        assert_eq!(context.location_changes("phone", &at(35.68, 139.65, Some("Tokyo")), &fleet), ["scout"]);
     }
 
     #[test]
     fn without_a_place_distance_decides() {
         let context = UserContext::default();
         let fleet = zones(&[("scout", "Europe/London")]);
-        assert_eq!(context.location_changes(&at(51.5, -0.12, None), &fleet), ["scout"]);
-        assert!(context.location_changes(&at(51.6, -0.12, None), &fleet).is_empty(), "11 km is a walk");
-        assert_eq!(context.location_changes(&at(52.0, -0.12, None), &fleet), ["scout"], "56 km is a trip");
+        assert_eq!(context.location_changes("phone", &at(51.5, -0.12, None), &fleet), ["scout"]);
+        assert!(context.location_changes("phone", &at(51.6, -0.12, None), &fleet).is_empty(), "11 km is a walk");
+        assert_eq!(context.location_changes("phone", &at(52.0, -0.12, None), &fleet), ["scout"], "56 km is a trip");
+    }
+
+    #[test]
+    fn two_devices_in_different_places_are_each_told_once() {
+        let context = UserContext::default();
+        let fleet = zones(&[("scout", "Europe/London")]);
+        let phone = at(51.5, -0.12, Some("London"));
+        let desktop = at(35.68, 139.65, None);
+        assert_eq!(context.location_changes("phone", &phone, &fleet), ["scout"], "a first fix is news");
+        assert_eq!(context.location_changes("desktop", &desktop, &fleet), ["scout"], "from either device");
+        // Neither moved: each is compared with its own last told position, not with the other's.
+        assert!(context.location_changes("phone", &phone, &fleet).is_empty(), "the phone did not move");
+        assert!(context.location_changes("desktop", &desktop, &fleet).is_empty(), "the desktop did not move");
+        assert_eq!(context.location_changes("desktop", &at(52.0, 13.40, None), &fleet), ["scout"], "a real move by one device is news");
     }
 
     #[test]
@@ -306,11 +322,11 @@ mod tests {
             position: Some(PositionReport::At(at(35.6762, 139.6503, Some("Tokyo")))),
         };
         // An unfocused frame or a resync replay: store the facts, tell no one, mark nothing told.
-        let (zones_told, places_told) = context.recipients(&report, UserPresence::StoreOnly, &fleet);
+        let (zones_told, places_told) = context.recipients("phone", &report, UserPresence::StoreOnly, &fleet);
         assert!(zones_told.is_empty() && places_told.is_empty(), "store-only tells no one");
         // The same facts from a present device are news to the agent, once, on both channels: since
         // store-only marked nothing told, the zone and the place both still count as a change.
-        let (zones_told, places_told) = context.recipients(&report, UserPresence::AtDevice, &fleet);
+        let (zones_told, places_told) = context.recipients("phone", &report, UserPresence::AtDevice, &fleet);
         assert_eq!(zones_told, vec![TimezoneChange { agent: "scout".into(), agent_zone: "Europe/London".into() }]);
         assert_eq!(places_told, ["scout"]);
     }
