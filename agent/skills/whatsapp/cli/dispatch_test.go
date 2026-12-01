@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // TestLookupCommandAliases pins the short-alias-to-canonical resolution the command
 // registry performs.
@@ -121,6 +124,27 @@ func TestCommandPositionals(t *testing.T) {
 				t.Errorf("command %q positionals = %v, want %v", cmd.name, cmd.positionals, want)
 				break
 			}
+		}
+	}
+}
+
+// A bare `-` is the stdin body, so `send <to> -` must reach the client as `--message -` for the
+// heredoc to be read; only a real flag ends the positionals.
+func TestRewritePositionals(t *testing.T) {
+	send, _ := lookupCommand("send")
+	cases := []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"+15550000000", "hi"}, []string{"--to", "+15550000000", "--message", "hi"}},
+		{[]string{"+15550000000", "-"}, []string{"--to", "+15550000000", "--message", "-"}},
+		{[]string{"+15550000000", "-", "--longform"}, []string{"--to", "+15550000000", "--message", "-", "--longform"}},
+		{[]string{"+15550000000", "--message", "-"}, []string{"--to", "+15550000000", "--message", "-"}},
+		{[]string{"--to", "+15550000000", "hi"}, []string{"--to", "+15550000000", "hi"}},
+	}
+	for _, c := range cases {
+		if got := rewritePositionals(send, c.args); !slices.Equal(got, c.want) {
+			t.Errorf("rewritePositionals(%q) = %q, want %q", c.args, got, c.want)
 		}
 	}
 }

@@ -69,6 +69,18 @@ func commandSignature(cmd command) string {
 	return sig.String()
 }
 
+// rewritePositionals turns a command's leading positional args into their flags, stopping at the
+// first flag. A bare `-` is a positional value (the stdin body), not a flag.
+func rewritePositionals(cmd command, args []string) []string {
+	var injected []string
+	i := 0
+	for i < len(args) && i < len(cmd.positionals) && (args[i] == "-" || !strings.HasPrefix(args[i], "-")) {
+		injected = append(injected, "--"+cmd.positionals[i], args[i])
+		i++
+	}
+	return append(injected, args[i:]...)
+}
+
 func resolveDir(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -107,20 +119,7 @@ func main() {
 	// positional args into flags, both driven by the command registry.
 	if cmd, ok := lookupCommand(command); ok {
 		command = cmd.name
-		remaining := os.Args[1:]
-		var positionals []string
-		i := 0
-		for i < len(remaining) && i < len(cmd.positionals) && !strings.HasPrefix(remaining[i], "-") {
-			positionals = append(positionals, remaining[i])
-			i++
-		}
-		if len(positionals) > 0 {
-			var injected []string
-			for j, val := range positionals {
-				injected = append(injected, "--"+cmd.positionals[j], val)
-			}
-			os.Args = append([]string{os.Args[0]}, append(injected, remaining[i:]...)...)
-		}
+		os.Args = append([]string{os.Args[0]}, rewritePositionals(cmd, os.Args[1:])...)
 	}
 
 	switch command {
