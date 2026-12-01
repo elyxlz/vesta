@@ -179,7 +179,9 @@ PATTERNS = [
     # itself: a quantified name-prefix here backtracks quadratically inside base64 runs and hangs
     # the scan on large events. Value guard: >=16 token chars with at least one digit keeps prose
     # ("the key = a good one") and identifier assignments (PRIMARY_KEY=account_number) out.
-    r"(?:key|token|secret|passw(?:or)?d)\\?[\"']?[ ]*\\?[:=]+[ ]*\\?[\"']?(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{16,}",
+    # The value class carries the dot like the Bearer rule below: a dotted key (32 hex, a dot, a
+    # 16-char secret) is one hit, where a match stopping at the dot would show the secret's tail.
+    r"(?:key|token|secret|passw(?:or)?d)\\?[\"']?[ ]*\\?[:=]+[ ]*\\?[\"']?(?=[A-Za-z0-9_\-.]*\d)[A-Za-z0-9_\-.]{16,}",
     # `Authorization: Bearer <tok>`: the secret is named by the SCHEME, not by a key name.
     r"Bearer[ ]+(?=[A-Za-z0-9_\-.]*\d)[A-Za-z0-9_\-.]{16,}",
     # Apple app-specific password pasted BARE. Every rule above needs a label, prefix or URL around
@@ -196,7 +198,8 @@ PATTERNS = [
     # short literal ([?&] / the /api/ segment itself) rather than a quantified URL prefix, which
     # would rescan the rest of the text from every scheme occurrence and hang the scan on large
     # events. The digit lookahead keeps camelCase docs URLs (/api/RTCPeerConnectionIceEvent) out.
-    r"[?&](?:auth|sig|signature)=[A-Za-z0-9_\-]{16,}",
+    # The query values carry the dot too, for the same reason as the named rule above.
+    r"[?&](?:auth|sig|signature)=[A-Za-z0-9_\-.]{16,}",
     r"/api/(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{25,}",
     # A magic sign-in link carries its token as a bare path segment or fragment; the digit lookahead
     # keeps a docs anchor (magic-link#configure-magic-link) out.
