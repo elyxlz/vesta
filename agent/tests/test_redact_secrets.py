@@ -574,6 +574,23 @@ def test_scan_catches_named_urlborne_and_bearer_secrets(event_bus, db_conn, text
     assert "[REDACTED]" in matches[0][1]
 
 
+# A dotted value (a 32-hex id, a dot, a 16-char secret) is one secret. Matched up to its dot, the
+# scan snippet shows the secret half in plain text and --scrub leaves it in the row.
+@pytest.mark.parametrize(
+    "text, tail",
+    [
+        ('{"key": "0123456789abcdef0123456789abcdef.AbCdEf0123456789"}', "AbCdEf0123456789"),
+        ("https://cdn.example.com/file?auth=AbCdEf0123456789ijkl.0123456789abcdef", "0123456789abcdef"),
+    ],
+)
+def test_dotted_key_values_are_masked_whole(text, tail):
+    snippets = redact.find_matches(text)
+
+    assert len(snippets) == 1
+    assert tail not in snippets[0]
+    assert tail not in redact._redact_text(text)
+
+
 @pytest.mark.parametrize(
     "text",
     [
