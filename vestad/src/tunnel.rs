@@ -300,50 +300,6 @@ fn get_zone_domain(env: &CloudflareCreds) -> Result<String, String> {
         .ok_or_else(|| "failed to get domain name from zone".to_string())
 }
 
-fn delete_tunnel_if_exists(env: &CloudflareCreds, tunnel_name: &str) {
-    let list_url = format!(
-        "{}/accounts/{}/cfd_tunnel?name={}",
-        CF_API_BASE, env.account_id, tunnel_name
-    );
-    let Ok(resp) = cf_request("GET", &list_url, &env.api_token, None) else {
-        return;
-    };
-    if let Some(tunnels) = resp["result"].as_array() {
-        for tunnel in tunnels {
-            if tunnel["deleted_at"].is_null() {
-                if let Some(id) = tunnel["id"].as_str() {
-                    let del_url = format!(
-                        "{}/accounts/{}/cfd_tunnel/{}",
-                        CF_API_BASE, env.account_id, id
-                    );
-                    tracing::info!(tunnel_id = %id, "deleting stale tunnel");
-                    cf_request("DELETE", &del_url, &env.api_token, None).ok();
-                }
-            }
-        }
-    }
-}
-
-fn delete_dns_record_if_exists(env: &CloudflareCreds, domain: &str, subdomain: &str) {
-    let fqdn = format!("{subdomain}.{domain}");
-    let list_url = format!(
-        "{}/zones/{}/dns_records?type=CNAME&name={}",
-        CF_API_BASE, env.zone_id, fqdn
-    );
-    let Ok(resp) = cf_request("GET", &list_url, &env.api_token, None) else {
-        return;
-    };
-    if let Some(records) = resp["result"].as_array() {
-        for record in records {
-            if let Some(id) = record["id"].as_str() {
-                let del_url = format!("{}/zones/{}/dns_records/{}", CF_API_BASE, env.zone_id, id);
-                tracing::info!(record_id = %id, "deleting stale DNS record");
-                cf_request("DELETE", &del_url, &env.api_token, None).ok();
-            }
-        }
-    }
-}
-
 fn tunnel_config_path(config_dir: &Path) -> PathBuf {
     config_dir.join("tunnel.json")
 }
@@ -1090,9 +1046,6 @@ fn create_named_tunnel(
     let tunnel_name = format!("vesta-{subdomain}");
 
     tracing::info!(tunnel = %tunnel_name, "creating tunnel");
-    delete_tunnel_if_exists(env, &tunnel_name);
-    delete_dns_record_if_exists(env, domain, subdomain);
-
     let config = create_tunnel_records(
         &mut |method, url, body| cf_request(method, url, &env.api_token, body),
         env,
@@ -1114,9 +1067,10 @@ fn create_named_tunnel(
 type CfCall<'a> =
     dyn FnMut(&str, &str, Option<serde_json::Value>) -> Result<serde_json::Value, String> + 'a;
 
-/// Create the tunnel, fetch its token, point a DNS record at it, then `persist` the config. A
-/// failed step deletes what the earlier steps created, so a failed run leaves no tunnel or record
-/// behind to block a re-run under the same subdomain.
+/// Clear a tunnel an earlier setup left under this name, create the tunnel, fetch its token,
+/// point the DNS record at it, then `persist` the config. A tunnel that cannot be cleared stops
+/// the run before anything changes. A later failed step deletes what this run created, and never
+/// the DNS record an earlier setup made: that record keeps the hostname alive for the next run.
 fn create_tunnel_records(
     cf: &mut CfCall<'_>,
     env: &CloudflareCreds,
@@ -1129,6 +1083,7 @@ fn create_tunnel_records(
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(tunnel_secret.as_bytes())
     };
+    clear_named_tunnels(cf, env, &format!("vesta-{subdomain}"))?;
     let resp = cf(
         "POST",
         &format!("{CF_API_BASE}/accounts/{}/cfd_tunnel", env.account_id),
@@ -1154,7 +1109,33 @@ fn create_tunnel_records(
     routed
 }
 
-/// The steps after the tunnel exists; on a failed `persist` it deletes the DNS record it created.
+/// Delete every live tunnel named `tunnel_name` (Cloudflare refuses a second one under a name).
+fn clear_named_tunnels(
+    cf: &mut CfCall<'_>,
+    env: &CloudflareCreds,
+    tunnel_name: &str,
+) -> Result<(), String> {
+    let list_url = format!(
+        "{CF_API_BASE}/accounts/{}/cfd_tunnel?name={tunnel_name}&is_deleted=false",
+        env.account_id
+    );
+    let listed = cf("GET", &list_url, None)?;
+    for id in listed["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tunnel| tunnel["id"].as_str())
+    {
+        tracing::info!(tunnel_id = %id, "deleting stale tunnel");
+        let tunnel_url = format!("{CF_API_BASE}/accounts/{}/cfd_tunnel/{id}", env.account_id);
+        cf("DELETE", &tunnel_url, None)?;
+    }
+    Ok(())
+}
+
+/// The steps after the tunnel exists. A hostname that already has a CNAME gets that record
+/// pointed at the new tunnel in one call, so the name never goes missing; on a failed `persist`
+/// only a record this run created is deleted.
 fn route_tunnel(
     cf: &mut CfCall<'_>,
     env: &CloudflareCreds,
@@ -1173,17 +1154,31 @@ fn route_tunnel(
         .to_string();
 
     let hostname = format!("{subdomain}.{domain}");
-    tracing::info!(hostname = %hostname, tunnel_id = %tunnel_id, "creating DNS record");
-    let dns_resp = cf(
-        "POST",
-        &format!("{CF_API_BASE}/zones/{}/dns_records", env.zone_id),
-        Some(serde_json::json!({
-            "type": "CNAME",
-            "name": subdomain,
-            "content": format!("{tunnel_id}.cfargotunnel.com"),
-            "proxied": true,
-        })),
-    )?;
+    let zone_dns_url = format!("{CF_API_BASE}/zones/{}/dns_records", env.zone_id);
+    let existing_record = cf(
+        "GET",
+        &format!("{zone_dns_url}?type=CNAME&name={hostname}"),
+        None,
+    )?["result"][0]["id"]
+        .as_str()
+        .map(ToString::to_string);
+    let record = serde_json::json!({
+        "type": "CNAME",
+        "name": subdomain,
+        "content": format!("{tunnel_id}.cfargotunnel.com"),
+        "proxied": true,
+    });
+    let dns_resp = if let Some(existing_id) = &existing_record {
+        tracing::info!(hostname = %hostname, tunnel_id = %tunnel_id, "pointing the DNS record at the tunnel");
+        cf(
+            "PUT",
+            &format!("{zone_dns_url}/{existing_id}"),
+            Some(record),
+        )?
+    } else {
+        tracing::info!(hostname = %hostname, tunnel_id = %tunnel_id, "creating DNS record");
+        cf("POST", &zone_dns_url, Some(record))?
+    };
     let config = TunnelConfig {
         tunnel_id: tunnel_id.to_string(),
         tunnel_token,
@@ -1192,7 +1187,7 @@ fn route_tunnel(
     };
 
     if let Err(error) = persist(&config) {
-        if let Some(record_id) = &config.dns_record_id {
+        if let (None, Some(record_id)) = (&existing_record, &config.dns_record_id) {
             let record_url = format!(
                 "{CF_API_BASE}/zones/{}/dns_records/{record_id}",
                 env.zone_id
@@ -1713,7 +1708,8 @@ fn should_attempt_repair(reported: Option<bool>, has_creds: bool, repaired_since
 /// Recreate the saved tunnel from scratch (same subdomain, fresh tunnel + token +
 /// DNS record) after a run that never registered. During a network outage the
 /// API call fails fast and changes nothing; with a live network and a revoked or
-/// deleted tunnel this restores it. Never deletes the saved config on failure.
+/// deleted tunnel this restores it. Never deletes the saved config or the
+/// hostname's DNS record on failure.
 /// Returns true only on a successful recreate, so the caller can latch and stop
 /// repairing until a run registers again.
 async fn repair_tunnel(config_dir: &Path) -> bool {
@@ -1830,11 +1826,23 @@ mod tests {
     fn cf_step(method: &str, url: &str) -> &'static str {
         match method {
             "DELETE" if url.contains("/dns_records/") => "delete record",
+            "DELETE" if url.ends_with("/tunnel-0") => "delete old tunnel",
             "DELETE" => "delete tunnel",
+            "GET" if url.contains("cfd_tunnel?name=") => "list tunnels",
+            "GET" if url.contains("dns_records?") => "list records",
             "GET" => "token",
+            "PUT" => "repoint record",
             _ if url.ends_with("/dns_records") => "dns",
             _ => "create",
         }
+    }
+
+    /// What the fake Cloudflare already holds under the subdomain: nothing, or the tunnel and
+    /// record of an earlier setup (`tunnel-0`, `record-0`).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Existing {
+        Nothing,
+        TunnelAndRecord,
     }
 
     /// Run the create sequence against a fake Cloudflare that fails at `fail_at` (a step name or
@@ -1842,8 +1850,16 @@ mod tests {
     fn create_with_failure(
         fail_at: Option<&str>,
     ) -> (Result<TunnelConfig, String>, Vec<&'static str>) {
+        setup_over(Existing::Nothing, fail_at)
+    }
+
+    fn setup_over(
+        existing: Existing,
+        fail_at: Option<&str>,
+    ) -> (Result<TunnelConfig, String>, Vec<&'static str>) {
         let env = fake_env();
         let mut steps = Vec::new();
+        let held = existing == Existing::TunnelAndRecord;
         let result = create_tunnel_records(
             &mut |method, url, _body| {
                 let step = cf_step(method, url);
@@ -1852,9 +1868,15 @@ mod tests {
                     return Err(format!("{step} refused"));
                 }
                 Ok(match step {
+                    "list tunnels" if held => {
+                        serde_json::json!({"result": [{"id": "tunnel-0", "deleted_at": null}]})
+                    }
+                    "list records" if held => serde_json::json!({"result": [{"id": "record-0"}]}),
+                    "list tunnels" | "list records" => serde_json::json!({"result": []}),
                     "create" => serde_json::json!({"result": {"id": "tunnel-1"}}),
                     "token" => serde_json::json!({"result": "tunnel-token"}),
                     "dns" => serde_json::json!({"result": {"id": "record-1"}}),
+                    "repoint record" => serde_json::json!({"result": {"id": "record-0"}}),
                     _ => serde_json::json!({"result": null}),
                 })
             },
@@ -1872,12 +1894,44 @@ mod tests {
     #[test]
     fn a_failed_tunnel_setup_deletes_what_it_created() {
         for (fail_at, expected) in [
-            ("create", vec!["create"]),
-            ("token", vec!["create", "token", "delete tunnel"]),
-            ("dns", vec!["create", "token", "dns", "delete tunnel"]),
+            ("list tunnels", vec!["list tunnels"]),
+            ("create", vec!["list tunnels", "create"]),
+            (
+                "token",
+                vec!["list tunnels", "create", "token", "delete tunnel"],
+            ),
+            (
+                "list records",
+                vec![
+                    "list tunnels",
+                    "create",
+                    "token",
+                    "list records",
+                    "delete tunnel",
+                ],
+            ),
+            (
+                "dns",
+                vec![
+                    "list tunnels",
+                    "create",
+                    "token",
+                    "list records",
+                    "dns",
+                    "delete tunnel",
+                ],
+            ),
             (
                 "persist",
-                vec!["create", "token", "dns", "delete record", "delete tunnel"],
+                vec![
+                    "list tunnels",
+                    "create",
+                    "token",
+                    "list records",
+                    "dns",
+                    "delete record",
+                    "delete tunnel",
+                ],
             ),
         ] {
             let (result, steps) = create_with_failure(Some(fail_at));
@@ -1893,7 +1947,64 @@ mod tests {
         let config = result.expect("setup succeeds");
         assert_eq!(config.hostname, "otter.example.com");
         assert_eq!(config.dns_record_id.as_deref(), Some("record-1"));
-        assert_eq!(steps, ["create", "token", "dns"]);
+        assert_eq!(
+            steps,
+            ["list tunnels", "create", "token", "list records", "dns"]
+        );
+    }
+
+    #[test]
+    fn a_recreate_repoints_the_existing_record_and_never_deletes_it() {
+        let (result, steps) = setup_over(Existing::TunnelAndRecord, None);
+        let config = result.expect("recreate succeeds");
+        assert_eq!(config.tunnel_id, "tunnel-1");
+        assert_eq!(config.dns_record_id.as_deref(), Some("record-0"));
+        assert_eq!(
+            steps,
+            [
+                "list tunnels",
+                "delete old tunnel",
+                "create",
+                "token",
+                "list records",
+                "repoint record",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_recreate_leaves_the_existing_record_in_place() {
+        for fail_at in [
+            "list tunnels",
+            "delete old tunnel",
+            "create",
+            "token",
+            "list records",
+            "repoint record",
+            "persist",
+        ] {
+            let (result, steps) = setup_over(Existing::TunnelAndRecord, Some(fail_at));
+            assert!(result.is_err(), "{fail_at}");
+            assert!(!steps.contains(&"delete record"), "{fail_at}: {steps:?}");
+        }
+    }
+
+    #[test]
+    fn a_recreate_stops_before_any_change_when_the_old_tunnel_cannot_be_cleared() {
+        for (fail_at, expected) in [
+            ("list tunnels", vec!["list tunnels"]),
+            (
+                "delete old tunnel",
+                vec!["list tunnels", "delete old tunnel"],
+            ),
+        ] {
+            let (result, steps) = setup_over(Existing::TunnelAndRecord, Some(fail_at));
+            assert_eq!(
+                result.err().unwrap_or_default(),
+                format!("{fail_at} refused")
+            );
+            assert_eq!(steps, expected, "{fail_at}");
+        }
     }
 
     #[test]
@@ -1901,6 +2012,7 @@ mod tests {
         let env = fake_env();
         let error = create_tunnel_records(
             &mut |method, url, _body| match cf_step(method, url) {
+                "list tunnels" => Ok(serde_json::json!({"result": []})),
                 "create" => Ok(serde_json::json!({"result": {"id": "tunnel-1"}})),
                 step => Err(format!("{step} refused")),
             },
