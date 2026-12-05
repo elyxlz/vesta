@@ -63,7 +63,9 @@ About 496 `circle[data-seat-row]` elements (wait until more than 300 have render
   `O` other/held. Only `A` is free.
 
 ```python
-circles = js("JSON.stringify([...document.querySelectorAll('circle[data-seat-row]')].map(e=>[e.dataset.seatRow,e.dataset.seatSeat,e.dataset.status]))")
+circles = js(
+    "JSON.stringify([...document.querySelectorAll('circle[data-seat-row]')].map(e=>[e.dataset.seatRow,e.dataset.seatSeat,e.dataset.status]))"
+)
 ```
 
 ## Signing in
