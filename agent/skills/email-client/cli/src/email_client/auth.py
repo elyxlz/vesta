@@ -148,9 +148,9 @@ def auth_loopback_oauth(provider: str, profile: dict, user: str) -> dict:
 
     try:
         # Spin until the handler captures something or the user
-        # interrupts. 10 minute hard cap so a forgotten flow doesn't
-        # hang forever.
-        deadline = time.time() + 600
+        # interrupts. 30 minute hard cap, matching a browser handover's
+        # default lifetime, so a forgotten flow doesn't hang forever.
+        deadline = time.time() + 1800
         while _RedirectHandler.captured is None and time.time() < deadline:
             time.sleep(0.2)
     finally:
