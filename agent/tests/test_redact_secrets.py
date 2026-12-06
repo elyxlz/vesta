@@ -59,6 +59,20 @@ def test_scan_reports_every_match_in_an_event(event_bus, db_conn):
     assert all("AKIA" not in snippet and "xoxb-1234" not in snippet for _, snippet in matches)
 
 
+def test_snippet_never_leaks_a_fragment_of_a_neighbouring_secret():
+    """A context window cut through an adjacent secret leaves a fragment the patterns no longer
+    match; it must still be masked, judged against the full text."""
+    first = "github_pat_11ABCDEFGHIJKLMNOPQRSTUV_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012"
+    second = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+    snippets = redact.find_matches(f"token A: {first}  token B: {second} end")
+
+    assert len(snippets) == 2
+    for snippet in snippets:
+        assert "ABCDEFGHIJKLMNOPQRSTUVWXYZ012" not in snippet
+        assert "abcdefghijklmnopqrstuvwxy" not in snippet
+        assert "token B:" in snippet
+
+
 def test_scrub_redacts_the_secret_in_place_and_keeps_context(event_bus, db_conn):
     event_bus.emit(AssistantEvent(type="assistant", text=f"leaked {SECRET} during backup"))
     ids = sorted({row_id for row_id, _ in redact.scan(db_conn)})

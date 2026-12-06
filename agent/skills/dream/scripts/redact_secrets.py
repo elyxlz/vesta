@@ -340,7 +340,24 @@ def _hit_spans(text: str) -> list[tuple[int, int]]:
 def find_matches(text: str) -> list[str]:
     """Every secret in one string as a masked context snippet. Pure and DB-free, so the DB scan and
     the tests share exactly one detection path."""
-    return [_mask_context(text[max(0, start - CONTEXT_CHARS) : end + CONTEXT_CHARS]) for start, end in _hit_spans(text)]
+    spans = _hit_spans(text)
+    ordered = sorted(spans)
+    snippets = []
+    for start, end in spans:
+        lo, hi = max(0, start - CONTEXT_CHARS), end + CONTEXT_CHARS
+        # Mask every hit overlapping the window against the FULL text first: cutting the window
+        # can slice a neighbouring secret so its fragment no longer matches the pattern and would
+        # print raw (seen with two tokens on one line).
+        parts, pos = [], lo
+        for s, e in ordered:
+            if e <= pos or s >= hi:
+                continue
+            parts.append(text[pos : max(s, pos)])
+            parts.append(REDACTED)
+            pos = min(e, hi)
+        parts.append(text[pos:hi])
+        snippets.append(_mask_context("".join(parts)))
+    return snippets
 
 
 def scan(conn: sqlite3.Connection) -> list[tuple[int, str]]:
