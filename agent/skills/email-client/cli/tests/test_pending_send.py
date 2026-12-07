@@ -398,3 +398,72 @@ def test_a_delayed_send_is_refused_when_no_daemon_can_dispatch_it(tmp_path, monk
         smtp_send.send(smtp_send.SendRequest(to="bob@example.com", subject="Hello", body="Body", account="personal"))
 
     assert pending_send.list_pending(tmp_path) == []
+
+
+def _gmail_oauth_profile():
+    return "gmail", {
+        "smtp_host": "smtp.gmail.com",
+        "smtp_port": 587,
+        "smtp_starttls": True,
+        "auth_strategy": "loopback-oauth",
+        "sent_folder": "[Gmail]/Sent Mail",
+    }
+
+
+def _unreachable_smtp(*_args, **_kwargs):
+    raise OSError(101, "Network is unreachable")
+
+
+def _capture_gmail_api(monkeypatch, calls):
+    def fake_api(_account, method, path, body=None):
+        calls.append((method, path, body))
+        if method == "GET":
+            return {"messages": [{"id": "m1", "threadId": "thread-42"}]}
+        return {"id": "sent-1", "threadId": "thread-42"}
+
+    monkeypatch.setattr(smtp_send, "_gmail_api", fake_api)
+
+
+def test_gmail_oauth_falls_back_to_the_api_when_smtp_is_unreachable(tmp_path, monkeypatch, capsys):
+    import base64
+
+    monkeypatch.setenv("EMAIL_CLIENT_DIR", str(tmp_path))
+    _patch_account(monkeypatch)
+    monkeypatch.setattr(smtp_send, "account_profile", lambda _account: _gmail_oauth_profile())
+    _patch_daemon(monkeypatch, running=True)
+    monkeypatch.setattr(smtp_send, "fetch_original", lambda *_args: _original_message())
+    monkeypatch.setattr(smtp_send, "_mark_answered", lambda *_args: None)
+    monkeypatch.setattr(smtp_send.smtplib, "SMTP", _unreachable_smtp)
+    synced = []
+    monkeypatch.setattr(smtp_send, "_sync_sent_message", lambda *_args: synced.append(True))
+    calls = []
+    _capture_gmail_api(monkeypatch, calls)
+
+    smtp_send.send(
+        smtp_send.SendRequest(to=None, subject=None, reply_to_uid="10", body="Reply", bcc=["hidden@example.com"], account="personal")
+    )
+    queued = pending_send.list_pending(tmp_path)[0]
+    assert smtp_send.dispatch_due(tmp_path, now=queued.send_at) is True
+
+    _metadata, expected = smtp_send._decode_pending_payload(queued.payload)
+    method, path, body = calls[-1]
+    assert (method, path) == ("POST", "/messages/send")
+    assert body["threadId"] == "thread-42"
+    assert base64.urlsafe_b64decode(body["raw"]) == expected.as_bytes()
+    sent = smtp_send.BytesParser(policy=smtp_send.policy.default).parsebytes(base64.urlsafe_b64decode(body["raw"]))
+    assert sent["In-Reply-To"] == "<original@example.com>"
+    assert sent["Bcc"] == "hidden@example.com"
+    assert synced == []
+    assert pending_send.list_pending(tmp_path) == []
+
+
+def test_unreachable_smtp_without_gmail_oauth_fails_without_the_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("EMAIL_CLIENT_DIR", str(tmp_path))
+    _patch_account(monkeypatch)
+    _patch_daemon(monkeypatch, running=True)
+    pending_send.set_delay_seconds(tmp_path, 0)
+    monkeypatch.setattr(smtp_send.smtplib, "SMTP", _unreachable_smtp)
+    monkeypatch.setattr(smtp_send, "_gmail_api", lambda *_args, **_kwargs: pytest.fail("must not use the Gmail API"))
+
+    with pytest.raises(SystemExit, match="Network is unreachable"):
+        smtp_send.send(smtp_send.SendRequest(to="bob@example.com", subject="Hello", body="Body", account="personal"))

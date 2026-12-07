@@ -44,6 +44,12 @@ the user's mail UI. Skip with ``--no-sent-sync``. The Sent (and Drafts)
 folder is resolved from the server's RFC 6154 SPECIAL-USE attribute,
 falling back to the provider profile then a default name.
 
+Gmail API fallback: for an OAuth Gmail account, if the SMTP connection
+itself fails at the network level (egress to the SMTP ports blocked,
+unreachable, timed out), the same MIME message is sent over HTTPS via the
+Gmail API ``users.messages.send`` with the same access token. Gmail files
+an API-sent message in Sent itself, so the IMAP sent-sync is skipped then.
+
 Drafts: pass ``--draft`` to APPEND the composed message to the Drafts
 folder with the ``\\Draft`` flag instead of sending it. Works with
 ``--reply-to-uid`` / ``--forward-uid`` so a threaded reply or forward
@@ -65,6 +71,9 @@ import re as _re
 import smtplib
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -92,6 +101,8 @@ from .imap import (
     resolve_account,
     resolve_special_folder,
 )
+
+_GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
 
 _DRAFT_ONLY_MESSAGE = "draft-only mode (EMAIL_DRAFT_ONLY): sending is disabled. Create a draft instead (--draft / the draft command)."
 
@@ -419,8 +430,79 @@ def _print_dry_run(msg: EmailMessage, req: SendRequest) -> None:
         print("--- DRY RUN: would IMAP APPEND to the Sent folder ---")
 
 
+def _gmail_api_fallback_ok(profile: dict) -> bool:
+    """True for an OAuth Gmail account, whose mail.google.com token also covers the Gmail API."""
+    return profile.get("auth_strategy") == "loopback-oauth" and profile.get("smtp_host") == "smtp.gmail.com"
+
+
+def _gmail_api(acc: str | None, method: str, path: str, body: dict | None = None) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        f"{_GMAIL_API}{path}",
+        data=data,
+        method=method,
+        headers={"Authorization": f"Bearer {get_access_token(acc)}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:500]
+        raise RuntimeError(f"gmail api {method} {path.split('?', 1)[0]} failed: {e.code} {detail}") from e
+    return json.loads(raw) if raw else {}
+
+
+def _gmail_thread_id(acc: str | None, msg: EmailMessage) -> str:
+    """Best-effort Gmail threadId of the message being replied to, or ""."""
+    parent = (msg["In-Reply-To"] or "").strip()
+    if not parent:
+        return ""
+    try:
+        query = urllib.parse.urlencode({"q": f"rfc822msgid:{parent.strip('<>')}", "maxResults": 1, "includeSpamTrash": "true"})
+        found = _gmail_api(acc, "GET", f"/messages?{query}").get("messages") or []
+    except Exception:
+        return ""
+    return found[0].get("threadId", "") if found else ""
+
+
+def _gmail_api_send(acc: str | None, msg: EmailMessage) -> dict:
+    """Send ``msg`` via Gmail API users.messages.send; Gmail honors and strips Bcc itself."""
+    body = {"raw": base64.urlsafe_b64encode(msg.as_bytes()).decode()}
+    thread_id = _gmail_thread_id(acc, msg)
+    if thread_id:
+        body["threadId"] = thread_id
+    return _gmail_api(acc, "POST", "/messages/send", body)
+
+
+class _SmtpUnreachableError(Exception):
+    """The SMTP TCP connection could not be opened, so nothing reached the server."""
+
+
+def _deliver(acc: str | None, profile: dict, user: str, smtp_host: str, smtp_port: int, msg: EmailMessage) -> str:
+    """Deliver ``msg``; returns "smtp", or "gmail-api" when the Gmail API fallback sent it."""
+    try:
+        _smtp_deliver(acc, profile, user, smtp_host, smtp_port, msg)
+    except _SmtpUnreachableError as e:
+        if not _gmail_api_fallback_ok(profile):
+            sys.exit(f"smtp connect to {smtp_host}:{smtp_port} failed: {e}")
+        print(f"warning: smtp unreachable ({e}); sending via Gmail API", file=sys.stderr)
+        try:
+            _gmail_api_send(acc, msg)
+        except (RuntimeError, OSError) as api_error:
+            sys.exit(f"smtp unreachable ({e}) and Gmail API send failed: {api_error}")
+        return "gmail-api"
+    return "smtp"
+
+
 def _smtp_deliver(acc: str | None, profile: dict, user: str, smtp_host: str, smtp_port: int, msg: EmailMessage) -> None:
-    s = smtplib.SMTP(smtp_host, smtp_port)
+    # Only the connect step is classified as unreachable: a failure after the
+    # session opened may have delivered already, so it must not be resent.
+    try:
+        s = smtplib.SMTP(smtp_host, smtp_port, timeout=60)
+    except smtplib.SMTPException:
+        raise
+    except OSError as e:
+        raise _SmtpUnreachableError(str(e)) from e
     s.ehlo()
     if profile.get("smtp_starttls", True):
         s.starttls()
@@ -541,12 +623,13 @@ def send(req: SendRequest) -> None:
         print(json.dumps(queued.public()))
         return
 
-    _smtp_deliver(acc, profile, user, smtp_host, smtp_port, msg)
-    print("OK")
+    via = _deliver(acc, profile, user, smtp_host, smtp_port, msg)
+    print("OK" if via == "smtp" else f"OK (via {via})")
 
     if req.reply_to_uid:
         _mark_answered(acc, req.reply_folder, req.reply_to_uid)
-    if req.sent_sync:
+    # Gmail API sends already land in Sent; an APPEND would duplicate them.
+    if req.sent_sync and via == "smtp":
         _sync_sent(acc, profile, out)
 
 
@@ -585,12 +668,12 @@ def _deliver_pending(queued: pending_send.PendingSend) -> None:
     if not smtp_host:
         raise ValueError(f"account {queued.account!r} has no SMTP host configured")
     try:
-        _smtp_deliver(queued.account, profile, metadata["user"], smtp_host, smtp_port, message)
+        via = _deliver(queued.account, profile, metadata["user"], smtp_host, smtp_port, message)
     except SystemExit as error:
         raise RuntimeError(str(error)) from error
     if metadata["reply_uid"]:
         _mark_answered(queued.account, metadata["reply_folder"], metadata["reply_uid"])
-    if metadata["sent_sync"]:
+    if metadata["sent_sync"] and via == "smtp":
         _sync_sent_message(queued.account, profile, message)
 
 
