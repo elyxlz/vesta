@@ -39,6 +39,8 @@ Self-improvement (retrospective plus validation) is the one phase that never get
 
 Run `~/agent/skills/dream/scripts/reality_check.sh` before the retrospective. **If that file is not there, that is itself the first RED**: the probe that exists to catch silent failures had been silently absent, so restore it (`git -C ~ checkout upstream/agent-upstream -- agent/skills/dream/scripts/reality_check.sh`; if that ref is missing, run `bash ~/agent/core/skills/upstream-sync/scripts/fetch-upstream.sh` first) and run it before continuing. The retrospective reads your own record, so a failure nobody wrote down is invisible to it; the probe reads the running system. Every RED line gets fixed tonight or a one-line write-off in tonight's summary (what it is, why it can wait). Never carry a RED silently.
 
+**A green line with a pile of errors is not a verdict.** When a probe reports N error lines and you are about to call them "transient" or "retried", count that log's failures against its successes first (`grep -c` the failure line vs the success line, both taken from the producer's source). A daemon that fails 825 times and succeeds 5 is dead with a heartbeat, however green its line. (Example: a watcher written off as a provider outage two nights running whose query was too heavy to serve, so it had almost never worked.)
+
 ### 1. Retrospective
 
 Read the last 5-7 files in `~/agent/dreamer/` (sorted by date) to spot recurring patterns: fixes that keep resurfacing, problems marked "resolved" that came back, and improvements that actually stuck. For each fix in the recent summaries, check today's conversation: did that situation come up again? Did it go better? If a fix didn't help or made things worse, revisit it now. If it worked, note it in tonight's summary.
