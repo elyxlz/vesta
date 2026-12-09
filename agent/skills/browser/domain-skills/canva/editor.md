@@ -1,6 +1,11 @@
+---
+name: canva-editor
+description: Canva web editor via an anonymous "can edit" share link: reading text boxes from the DOM, safe text replacement, exact positioning through the Position panel, and moving multi-element blocks.
+---
+
 # Canva editor: editing a shared design's text and layout
 
-Verified 8 Nov 2026 on a design opened from a "can edit" share link (`canva.link/...` redirects to
+Verified on a design opened from a "can edit" share link (`canva.link/...` redirects to
 `https://www.canva.com/design/<id>/<key>/edit`). An edit link opens the editor with NO sign-in, and
 every change autosaves into the owner's design. Download/export (PDF, PNG) and "Make a copy" DO need
 a signed-in account: ask the owner to export (Share > Download > PDF Standard) rather than signing in.
@@ -35,3 +40,15 @@ from the group's), and moving that breaks the layout. Ctrl+Z undoes one step.
 
 ## Verify
 Zoom with Ctrl+= (4 presses ~ 35% -> 100%) and screenshot; re-run the position sweep to check gaps.
+
+## Moving a block of several elements
+Marquee-select by dragging from the grey canvas outside the page (raw CDP mousePressed/mouseMoved/
+mouseReleased; the moves may report IPC timeouts but still land). A multi-selection's Position panel has
+NO Width/X/Y fields, so press the floating "Group" button first, then set Y on the group. Arrow-key nudges
+and per-element clicks after a scroll misfire (clicked headers detach from their rules); avoid them.
+`Add page` sits just under the page, so a "click empty space" there adds a page: deselect with Escape.
+Screenshots can lag the DOM; trust getBoundingClientRect / the Position fields over a fresh capture.
+Typed text inherits the style of the FIRST character of the selection it replaces. Replacing "Label body..." in one
+selection turns the body bold + label colour; replace label and body as SEPARATE selections, each inside its own span.
+Fix after the fact: select the body range, Ctrl+B to toggle weight, and pick the body colour from the toolbar's
+"Text colour" panel (selection survives the panel click; re-enter edit mode before the next paragraph).
