@@ -83,6 +83,7 @@ The default voice is the user's own. Mine exemplars from the genre being written
 - `python3 ~/agent/skills/writing/gptzero.py <file.md>`: AI-likelihood JSON, per sentence and overall. Academic tier.
 - `python3 ~/agent/skills/writing/papers.py search|get|refs|cited-by|similar|pdf`: OpenAlex search and PDF fetch for corpora and citation checks. Academic tier.
 - `python3 ~/agent/skills/writing/dictionary.py syn|alt|ban-replace`: word-level swaps that leave sentence structure alone. Any tier.
+- `uv run --with python-docx python3 ~/agent/skills/writing/docx_replace.py IN.docx OUT.docx edits.json [--straight-to-curly]`: edit the user's own .docx in place of hand-rolled python-docx. Quote-insensitive matching, each edit must hit exactly once, and it refuses to save if any image would be lost (assigning `run.text` on an image-holding run deletes the image).
 
 ## Notes
 
