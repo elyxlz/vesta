@@ -37,7 +37,7 @@ reminders delete <id>
 - `update` rewrites a reminder in place, under the same id: `--message` for the text, `--tz <zone>` or `--unpin-tz` for a recurring schedule's zone. `--tz` keeps the wall-clock time and reads it in the new zone, `--unpin-tz` drops the pin so the schedule follows the agent's own timezone, and both recompute the next fire and reach the running daemon on its next sync. A one-shot is a fixed instant with no zone to move: use snooze. The rest of a recurring schedule (its time, its days, its fuzz) changes only by delete plus recreate, which changes the id, so fix everything that referenced the old one.
 - `get <id> --field <name>` prints just that field (repeat `--field` for several, tab-separated). Valid fields: id, message, schedule, next_run, created_at, status, deleted_at, metadata_path, metadata_content.
 - `delete` is a soft delete: the reminder is kept, it never fires again, and it drops off `reminders list`. There is no undelete: `snooze` and `update` refuse a deleted id. `reminders list --show-deleted` brings it back, marked `[deleted]`, so a past id still resolves.
-- `list` prints a compact table of the first 50; `--json`/`--json-pretty` list all unless `--limit` is given.
+- `list` prints a compact table of the first 50; `--json`/`--json-pretty` list all unless `--limit` is given. The table cuts long messages with `...`: never feed a message from it back into `update --message` (that saves the cut text and loses the rest); read the full text with `reminders get <id>` or `--json`.
 
 ## When a reminder needs more than a sentence: staged files
 
