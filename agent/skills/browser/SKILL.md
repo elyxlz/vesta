@@ -97,7 +97,7 @@ Open the page first and read it: ask for a handover only when the page shows a s
 say to the user that the earlier sign-in expired. Hand the browser to the user when the wall is
 account trust: a sign-in the user must complete, a locked tenant, a code that only their own device
 holds. Rule out the cheap causes first ([interaction-skills/forms.md](interaction-skills/forms.md)),
-because a handover spends the user's time. A cold stealth session can spend most of the handover's start budget on the browser start:
+because a handover spends the user's time. A cold session (stealth or standard) can spend most of the handover's start budget on the browser start:
 run one `browser exec` on the session first, then hand it over.
 
 ```bash
