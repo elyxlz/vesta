@@ -24,6 +24,11 @@ def test_bubble_lint_passes():
         "it's on Oxford Ave. somewhere",
         "ask Jr. about it",
         "see vol. 3 for that",
+        "lo dice l'art. 5 della legge",
+        "artt. 3 e 4 del contratto",
+        "scrivi all'avv. Rossi",
+        "fattura n. 12 del mese scorso",
+        "cfr. lett. b del comma 2",
         "wait... what",
         "hmm... ok",
         "it's in main.py",
@@ -55,6 +60,9 @@ def test_bubble_lint_blocks():
         "eggs, milk, etc. also bread",
         "one sec. i'll check",
         "takes 20 min. i'll wait",
+        # An Italian form that is also an English word is protected only before its digit or name.
+        "she loves art. anyway i tried",
+        "wipe it with a rag. then dry it",
         # Only a line-leading marker is exempt: a single-line "1. x 2. y" has a mid-line
         # "2." that still reads as a wall, and a real full stop inside an item still trips.
         "1. Hello 2. Hi",

@@ -24,6 +24,11 @@ func TestBubbleLintPasses(t *testing.T) {
 		"it's on Oxford Ave. somewhere",                 // street abbreviation protected
 		"ask Jr. about it",                              // name suffix protected
 		"see vol. 3 for that",                           // reference abbreviation protected
+		"lo dice l'art. 5 della legge",                  // Italian article citation protected
+		"artt. 3 e 4 del contratto",                     // plural article citation protected
+		"scrivi all'avv. Rossi",                         // Italian title protected
+		"fattura n. 12 del mese scorso",                 // Italian number abbreviation protected
+		"cfr. lett. b del comma 2",                      // Italian reference abbreviations protected
 		"wait... what",                                  // ellipsis is a beat, not a full stop
 		"hmm... ok",                                     // ellipsis is a beat, not a full stop
 		"it's in main.py",                               // no whitespace gap, so not a full stop
@@ -63,6 +68,8 @@ func TestBubbleLintBlocks(t *testing.T) {
 		{"etc. is not protected", "eggs, milk, etc. also bread"},
 		{"sec. is not protected", "one sec. i'll check"},
 		{"min. is not protected", "takes 20 min. i'll wait"},
+		{"art. without a number is not protected", "she loves art. anyway i tried"},
+		{"rag. without a name is not protected", "wipe it with a rag. then dry it"},
 		// Only a line-leading marker is exempt: a single-line "1. x 2. y" has a mid-line
 		// "2." that still reads as a wall, and a real full stop inside an item still trips.
 		{"mid-line marker on one line is a wall", "1. Hello 2. Hi"},

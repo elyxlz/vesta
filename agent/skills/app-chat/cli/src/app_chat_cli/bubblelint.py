@@ -29,10 +29,13 @@ _HOST_RE = re.compile(r"\b[\w-]+(?:\.[\w-]+)+\b")
 # that is always followed by more, never one that can end a thought: protecting "etc." or "min."
 # would blank the stop in "eggs, milk, etc. also bread" and let the wall through. Dotted forms
 # (e.g., a.m., U.K.) are absent because _INITIALISM_RE already covers them.
+# Italian forms that are also English words carry a guard: "art." needs a digit, "rag." a capital.
 _ABBR_RE = re.compile(
-    r"\b(?:mr|mrs|ms|dr|prof|jr|sr|st|vs|approx|fig"
+    r"\b(?:(?:mr|mrs|ms|dr|prof|jr|sr|st|vs|approx|fig"
     r"|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec"
-    r"|inc|ltd|co|corp|ave|rd|blvd|vol|ch|pp)\.",
+    r"|inc|ltd|co|corp|ave|rd|blvd|vol|ch|pp|cfr|lett)\."
+    r"|(?:art|artt|n|nn)\.[ \t]*\d"
+    r"|(?:avv|dott|ing|geom|rag|sig|sigg)\.[ \t]*(?-i:[A-Z]))",
     re.IGNORECASE,
 )
 _ELLIPSIS_RE = re.compile(r"\.{3,}")  # ellipsis: a texting beat, not a full stop
