@@ -37,6 +37,10 @@ def test_bubble_lint_passes():
         # stop, and a hyphenated multi-part host stays protected too.
         "order off UGG.co.uk today, they do next-day",
         "the site is sub-domain.example.co.uk honestly",
+        # A dotted id whose segments start with digits is one token too: the decimal
+        # rule must not split "7010.10" out of it before the host rule sees the whole run.
+        "protocollata, INPS.7010.10/12/2026.0801072",
+        "ver 2.10.3 is out",
         # A multiline list is one send, each item a short thought: the line-leading
         # marker ("1.", "2)") must not read as a full stop.
         "1. eggs\n2. milk",
@@ -86,6 +90,7 @@ def test_text_after_full_stop():
         ("meet at 8.30 sharp", False),
         ("order off ugg.co.uk today", False),
         ("go to example.com. then leave", True),  # domain then a real second thought still trips
+        ("costa 8.6. poi esco", True),  # decimal then a real second thought still trips
         ("the U.K. office opens at 9", False),
         ("check https://a.com/x.y now", False),
         ("e.g. this should not count", False),

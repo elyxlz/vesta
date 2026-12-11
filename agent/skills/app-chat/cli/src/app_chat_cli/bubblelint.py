@@ -49,7 +49,7 @@ _SPACE = " \t\r\n\v\f"
 
 def _strip_protected(text: str) -> str:
     """Blank out spans whose '.', '?' or '!' are not sentence boundaries."""
-    for rx in (_LIST_MARKER_RE, _URL_RE, _DECIMAL_RE, _INITIALISM_RE, _HOST_RE, _ABBR_RE, _ELLIPSIS_RE):
+    for rx in (_LIST_MARKER_RE, _URL_RE, _INITIALISM_RE, _HOST_RE, _DECIMAL_RE, _ABBR_RE, _ELLIPSIS_RE):
         text = rx.sub(" ", text)
     return text
 
