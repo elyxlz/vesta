@@ -24,12 +24,21 @@ func TestBubbleLintPasses(t *testing.T) {
 		"it's on Oxford Ave. somewhere",                 // street abbreviation protected
 		"ask Jr. about it",                              // name suffix protected
 		"see vol. 3 for that",                           // reference abbreviation protected
+		"lo dice l'art. 5 della legge",                  // Italian article citation protected
+		"artt. 3 e 4 del contratto",                     // plural article citation protected
+		"scrivi all'avv. Rossi",                         // Italian title protected
+		"fattura n. 12 del mese scorso",                 // Italian number abbreviation protected
+		"cfr. lett. b del comma 2",                      // Italian reference abbreviations protected
+		"le due rate del Mod. 5 non si rateizzano",      // Italian form number protected
+		"mi serve il mod. F24",                          // Italian form code protected
 		"wait... what",                                  // ellipsis is a beat, not a full stop
 		"hmm... ok",                                     // ellipsis is a beat, not a full stop
 		"it's in main.py",                               // no whitespace gap, so not a full stop
 		"check example.com later",                       // no whitespace gap, so not a full stop
 		"order off UGG.co.uk today, they do next-day",   // bare multi-part domain: an interior "co." must not read as a full stop
 		"the site is sub-domain.example.co.uk honestly", // hyphenated multi-part host protected too
+		"protocollata, INPS.7010.10/12/2026.0801072",    // dotted id: a digit-led segment must not split out as a decimal
+		"ver 2.10.3 is out",                             // dotted version number is one token too
 		"1. eggs\n2. milk",                              // multiline numbered list: line-leading markers are not full stops
 		"1. eggs\n2) milk",                              // "2)" marker style is also exempt
 		"here are steps:\n1. open\n2. run",              // list under a lead-in line
@@ -63,6 +72,8 @@ func TestBubbleLintBlocks(t *testing.T) {
 		{"etc. is not protected", "eggs, milk, etc. also bread"},
 		{"sec. is not protected", "one sec. i'll check"},
 		{"min. is not protected", "takes 20 min. i'll wait"},
+		{"art. without a number is not protected", "she loves art. anyway i tried"},
+		{"rag. without a name is not protected", "wipe it with a rag. then dry it"},
 		// Only a line-leading marker is exempt: a single-line "1. x 2. y" has a mid-line
 		// "2." that still reads as a wall, and a real full stop inside an item still trips.
 		{"mid-line marker on one line is a wall", "1. Hello 2. Hi"},
@@ -92,6 +103,8 @@ func TestTextAfterFullStop(t *testing.T) {
 		{"meet at 8.30 sharp", false},
 		{"order off ugg.co.uk today", false},
 		{"go to example.com. then leave", true}, // domain then a real second thought still trips
+		{"costa 8.6. poi esco", true},           // decimal then a real second thought still trips
+		{"era tutto mod. poi altro", true},      // mod. without a number or capital still trips
 		{"the U.K. office opens at 9", false},
 		{"check https://a.com/x.y now", false},
 		{"e.g. this should not count", false},

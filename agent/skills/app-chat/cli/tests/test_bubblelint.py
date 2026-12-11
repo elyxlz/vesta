@@ -24,6 +24,13 @@ def test_bubble_lint_passes():
         "it's on Oxford Ave. somewhere",
         "ask Jr. about it",
         "see vol. 3 for that",
+        "lo dice l'art. 5 della legge",
+        "artt. 3 e 4 del contratto",
+        "scrivi all'avv. Rossi",
+        "fattura n. 12 del mese scorso",
+        "cfr. lett. b del comma 2",
+        "le due rate del Mod. 5 non si rateizzano",
+        "mi serve il mod. F24",
         "wait... what",
         "hmm... ok",
         "it's in main.py",
@@ -32,6 +39,10 @@ def test_bubble_lint_passes():
         # stop, and a hyphenated multi-part host stays protected too.
         "order off UGG.co.uk today, they do next-day",
         "the site is sub-domain.example.co.uk honestly",
+        # A dotted id whose segments start with digits is one token too: the decimal
+        # rule must not split "7010.10" out of it before the host rule sees the whole run.
+        "protocollata, INPS.7010.10/12/2026.0801072",
+        "ver 2.10.3 is out",
         # A multiline list is one send, each item a short thought: the line-leading
         # marker ("1.", "2)") must not read as a full stop.
         "1. eggs\n2. milk",
@@ -55,6 +66,9 @@ def test_bubble_lint_blocks():
         "eggs, milk, etc. also bread",
         "one sec. i'll check",
         "takes 20 min. i'll wait",
+        # An Italian form that is also an English word is protected only before its digit or name.
+        "she loves art. anyway i tried",
+        "wipe it with a rag. then dry it",
         # Only a line-leading marker is exempt: a single-line "1. x 2. y" has a mid-line
         # "2." that still reads as a wall, and a real full stop inside an item still trips.
         "1. Hello 2. Hi",
@@ -78,6 +92,8 @@ def test_text_after_full_stop():
         ("meet at 8.30 sharp", False),
         ("order off ugg.co.uk today", False),
         ("go to example.com. then leave", True),  # domain then a real second thought still trips
+        ("costa 8.6. poi esco", True),  # decimal then a real second thought still trips
+        ("era tutto mod. poi altro", True),  # mod. without a number or capital still trips
         ("the U.K. office opens at 9", False),
         ("check https://a.com/x.y now", False),
         ("e.g. this should not count", False),

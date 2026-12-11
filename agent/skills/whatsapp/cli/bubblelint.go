@@ -37,9 +37,12 @@ var (
 	// that is always followed by more, never one that can end a thought: protecting "etc." or "min."
 	// would blank the stop in "eggs, milk, etc. also bread" and let the wall through. Dotted forms
 	// (e.g., a.m., U.K.) are absent because bubbleInitialismRe already covers them.
-	bubbleAbbrRe = regexp.MustCompile(`(?i)\b(?:mr|mrs|ms|dr|prof|jr|sr|st|vs|approx|fig` +
+	// Italian forms that are also English words carry a guard: "art." needs a digit, "rag." a capital.
+	bubbleAbbrRe = regexp.MustCompile(`(?i)\b(?:(?:mr|mrs|ms|dr|prof|jr|sr|st|vs|approx|fig` +
 		`|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec` +
-		`|inc|ltd|co|corp|ave|rd|blvd|vol|ch|pp)\.`)
+		`|inc|ltd|co|corp|ave|rd|blvd|vol|ch|pp|cfr|lett)\.` +
+		`|(?:art|artt|n|nn|mod)\.[ \t]*\d` +
+		`|(?:avv|dott|ing|geom|rag|sig|sigg|mod)\.[ \t]*(?-i:[A-Z]))`)
 	bubbleEllipsisRe = regexp.MustCompile(`\.{3,}`) // ellipsis: a texting beat, not a full stop
 	// A line-leading ordered-list marker ("1.", "2)") is not a full stop: each item is one
 	// short thought. Only the marker is blanked, so a real wall inside an item still trips.
@@ -50,7 +53,7 @@ var (
 // stripProtected blanks out spans whose '.', '?' or '!' are not full stops, so
 // they cannot trip the lint.
 func stripProtected(text string) string {
-	for _, re := range []*regexp.Regexp{bubbleListMarkerRe, bubbleURLRe, bubbleDecimalRe, bubbleInitialismRe, bubbleHostRe, bubbleAbbrRe, bubbleEllipsisRe} {
+	for _, re := range []*regexp.Regexp{bubbleListMarkerRe, bubbleURLRe, bubbleInitialismRe, bubbleHostRe, bubbleDecimalRe, bubbleAbbrRe, bubbleEllipsisRe} {
 		text = re.ReplaceAllString(text, " ")
 	}
 	return text
