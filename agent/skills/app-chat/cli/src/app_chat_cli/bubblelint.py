@@ -34,8 +34,8 @@ _ABBR_RE = re.compile(
     r"\b(?:(?:mr|mrs|ms|dr|prof|jr|sr|st|vs|approx|fig"
     r"|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec"
     r"|inc|ltd|co|corp|ave|rd|blvd|vol|ch|pp|cfr|lett)\."
-    r"|(?:art|artt|n|nn)\.[ \t]*\d"
-    r"|(?:avv|dott|ing|geom|rag|sig|sigg)\.[ \t]*(?-i:[A-Z]))",
+    r"|(?:art|artt|n|nn|mod)\.[ \t]*\d"
+    r"|(?:avv|dott|ing|geom|rag|sig|sigg|mod)\.[ \t]*(?-i:[A-Z]))",
     re.IGNORECASE,
 )
 _ELLIPSIS_RE = re.compile(r"\.{3,}")  # ellipsis: a texting beat, not a full stop

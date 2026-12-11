@@ -29,6 +29,8 @@ def test_bubble_lint_passes():
         "scrivi all'avv. Rossi",
         "fattura n. 12 del mese scorso",
         "cfr. lett. b del comma 2",
+        "le due rate del Mod. 5 non si rateizzano",
+        "mi serve il mod. F24",
         "wait... what",
         "hmm... ok",
         "it's in main.py",
@@ -91,6 +93,7 @@ def test_text_after_full_stop():
         ("order off ugg.co.uk today", False),
         ("go to example.com. then leave", True),  # domain then a real second thought still trips
         ("costa 8.6. poi esco", True),  # decimal then a real second thought still trips
+        ("era tutto mod. poi altro", True),  # mod. without a number or capital still trips
         ("the U.K. office opens at 9", False),
         ("check https://a.com/x.y now", False),
         ("e.g. this should not count", False),

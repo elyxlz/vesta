@@ -29,6 +29,8 @@ func TestBubbleLintPasses(t *testing.T) {
 		"scrivi all'avv. Rossi",                         // Italian title protected
 		"fattura n. 12 del mese scorso",                 // Italian number abbreviation protected
 		"cfr. lett. b del comma 2",                      // Italian reference abbreviations protected
+		"le due rate del Mod. 5 non si rateizzano",      // Italian form number protected
+		"mi serve il mod. F24",                          // Italian form code protected
 		"wait... what",                                  // ellipsis is a beat, not a full stop
 		"hmm... ok",                                     // ellipsis is a beat, not a full stop
 		"it's in main.py",                               // no whitespace gap, so not a full stop
@@ -102,6 +104,7 @@ func TestTextAfterFullStop(t *testing.T) {
 		{"order off ugg.co.uk today", false},
 		{"go to example.com. then leave", true}, // domain then a real second thought still trips
 		{"costa 8.6. poi esco", true},           // decimal then a real second thought still trips
+		{"era tutto mod. poi altro", true},      // mod. without a number or capital still trips
 		{"the U.K. office opens at 9", false},
 		{"check https://a.com/x.y now", false},
 		{"e.g. this should not count", false},

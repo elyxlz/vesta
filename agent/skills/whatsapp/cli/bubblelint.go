@@ -41,8 +41,8 @@ var (
 	bubbleAbbrRe = regexp.MustCompile(`(?i)\b(?:(?:mr|mrs|ms|dr|prof|jr|sr|st|vs|approx|fig` +
 		`|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec` +
 		`|inc|ltd|co|corp|ave|rd|blvd|vol|ch|pp|cfr|lett)\.` +
-		`|(?:art|artt|n|nn)\.[ \t]*\d` +
-		`|(?:avv|dott|ing|geom|rag|sig|sigg)\.[ \t]*(?-i:[A-Z]))`)
+		`|(?:art|artt|n|nn|mod)\.[ \t]*\d` +
+		`|(?:avv|dott|ing|geom|rag|sig|sigg|mod)\.[ \t]*(?-i:[A-Z]))`)
 	bubbleEllipsisRe = regexp.MustCompile(`\.{3,}`) // ellipsis: a texting beat, not a full stop
 	// A line-leading ordered-list marker ("1.", "2)") is not a full stop: each item is one
 	// short thought. Only the marker is blanked, so a real wall inside an item still trips.
