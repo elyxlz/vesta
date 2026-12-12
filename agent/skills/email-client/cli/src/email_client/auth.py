@@ -93,6 +93,14 @@ class _RedirectHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        # A code already captured wins over any later redirect.
+        prev = type(self).captured
+        if prev and prev.get("code"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"email-client: auth complete, you can close this tab.\n")
+            return
         type(self).captured = {
             "code": params.get("code", [None])[0],
             "state": params.get("state", [None])[0],
