@@ -232,9 +232,12 @@ def account_profile(account: str) -> tuple[str, dict]:
                 dp = get_profile(detected)
             except KeyError:
                 dp = {}
-            for hk in ("imap_host", "imap_port", "smtp_host", "smtp_port"):
+            # A backfilled host brings its own port; generic's default ports do not fit it.
+            for hk, pk in (("imap_host", "imap_port"), ("smtp_host", "smtp_port")):
                 if dp.get(hk) and not profile.get(hk):
                     profile[hk] = dp[hk]
+                    if dp.get(pk):
+                        profile[pk] = dp[pk]
     # Layer per-account config overrides, then env overrides, on top.
     for key in ("imap_host", "smtp_host", "smtp_port", "oauth_client_id", "oauth_authority", "caldav_url"):
         if cfg.get(key):

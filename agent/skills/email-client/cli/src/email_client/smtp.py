@@ -420,9 +420,11 @@ def _print_dry_run(msg: EmailMessage, req: SendRequest) -> None:
 
 
 def _smtp_deliver(acc: str | None, profile: dict, user: str, smtp_host: str, smtp_port: int, msg: EmailMessage) -> None:
-    s = smtplib.SMTP(smtp_host, smtp_port)
+    # Port 465 is implicit TLS (SMTPS); any other port starts plain and upgrades.
+    implicit_tls = smtp_port == 465
+    s = smtplib.SMTP_SSL(smtp_host, smtp_port) if implicit_tls else smtplib.SMTP(smtp_host, smtp_port)
     s.ehlo()
-    if profile.get("smtp_starttls", True):
+    if not implicit_tls and profile.get("smtp_starttls", True):
         s.starttls()
         s.ehlo()
 
