@@ -63,6 +63,12 @@ email-client auth add --account personal --user you@gmail.com --provider gmail-a
 
 That needs 2FA enabled on the Google account (Google only shows the app-password option once 2FA is on) and covers mail only, no calendar: the `calendar` commands error on a missing `caldav_url` under this profile. Autodetect sends `gmail.com` to the OAuth `gmail` profile, so this one applies only when you pass `--provider gmail-app-password` yourself.
 
+On a headless Vesta box, run `auth add` in the background and open the consent URL through the browser skill's handover: the browser runs in this container, so the loopback redirect reaches the listener. Use the stealth engine; Google rejects the sign-in in standard Chromium (`accounts.google.com/v3/signin/rejected`) but accepts it in Camoufox:
+
+```bash
+browser handover start --session <name> --stealth --url "<consent URL>"
+```
+
 ### Gmail / Yahoo / iCloud / Fastmail / generic - app password
 
 The CLI prompts for an app password. Generate one in the provider's security settings:
