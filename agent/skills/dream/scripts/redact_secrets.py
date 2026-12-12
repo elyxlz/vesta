@@ -323,10 +323,36 @@ def _decoded(data: str) -> JsonValue | None:
         return None
 
 
-def _mask_context(window: str) -> str:
-    """Mask both pattern hits and payment cards in a scan snippet, so reviewing a candidate never
-    re-leaks the value back into a new event (the old redaction loop's self-reseeding)."""
-    return _redact_text(window).replace("\n", " ")
+def _merged_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Non-overlapping, sorted spans: the regex and card passes can report the same region twice,
+    and the redaction walk below assumes disjoint ordered spans."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(set(spans)):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _redact_with_spans(text: str, spans: list[tuple[int, int]]) -> tuple[str, list[int]]:
+    """(fully redacted text, each span's start mapped into it). Every snippet is cut from this
+    text: a window cut from the raw text can slice a neighbouring hit's value so the value-shape
+    patterns cannot match inside it (its field-name prefix or opening chars left outside the
+    window), and the sliced head/tail then escapes the snippet raw."""
+    pieces: list[str] = []
+    mapped: list[int] = []
+    cursor = 0
+    out_len = 0
+    for start, end in _merged_spans(spans):
+        pieces.append(text[cursor:start])
+        out_len += start - cursor
+        mapped.append(out_len)
+        pieces.append(REDACTED)
+        out_len += len(REDACTED)
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces), mapped
 
 
 def _hit_spans(text: str) -> list[tuple[int, int]]:
@@ -339,8 +365,14 @@ def _hit_spans(text: str) -> list[tuple[int, int]]:
 
 def find_matches(text: str) -> list[str]:
     """Every secret in one string as a masked context snippet. Pure and DB-free, so the DB scan and
-    the tests share exactly one detection path."""
-    return [_mask_context(text[max(0, start - CONTEXT_CHARS) : end + CONTEXT_CHARS]) for start, end in _hit_spans(text)]
+    the tests share exactly one detection path. Each snippet is cut from the fully redacted text
+    around its hit's mapped position, so a neighbour hit inside the window is already masked and
+    no snippet can hold unmasked secret material."""
+    spans = _hit_spans(text)
+    if not spans:
+        return []
+    redacted, mapped = _redact_with_spans(text, spans)
+    return [redacted[max(0, start - CONTEXT_CHARS) : start + len(REDACTED) + CONTEXT_CHARS].replace("\n", " ") for start in mapped]
 
 
 def scan(conn: sqlite3.Connection) -> list[tuple[int, str]]:
