@@ -78,3 +78,79 @@ def test_explicit_config_host_wins(monkeypatch):
     )
     _name, profile = imap_client.account_profile("z")
     assert profile.get("imap_host") == "imap.custom.example"
+
+
+def test_generic_aruba_pec_infers_implicit_tls_hosts(monkeypatch):
+    _patch(monkeypatch, {"user": "someone@pec.it", "provider": "generic"})
+    _name, profile = imap_client.account_profile("pec")
+    assert profile.get("imap_host") == "imaps.pec.aruba.it"
+    assert profile.get("imap_port") == 993
+    assert profile.get("smtp_host") == "smtps.pec.aruba.it"
+    assert profile.get("smtp_port") == 465
+    assert profile.get("auth_strategy") == "app-password"
+
+
+def test_generic_tiscali_infers_implicit_tls_hosts(monkeypatch):
+    _patch(monkeypatch, {"user": "someone@tiscali.it", "provider": "generic"})
+    _name, profile = imap_client.account_profile("tiscali")
+    assert profile.get("imap_host") == "imap.tiscali.it"
+    assert profile.get("imap_port") == 993
+    assert profile.get("smtp_host") == "smtp.tiscali.it"
+    assert profile.get("smtp_port") == 465
+    assert profile.get("auth_strategy") == "app-password"
+
+
+def test_explicit_config_host_wins_over_italian_domain(monkeypatch):
+    _patch(
+        monkeypatch,
+        {"user": "someone@pec.it", "provider": "generic", "imap_host": "imap.custom.example"},
+    )
+    _name, profile = imap_client.account_profile("pec2")
+    assert profile.get("imap_host") == "imap.custom.example"
+
+
+class _FakeSMTP:
+    def __init__(self, kind, calls):
+        self.kind = kind
+        self.calls = calls
+
+    def __call__(self, host, port):
+        self.calls.append((self.kind, host, port))
+        return self
+
+    def ehlo(self):
+        pass
+
+    def starttls(self):
+        self.calls.append(("starttls",))
+
+    def login(self, *_a):
+        pass
+
+    def send_message(self, _msg):
+        pass
+
+    def quit(self):
+        pass
+
+
+def _deliver(monkeypatch, port):
+    from email.message import EmailMessage
+
+    from email_client import smtp as smtp_client
+
+    calls = []
+    monkeypatch.setattr(smtp_client.smtplib, "SMTP", _FakeSMTP("plain", calls))
+    monkeypatch.setattr(smtp_client.smtplib, "SMTP_SSL", _FakeSMTP("ssl", calls))
+    monkeypatch.setattr(smtp_client, "get_app_password", lambda _a: "pw")
+    profile = {"auth_strategy": "app-password", "smtp_starttls": True}
+    smtp_client._smtp_deliver("acct", profile, "u@example.org", "smtp.example.org", port, EmailMessage())
+    return calls
+
+
+def test_smtp_port_465_uses_implicit_tls(monkeypatch):
+    assert _deliver(monkeypatch, 465) == [("ssl", "smtp.example.org", 465)]
+
+
+def test_smtp_port_587_upgrades_with_starttls(monkeypatch):
+    assert _deliver(monkeypatch, 587) == [("plain", "smtp.example.org", 587), ("starttls",)]

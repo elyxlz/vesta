@@ -169,6 +169,27 @@ PROVIDERS: dict[str, dict] = {
         # Same app password as mail (scope it to include CalDAV when generating).
         "caldav_url": "https://caldav.fastmail.com",
     },
+    # Aruba PEC (Italian certified mail): both ports are implicit TLS.
+    "aruba-pec": {
+        "label": "Aruba PEC (account password)",
+        "auth_strategy": "app-password",
+        "imap_host": "imaps.pec.aruba.it",
+        "imap_port": 993,
+        "smtp_host": "smtps.pec.aruba.it",
+        "smtp_port": 465,
+        "smtp_starttls": False,
+        "sent_folder": "Sent",
+    },
+    "tiscali": {
+        "label": "Tiscali (account password)",
+        "auth_strategy": "app-password",
+        "imap_host": "imap.tiscali.it",
+        "imap_port": 993,
+        "smtp_host": "smtp.tiscali.it",
+        "smtp_port": 465,
+        "smtp_starttls": False,
+        "sent_folder": "Sent",
+    },
     "generic": {
         "label": "Generic IMAP/SMTP (env-driven, no defaults)",
         "auth_strategy": "app-password",
@@ -201,6 +222,8 @@ DOMAIN_TO_PROVIDER: list[tuple[str, str]] = [
     ("mac.com", "icloud-app-password"),
     ("fastmail.com", "fastmail-app-password"),
     ("fastmail.fm", "fastmail-app-password"),
+    ("pec.it", "aruba-pec"),
+    ("tiscali.it", "tiscali"),
     ("outlook.com", "microsoft-personal"),
     ("outlook.co.uk", "microsoft-personal"),
     ("hotmail.com", "microsoft-personal"),
