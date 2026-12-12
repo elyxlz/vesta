@@ -364,7 +364,11 @@ SPECIAL_USE_ATTRS = {
     "\\Trash": "trash",
     "\\Archive": "archive",
     "\\Junk": "junk",
+    "\\All": "all",
 }
+# Advertised role that stands in when ``role`` itself is not advertised. Gmail
+# has no \Archive folder; moving to \All (All Mail) is how it archives.
+_ROLE_STAND_INS = {"archive": "all"}
 # Fallback names when the server advertises no SPECIAL-USE attribute and the
 # provider profile names no folder. These match the historical hardcoded
 # behavior, so resolution is strictly an improvement, never a regression.
@@ -396,6 +400,8 @@ def resolve_special_folder(mb, role: str, profile_value: str | None = None) -> s
     found = discover_special_folders(mb)
     if role in found:
         return found[role]
+    if _ROLE_STAND_INS.get(role) in found:
+        return found[_ROLE_STAND_INS[role]]
     if profile_value:
         return profile_value
     return _ROLE_DEFAULTS[role]
@@ -1076,7 +1082,7 @@ def _add_mutate_parsers(sub):
     )
     _add_account_arg(p)
 
-    p = sub.add_parser("archive", help="convenience for move --to-folder Archive")
+    p = sub.add_parser("archive", help="move to the archive folder (All Mail on Gmail)")
     p.add_argument("--folder", default="INBOX", help="source folder")
     p.add_argument("--uid", required=True, help="UID or comma-separated UIDs")
     _add_account_arg(p)
