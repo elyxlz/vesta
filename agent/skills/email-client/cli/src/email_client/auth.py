@@ -93,6 +93,14 @@ class _RedirectHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        # A code already captured wins over any later redirect.
+        prev = type(self).captured
+        if prev and prev.get("code"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"email-client: auth complete, you can close this tab.\n")
+            return
         type(self).captured = {
             "code": params.get("code", [None])[0],
             "state": params.get("state", [None])[0],
@@ -148,9 +156,9 @@ def auth_loopback_oauth(provider: str, profile: dict, user: str) -> dict:
 
     try:
         # Spin until the handler captures something or the user
-        # interrupts. 10 minute hard cap so a forgotten flow doesn't
-        # hang forever.
-        deadline = time.time() + 600
+        # interrupts. 30 minute hard cap, matching a browser handover's
+        # default lifetime, so a forgotten flow doesn't hang forever.
+        deadline = time.time() + 1800
         while _RedirectHandler.captured is None and time.time() < deadline:
             time.sleep(0.2)
     finally:
