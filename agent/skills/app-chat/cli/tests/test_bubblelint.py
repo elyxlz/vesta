@@ -31,6 +31,9 @@ def test_bubble_lint_passes():
         "cfr. lett. b del comma 2",
         "le due rate del Mod. 5 non si rateizzano",
         "mi serve il mod. F24",
+        "via Roma 10 int. 6, secondo piano",
+        "fg. 12 part. 345 sub. 7 al catasto",
+        "art. 19 c. 1 lett. g-bis",
         "wait... what",
         "hmm... ok",
         "it's in main.py",
@@ -94,6 +97,7 @@ def test_text_after_full_stop():
         ("go to example.com. then leave", True),  # domain then a real second thought still trips
         ("costa 8.6. poi esco", True),  # decimal then a real second thought still trips
         ("era tutto mod. poi altro", True),  # mod. without a number or capital still trips
+        ("prendi la vitamina c. poi riposa", True),  # c. without a number still trips
         ("the U.K. office opens at 9", False),
         ("check https://a.com/x.y now", False),
         ("e.g. this should not count", False),

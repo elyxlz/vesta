@@ -34,7 +34,7 @@ _ABBR_RE = re.compile(
     r"\b(?:(?:mr|mrs|ms|dr|prof|jr|sr|st|vs|approx|fig"
     r"|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec"
     r"|inc|ltd|co|corp|ave|rd|blvd|vol|ch|pp|cfr|lett)\."
-    r"|(?:art|artt|n|nn|mod)\.[ \t]*\d"
+    r"|(?:art|artt|n|nn|mod|int|part|fg|sub|c|civ)\.[ \t]*\d"
     r"|(?:avv|dott|ing|geom|rag|sig|sigg|mod)\.[ \t]*(?-i:[A-Z]))",
     re.IGNORECASE,
 )
