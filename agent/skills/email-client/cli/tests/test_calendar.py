@@ -674,6 +674,24 @@ def test_create_defaults_end_to_plus_one_hour_utc(rec, capsys):
     assert "BEGIN:VTIMEZONE" not in body
 
 
+def test_create_adds_display_alarms(rec, capsys):
+    _run(
+        ["calendar", "create", "--subject", "Hearing", "--start", "2027-01-26", "--alarm", "14d", "--alarm", "7d", "--alarm", "2h"],
+        capsys,
+    )
+    body = rec.calls[0]["body"]
+    assert body.count("BEGIN:VALARM") == 3
+    assert "TRIGGER:-P14D" in body and "TRIGGER:-P7D" in body and "TRIGGER:-PT2H" in body
+    assert "ACTION:DISPLAY" in body
+    assert body.index("BEGIN:VALARM") < body.index("END:VEVENT")
+
+
+def test_create_rejects_bad_alarm(rec, capsys):
+    with pytest.raises(SystemExit):
+        _run(["calendar", "create", "--subject", "X", "--start", "2027-01-26", "--alarm", "soon"], capsys)
+    assert rec.calls == []
+
+
 def test_create_all_day_uses_exclusive_end_date(rec, capsys):
     _run(["calendar", "create", "--subject", "Holiday", "--start", "2026-12-25"], capsys)
     body = rec.calls[0]["body"]

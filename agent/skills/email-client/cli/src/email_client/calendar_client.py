@@ -284,6 +284,24 @@ def _attendee_prop(email: str) -> ics.Prop:
     )
 
 
+def _alarm_component(spec: str) -> ics.Component:
+    """A display VALARM firing ``spec`` before the start: ``14d``, ``7d``, ``2h``, ``30m``, ``1w``."""
+    m = re.fullmatch(r"\s*(\d+)\s*([wdhm])\s*", spec.lower())
+    if not m:
+        sys.exit(f"bad --alarm {spec!r}; use a count plus w/d/h/m, e.g. 14d, 2h, 30m")
+    n, unit = int(m.group(1)), m.group(2)
+    trigger = {"w": f"-P{n}W", "d": f"-P{n}D", "h": f"-PT{n}H", "m": f"-PT{n}M"}[unit]
+    return ics.Component(
+        name="VALARM",
+        props=[
+            ics.Prop("ACTION", {}, "DISPLAY"),
+            ics.Prop("DESCRIPTION", {}, "Reminder"),
+            ics.Prop("TRIGGER", {}, trigger),
+        ],
+        children=[],
+    )
+
+
 def cmd_create(args) -> None:
     ctx = caldav_client.caldav_account(args.account)
     tz = _zone(args.timezone or "UTC")
@@ -319,6 +337,7 @@ def cmd_create(args) -> None:
     if attendees:
         vevent.props.extend(_attendee_prop(addr) for addr in attendees)
         ics.set_prop(vevent, "ORGANIZER", f"mailto:{ctx.user}")
+    vevent.children.extend(_alarm_component(a) for a in (getattr(args, "alarm", None) or []))
 
     url = caldav_client.collection_url(ctx, args.calendar) + urllib.parse.quote(uid, safe="") + ".ics"
     # If-None-Match: never clobber an existing event of the same id.
@@ -475,6 +494,12 @@ def build_parser(sub) -> None:
     c_c.add_argument("--location", default=None)
     c_c.add_argument("--body", default=None, help="event description")
     c_c.add_argument("--timezone", default=None, help="IANA timezone (default UTC)")
+    c_c.add_argument(
+        "--alarm",
+        action="append",
+        default=None,
+        help="alert before the start, repeatable: 14d, 7d, 2h, 30m, 1w",
+    )
     _cal(c_c)
     _acct(c_c)
 
