@@ -28,6 +28,8 @@ func (wac *WhatsAppClient) eventHandler(evt any) {
 		})
 	case *events.Receipt:
 		wac.enqueueWork(func() { wac.handleReceipt(v) })
+	case *events.UndecryptableMessage:
+		wac.enqueueWork(func() { wac.handleUndecryptable(v) })
 	case *events.HistorySync:
 		wac.handleHistorySync(v)
 	case *events.PairSuccess:
@@ -574,7 +576,7 @@ func (wac *WhatsAppClient) handleEdit(evt *events.Message, targetID string, edit
 		return
 	}
 
-	if ctx, ok := wac.notifContextFor(evt); ok {
+	if ctx, ok := wac.notifContextFor(evt.Info); ok {
 		if err := WriteEditNotification(ctx, targetID, oldText, newText); err != nil {
 			wac.logger.Warnf("Failed to write edit notification for %s: %v", targetID, err)
 		}
@@ -587,7 +589,7 @@ func (wac *WhatsAppClient) handleRevoke(evt *events.Message, targetID string) {
 		return
 	}
 
-	if ctx, ok := wac.notifContextFor(evt); ok {
+	if ctx, ok := wac.notifContextFor(evt.Info); ok {
 		if err := WriteRevokeNotification(ctx, targetID, oldText); err != nil {
 			wac.logger.Warnf("Failed to write revoke notification for %s: %v", targetID, err)
 		}
@@ -608,15 +610,28 @@ func (wac *WhatsAppClient) storedContent(messageID string) string {
 
 // notifContextFor applies the same suppressions handleMessage uses, so an edit or a
 // deletion stays as quiet as the message it refers to would have been.
-func (wac *WhatsAppClient) notifContextFor(evt *events.Message) (NotifContext, bool) {
-	if wac.notificationsDir == "" || wac.noNotify || evt.Info.IsFromMe {
+func (wac *WhatsAppClient) notifContextFor(info types.MessageInfo) (NotifContext, bool) {
+	if wac.notificationsDir == "" || wac.noNotify || info.IsFromMe {
 		return NotifContext{}, false
 	}
-	_, senderDisplay, contactPhone, contactSaved, isDirectChat := wac.prepareNotificationInfo(evt.Info.MessageSource)
+	_, senderDisplay, contactPhone, contactSaved, isDirectChat := wac.prepareNotificationInfo(info.MessageSource)
 	if wac.skipSenders[contactPhone] {
 		return NotifContext{}, false
 	}
-	return wac.buildNotifContext(evt.Info.Chat.String(), wac.getChatName(evt.Info.Chat), senderDisplay, contactPhone, contactSaved, isDirectChat), true
+	return wac.buildNotifContext(info.Chat.String(), wac.getChatName(info.Chat), senderDisplay, contactPhone, contactSaved, isDirectChat), true
+}
+
+// handleUndecryptable surfaces a message whatsmeow could not decrypt, which otherwise
+// vanishes. View-once and sender-hidden (decrypt-fail=hide) messages stay silent, as on a phone.
+func (wac *WhatsAppClient) handleUndecryptable(evt *events.UndecryptableMessage) {
+	if evt.UnavailableType == events.UnavailableTypeViewOnce || evt.DecryptFailMode == events.DecryptFailHide {
+		return
+	}
+	if ctx, ok := wac.notifContextFor(evt.Info); ok {
+		if err := WriteUndecryptableNotification(ctx, evt.Info.ID, string(evt.UnavailableType)); err != nil {
+			wac.logger.Warnf("Failed to write undecryptable notification for %s: %v", evt.Info.ID, err)
+		}
+	}
 }
 
 func (wac *WhatsAppClient) handleHistorySync(evt *events.HistorySync) {

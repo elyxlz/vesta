@@ -74,6 +74,25 @@ type editNotif struct {
 	ReplyHint       string `json:"reply_hint,omitempty"`
 }
 
+// undecryptableNotif reports an inbound message that never decrypted on this device, so the
+// agent knows someone wrote even though the content is lost.
+type undecryptableNotif struct {
+	Source          string `json:"source"`
+	Type            string `json:"type"`
+	Instance        string `json:"instance,omitempty"`
+	ContactName     string `json:"contact_name,omitempty"`
+	ChatName        string `json:"chat_name,omitempty"`
+	ContactPhone    string `json:"contact_phone,omitempty"`
+	Timestamp       string `json:"timestamp"`
+	MessageID       string `json:"message_id"`
+	ChatJID         string `json:"chat_jid,omitempty"`
+	ChatType        string `json:"chat_type"`
+	UnavailableType string `json:"unavailable_type,omitempty"`
+	ContactUnknown  bool   `json:"contact_unknown,omitempty"`
+	ReplyCommand    string `json:"reply_command,omitempty"`
+	ReplyHint       string `json:"reply_hint,omitempty"`
+}
+
 type authNotif struct {
 	Source               string `json:"source"`
 	Type                 string `json:"type"`
@@ -272,6 +291,28 @@ func WriteRevokeNotification(ctx NotifContext, targetMessageID, oldText string) 
 	}
 	n.applyChatContext(ctx)
 	return writeNotificationFile(ctx.NotifDir, n, "revoke")
+}
+
+func WriteUndecryptableNotification(ctx NotifContext, messageID, unavailableType string) error {
+	n := undecryptableNotif{
+		Source:          "whatsapp",
+		Type:            "undecryptable",
+		Instance:        ctx.Instance,
+		ContactName:     ctx.ContactName,
+		ContactPhone:    notifPhone(ctx),
+		Timestamp:       time.Now().Format(time.RFC3339),
+		MessageID:       messageID,
+		ChatJID:         ctx.ChatJID,
+		ChatType:        chatType(ctx),
+		UnavailableType: unavailableType,
+		ContactUnknown:  !ctx.ContactSaved,
+		ReplyCommand:    notificationReplyCommand(ctx),
+		ReplyHint:       "they sent a message this device could not decrypt, so its content is unknown; if it may matter, ask them to resend it",
+	}
+	if !ctx.IsDirectChat {
+		n.ChatName = ctx.ChatName
+	}
+	return writeNotificationFile(ctx.NotifDir, n, "undecryptable")
 }
 
 func writeCallNotification(notifDir, instance string, n callNotif) error {
