@@ -364,6 +364,14 @@ def report_events(ctx: CalDavAccount, calendar_id: str, start: dt.datetime, end:
     return [record.calendar_data for record in parse_multistatus(text) if record.calendar_data]
 
 
+def _has_uid(ics_text: str, uid: str) -> bool:
+    """True if any VEVENT in ``ics_text`` carries exactly ``uid``."""
+
+    return any(
+        (prop := ics.first_prop(vevent, "UID")) is not None and prop.value == uid for vevent in ics.vevents(ics.parse_calendar(ics_text))
+    )
+
+
 def find_event(ctx: CalDavAccount, calendar_id: str, uid: str) -> tuple[str, str, str | None]:
     """Return (event_url, ics_text, etag) for an event UID.
 
@@ -375,8 +383,10 @@ def find_event(ctx: CalDavAccount, calendar_id: str, uid: str) -> tuple[str, str
     body = UID_QUERY.format(uid=xml_escape(uid))
     status, text, final = request(ctx, "REPORT", collection, body=body, depth="1", tolerate=(412,))
     if status != 412:
+        # Some servers (Google) ignore the UID prop-filter and return every
+        # event, so only a record whose own UID matches counts.
         for record in parse_multistatus(text):
-            if record.calendar_data and record.href:
+            if record.calendar_data and record.href and _has_uid(record.calendar_data, uid):
                 return urllib.parse.urljoin(final, record.href), record.calendar_data, record.etag
     direct = collection + urllib.parse.quote(uid, safe="") + ".ics"
     status, text, final = request(ctx, "GET", direct, tolerate=(404,))

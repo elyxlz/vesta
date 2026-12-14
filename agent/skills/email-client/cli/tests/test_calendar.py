@@ -594,6 +594,30 @@ def test_get_event_via_uid_report(rec, capsys):
     assert out["attendees"][0]["responseStatus"] == "needsAction"
 
 
+def _two_record_report():
+    """Google ignores the UID prop-filter and answers with every event."""
+    other = EXISTING_ICS.replace("evt-timed@google.com", "someone-else@google.com").replace("Old title", "Unrelated")
+    first = _report_body(other, href="/caldav/v2/me%40gmail.com/events/someone-else%40google.com.ics")
+    second = _report_body(EXISTING_ICS)
+    responses = second[second.index("<D:response>") : second.index("</D:multistatus>")]
+    return first.replace("</D:multistatus>", responses + "</D:multistatus>")
+
+
+def test_get_ignores_report_records_with_another_uid(rec, capsys):
+    rec.responses = [("REPORT", "/events/", (207, _two_record_report()))]
+    out = json.loads(_run(["calendar", "get", "--id", "evt-timed@google.com"], capsys))
+    assert out["id"] == "evt-timed@google.com"
+    assert out["summary"] == "Old title"
+    assert out["ics_href"].endswith("evt-timed%40google.com.ics")
+
+
+def test_delete_never_targets_another_uid(rec, capsys):
+    rec.responses = [("REPORT", "/events/", (207, _two_record_report()))]
+    _run(["calendar", "delete", "--id", "evt-timed@google.com"], capsys)
+    deletes = [c["url"] for c in rec.calls if c["method"] == "DELETE"]
+    assert deletes and all("evt-timed%40google.com.ics" in u for u in deletes)
+
+
 def test_get_falls_back_to_resource_name_when_report_is_empty(rec, capsys):
     rec.responses = [
         ("REPORT", "/events/", (207, '<D:multistatus xmlns:D="DAV:"/>')),
