@@ -34,7 +34,14 @@ FILE_SCAN_MAX_BYTES = 256 * 1024
 # credential shapes such as `password=` on hundreds of lines; `core` is a read-only mount, and every
 # edit the agent makes under `skills` passes through the transcript, which is scanned).
 FILE_SCAN_PRUNE = frozenset({".git", ".cache", ".npm", "node_modules", "site-packages", "__pycache__", "tests"})
-FILE_SCAN_PRUNE_PATHS = (Path("~/agent/core"), Path("~/agent/skills"))
+FILE_SCAN_PRUNE_PATHS = (
+    Path("~/agent/core"),
+    Path("~/agent/skills"),
+    # Canonical secret stores the box holds by design (mode 600, local): the provider key and the
+    # A2A peer tokens. Pruned by exact path, so any copy at another path is still scanned and flagged.
+    Path("~/agent/data/config.json"),
+    Path("~/agent/data/skills/a2a/peers.json"),
+)
 # Refs the scan prints for sources it can only read: a file is fixed by hand, a transcript by rotation.
 READ_ONLY_REF_PREFIXES = ("file:", "transcript:")
 # The tables FTS5 creates behind a virtual table: binary index shards, never scanned directly.
@@ -1016,7 +1023,7 @@ def scan_files(root: Path) -> StoreReport:
     scanned = skipped = 0
     for directory, subdirs, names in root.walk():
         subdirs[:] = [name for name in subdirs if name not in FILE_SCAN_PRUNE and directory / name not in pruned]
-        for path in (directory / name for name in names if directory / name not in covered):
+        for path in (directory / name for name in names if directory / name not in covered and directory / name not in pruned):
             if time.monotonic() > deadline:
                 return StoreReport(store, f"TRUNCATED after {STORE_SCAN_BUDGET_SECS}s at {path}: NOT fully scanned", hits)
             text = _file_text(path)
