@@ -168,6 +168,10 @@ func newWhatsAppClient(dataDir, notificationsDir, instance string, readOnly bool
 	// push name yet (which makes SendPresence fail). A writable agent is actively
 	// consuming messages, so its delivery receipts must always be visible.
 	client.SetForceActiveDeliveryReceipts(forceActiveDeliveryReceipts(readOnly))
+	// Persist sent message plaintext so a retry receipt (recipient failed to
+	// decrypt) can be answered after a daemon restart, not only from the
+	// in-memory cache of recent sends.
+	client.UseRetryMessageStore = true
 
 	var state *stateStore
 	if initialState == nil {
