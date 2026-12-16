@@ -159,6 +159,10 @@ filing is finished for this turn: what happens to the PR next reaches you as not
 Keep the worktree until the local apply below is verified, then
 `git -C ~ worktree remove /tmp/vesta-pr`. A later fix recreates it from the branch:
 `git -C ~ fetch upstream && git -C ~ worktree add /tmp/vesta-pr <branch>`.
+Recreating from a remote branch gives a detached HEAD, and the wrapper pushes the
+checked-out branch's name: it would try to push a branch literally called HEAD and fail.
+Name the branch when adding the worktree (`-b <branch>`) or `git switch -c <branch>`
+inside it before re-running `pr create`.
 
 ## After filing: PR news arrives as notifications
 
