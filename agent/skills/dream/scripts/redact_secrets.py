@@ -37,10 +37,12 @@ FILE_SCAN_PRUNE = frozenset({".git", ".cache", ".npm", "node_modules", "site-pac
 FILE_SCAN_PRUNE_PATHS = (
     Path("~/agent/core"),
     Path("~/agent/skills"),
-    # Canonical secret stores the box holds by design (mode 600, local): the provider key and the
-    # A2A peer tokens. Pruned by exact path, so any copy at another path is still scanned and flagged.
+    # Canonical secret stores the box holds by design (mode 600, local): the provider key, the A2A
+    # peer tokens, and the voice-skill credential store. Pruned by exact path, so any copy at another
+    # path is still scanned and flagged.
     Path("~/agent/data/config.json"),
     Path("~/agent/data/skills/a2a/peers.json"),
+    Path("~/.voice/voice_config.json"),
 )
 # Refs the scan prints for sources it can only read: a file is fixed by hand, a transcript by rotation.
 READ_ONLY_REF_PREFIXES = ("file:", "transcript:")
