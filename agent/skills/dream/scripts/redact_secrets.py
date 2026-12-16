@@ -34,7 +34,16 @@ FILE_SCAN_MAX_BYTES = 256 * 1024
 # credential shapes such as `password=` on hundreds of lines; `core` is a read-only mount, and every
 # edit the agent makes under `skills` passes through the transcript, which is scanned).
 FILE_SCAN_PRUNE = frozenset({".git", ".cache", ".npm", "node_modules", "site-packages", "__pycache__", "tests"})
-FILE_SCAN_PRUNE_PATHS = (Path("~/agent/core"), Path("~/agent/skills"))
+FILE_SCAN_PRUNE_PATHS = (
+    Path("~/agent/core"),
+    Path("~/agent/skills"),
+    # Canonical secret stores the box holds by design (mode 600, local): the provider key, the A2A
+    # peer tokens, and the voice-skill credential store. Pruned by exact path, so any copy at another
+    # path is still scanned and flagged.
+    Path("~/agent/data/config.json"),
+    Path("~/agent/data/skills/a2a/peers.json"),
+    Path("~/.voice/voice_config.json"),
+)
 # Refs the scan prints for sources it can only read: a file is fixed by hand, a transcript by rotation.
 READ_ONLY_REF_PREFIXES = ("file:", "transcript:")
 # The tables FTS5 creates behind a virtual table: binary index shards, never scanned directly.
@@ -323,10 +332,36 @@ def _decoded(data: str) -> JsonValue | None:
         return None
 
 
-def _mask_context(window: str) -> str:
-    """Mask both pattern hits and payment cards in a scan snippet, so reviewing a candidate never
-    re-leaks the value back into a new event (the old redaction loop's self-reseeding)."""
-    return _redact_text(window).replace("\n", " ")
+def _merged_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Non-overlapping, sorted spans: the regex and card passes can report the same region twice,
+    and the redaction walk below assumes disjoint ordered spans."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(set(spans)):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _redact_with_spans(text: str, spans: list[tuple[int, int]]) -> tuple[str, list[int]]:
+    """(fully redacted text, each span's start mapped into it). Every snippet is cut from this
+    text: a window cut from the raw text can slice a neighbouring hit's value so the value-shape
+    patterns cannot match inside it (its field-name prefix or opening chars left outside the
+    window), and the sliced head/tail then escapes the snippet raw."""
+    pieces: list[str] = []
+    mapped: list[int] = []
+    cursor = 0
+    out_len = 0
+    for start, end in _merged_spans(spans):
+        pieces.append(text[cursor:start])
+        out_len += start - cursor
+        mapped.append(out_len)
+        pieces.append(REDACTED)
+        out_len += len(REDACTED)
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces), mapped
 
 
 def _hit_spans(text: str) -> list[tuple[int, int]]:
@@ -339,8 +374,14 @@ def _hit_spans(text: str) -> list[tuple[int, int]]:
 
 def find_matches(text: str) -> list[str]:
     """Every secret in one string as a masked context snippet. Pure and DB-free, so the DB scan and
-    the tests share exactly one detection path."""
-    return [_mask_context(text[max(0, start - CONTEXT_CHARS) : end + CONTEXT_CHARS]) for start, end in _hit_spans(text)]
+    the tests share exactly one detection path. Each snippet is cut from the fully redacted text
+    around its hit's mapped position, so a neighbour hit inside the window is already masked and
+    no snippet can hold unmasked secret material."""
+    spans = _hit_spans(text)
+    if not spans:
+        return []
+    redacted, mapped = _redact_with_spans(text, spans)
+    return [redacted[max(0, start - CONTEXT_CHARS) : start + len(REDACTED) + CONTEXT_CHARS].replace("\n", " ") for start in mapped]
 
 
 def scan(conn: sqlite3.Connection) -> list[tuple[int, str]]:
@@ -984,7 +1025,7 @@ def scan_files(root: Path) -> StoreReport:
     scanned = skipped = 0
     for directory, subdirs, names in root.walk():
         subdirs[:] = [name for name in subdirs if name not in FILE_SCAN_PRUNE and directory / name not in pruned]
-        for path in (directory / name for name in names if directory / name not in covered):
+        for path in (directory / name for name in names if directory / name not in covered and directory / name not in pruned):
             if time.monotonic() > deadline:
                 return StoreReport(store, f"TRUNCATED after {STORE_SCAN_BUDGET_SECS}s at {path}: NOT fully scanned", hits)
             text = _file_text(path)
