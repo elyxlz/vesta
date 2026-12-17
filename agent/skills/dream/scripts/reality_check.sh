@@ -35,6 +35,24 @@ for pid_file in "$HOME"/agent/data/daemons/*.pid; do
     fi
 done
 
+# A running voice daemon with no stt/tts role on answers every call and ends it at once
+# ("not_configured"), so "daemon voice is running" alone reads green while calls cannot work.
+if [ -e "$HOME/agent/data/daemons/voice.pid" ] && command -v voice >/dev/null 2>&1; then
+    roles=$(voice status 2>/dev/null | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+    print(" ".join(r for r in ("stt", "tts") if not d.get(r, {}).get("on")))
+except Exception:
+    print("unreadable")' 2>/dev/null)
+    if [ -z "$roles" ]; then
+        ok "voice stt and tts are on"
+    elif [ "$roles" = "unreadable" ]; then
+        bad "voice status unreadable: cannot tell whether calls can be answered"
+    else
+        bad "voice daemon runs but role(s) off: $roles; calls end 'not_configured' until connected (voice skill)"
+    fi
+fi
+
 # Disk: a full disk fails writes quietly all over the box. The filesystem under $HOME is the host's,
 # so its percentage is mostly other tenants: own usage is a RED to clear here only under host
 # pressure, the host alone is a RED to escalate once writes are about to fail, reported separately.
