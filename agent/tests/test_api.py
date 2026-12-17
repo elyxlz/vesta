@@ -339,7 +339,7 @@ def test_claude_signin_still_accepts_alias(config):
 
 
 def test_sign_in_body_parses_each_provider():
-    from core.api import _SIGN_IN_ADAPTER, _ClaudeSignIn, _KeySignIn, _OpenAISignIn
+    from core.api import _SIGN_IN_ADAPTER, _ClaudeSignIn, _CustomSignIn, _KeySignIn, _OpenAISignIn
 
     claude = _SIGN_IN_ADAPTER.validate_python({"kind": "claude", "model": "opus", "credentials": "{}"})
     assert isinstance(claude, _ClaudeSignIn) and claude.credentials == "{}"
@@ -351,6 +351,8 @@ def test_sign_in_body_parses_each_provider():
     assert isinstance(kimi, _KeySignIn) and (kimi.kind, kimi.key, kimi.model) == ("kimi", "k", "kimi-for-coding")
     openai = _SIGN_IN_ADAPTER.validate_python({"kind": "openai", "model": "gpt-5.6-sol", "credentials": "{}"})
     assert isinstance(openai, _OpenAISignIn) and openai.credentials == "{}"
+    custom = _SIGN_IN_ADAPTER.validate_python({"kind": "custom", "base_url": "http://127.0.0.1:11434", "model": "m"})
+    assert isinstance(custom, _CustomSignIn) and (custom.base_url, custom.model, custom.key) == ("http://127.0.0.1:11434", "m", None)
 
 
 def test_sign_in_body_rejects_invalid():
@@ -363,6 +365,8 @@ def test_sign_in_body_rejects_invalid():
         {"kind": "zai", "model": "glm-4.7"},
         {"kind": "kimi", "model": "kimi-for-coding"},
         {"kind": "openai", "model": "gpt-5.6-sol"},
+        {"kind": "custom", "model": "m"},
+        {"kind": "custom", "base_url": "http://127.0.0.1:11434"},
         {"kind": "openrouter", "model": "", "key": "key"},
         {"kind": "openrouter", "model": "model", "key": " "},
         {"kind": "vllm"},

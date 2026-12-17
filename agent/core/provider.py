@@ -16,6 +16,7 @@ from .config import (
     CREDENTIALS_PATH,
     ClaudeConfig,
     ClaudeOAuth,
+    CustomConfig,
     KeyProviderKind,
     KimiConfig,
     OpenAIConfig,
@@ -137,9 +138,10 @@ def _validated_sign_in(
     max_context_tokens: int | None,
     key: str | None,
     config: VestaConfig,
+    extra: dict[str, pyd.JsonValue] | None = None,
 ) -> dict[str, pyd.JsonValue]:
     """Build and validate a complete provider before any credential or config write."""
-    patch: dict[str, pyd.JsonValue] = {"kind": kind}
+    patch: dict[str, pyd.JsonValue] = {"kind": kind, **(extra or {})}
     if model is not None:
         patch["model"] = model
     if max_context_tokens is not None:
@@ -222,6 +224,7 @@ def _commit_sign_in(
     key: str | None,
     config: VestaConfig,
     credential_writes: dict[pl.Path, str] | None = None,
+    extra: dict[str, pyd.JsonValue] | None = None,
 ) -> str | None:
     """Validate from the latest store state and apply the whole sign-in as one serialized unit."""
     with config_write_lock():
@@ -231,6 +234,7 @@ def _commit_sign_in(
             max_context_tokens=max_context_tokens,
             key=key,
             config=config,
+            extra=extra,
         )
         return _apply_sign_in(provider, credential_writes=credential_writes)
 
@@ -301,6 +305,27 @@ def set_key_provider(
     return ProviderStatus(state=ProviderAuthState.AUTHENTICATED, kind=kind, model=reported)
 
 
+def set_custom_provider(
+    base_url: str,
+    key: str | None,
+    model: str,
+    max_context_tokens: int | None,
+    *,
+    config: VestaConfig,
+) -> ProviderStatus:
+    """Store an Anthropic-compatible endpoint; the key is optional because local servers ignore it."""
+    reported = _commit_sign_in(
+        "custom",
+        model=model,
+        max_context_tokens=max_context_tokens,
+        key=key,
+        config=config,
+        extra={"base_url": base_url},
+    )
+    logger.startup(f"Provider set to custom model={model}")
+    return ProviderStatus(state=ProviderAuthState.AUTHENTICATED, kind="custom", model=reported)
+
+
 _NonBlankCredential = tp.Annotated[str, pyd.StringConstraints(strip_whitespace=True, min_length=1)]
 
 
@@ -368,8 +393,9 @@ def _derive_kind_and_auth(config: VestaConfig) -> tuple[ProviderStatusKind, bool
     provider = config.provider
     if provider is None:
         return "none", False
-    if isinstance(provider, (OpenRouterConfig, ZaiConfig, KimiConfig)):
-        return provider.kind, bool(provider.key.get_secret_value())
+    if isinstance(provider, (OpenRouterConfig, ZaiConfig, KimiConfig, CustomConfig)):
+        # A custom endpoint needs no credential: its validated base_url is the whole sign-in.
+        return provider.kind, isinstance(provider, CustomConfig) or bool(provider.key.get_secret_value())
     if isinstance(provider, OpenAIConfig):
         try:
             _OpenAICredentials.model_validate_json(codex_proxy_auth_path().read_text())

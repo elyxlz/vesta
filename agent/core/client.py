@@ -640,6 +640,30 @@ def _kimi_sdk_settings(provider: cfg.KimiConfig) -> _SDKSettings:
     return env, _adaptive_thinking()
 
 
+def _custom_sdk_settings(provider: cfg.CustomConfig) -> _SDKSettings:
+    """Point the harness at any Anthropic Messages-compatible endpoint and map every model role to
+    the one served model, so background work never asks the endpoint for a Claude model it lacks."""
+    harness_model = _harness_model(provider)
+    key = provider.key.get_secret_value() if provider.key is not None else ""
+    env = {
+        "ANTHROPIC_BASE_URL": provider.base_url,
+        "ANTHROPIC_AUTH_TOKEN": key or "unused",
+        "ANTHROPIC_SMALL_FAST_MODEL": harness_model,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+    for name in (
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+    ):
+        env[name] = harness_model
+    if provider.max_context_tokens:
+        env.update(_context_cap_env(provider.max_context_tokens))
+    return env, _adaptive_thinking()
+
+
 def _openai_sdk_settings(provider: cfg.OpenAIConfig, state: vm.State) -> _SDKSettings:
     if not state.codex_proxy_url:
         raise RuntimeError("OpenAI subscription bridge not started before building client options")
@@ -674,6 +698,8 @@ def _provider_sdk_settings(provider: cfg.Provider, state: vm.State) -> _SDKSetti
         return _kimi_sdk_settings(provider)
     if isinstance(provider, cfg.OpenAIConfig):
         return _openai_sdk_settings(provider, state)
+    if isinstance(provider, cfg.CustomConfig):
+        return _custom_sdk_settings(provider)
     return _claude_sdk_settings(provider)
 
 

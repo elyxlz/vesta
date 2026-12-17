@@ -24,7 +24,7 @@ _THINKING_ENABLED_BUDGET_TOKENS = 10000
 _SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _CONFIG_WRITE_LOCK = threading.RLock()
 _ProviderModel = tp.Annotated[str, pyd.StringConstraints(strip_whitespace=True, min_length=1)]
-ProviderKind = tp.Literal["claude", "openrouter", "zai", "kimi", "openai"]
+ProviderKind = tp.Literal["claude", "openrouter", "zai", "kimi", "openai", "custom"]
 KeyProviderKind = tp.Literal["openrouter", "zai", "kimi"]
 ProviderAuthKind = tp.Literal["claude_oauth", "device_oauth", "subscription_key", "api_key"]
 
@@ -440,7 +440,31 @@ class OpenAIConfig(pyd.BaseModel):
     max_context_tokens: int | None = pyd.Field(default=None, ge=_CTX_MIN)
 
 
-Provider = tp.Annotated[ClaudeConfig | OpenRouterConfig | ZaiConfig | KimiConfig | OpenAIConfig, pyd.Field(discriminator="kind")]
+class CustomConfig(pyd.BaseModel):
+    """Any server that speaks the Anthropic Messages API (a local Ollama or vLLM, a gateway).
+
+    No catalog entry: the model is whatever the endpoint serves, so selection skips catalog checks.
+    The key is optional because local servers usually ignore it.
+    """
+
+    kind: tp.Literal["custom"] = "custom"
+    base_url: tp.Annotated[str, pyd.StringConstraints(strip_whitespace=True, min_length=1)]
+    key: pyd.SecretStr | None = None
+    model: _ProviderModel
+    max_context_tokens: int | None = pyd.Field(default=None, ge=_CTX_MIN)
+
+    @pyd.field_validator("base_url")
+    @classmethod
+    def _base_url_is_http(cls, value: str) -> str:
+        if not value.startswith(("http://", "https://")) or not value.split("://", 1)[1]:
+            raise ValueError("base_url must be an http(s) URL")
+        return value.rstrip("/")
+
+
+Provider = tp.Annotated[
+    ClaudeConfig | OpenRouterConfig | ZaiConfig | KimiConfig | OpenAIConfig | CustomConfig,
+    pyd.Field(discriminator="kind"),
+]
 
 
 def validate_provider_selection(provider: Provider) -> None:
@@ -449,7 +473,7 @@ def validate_provider_selection(provider: Provider) -> None:
     Provider catalogs change faster than agent config. VestaConfig therefore validates the stable
     on-disk shape only; PUT/PATCH calls this boundary check before accepting a new selection.
     """
-    if not isinstance(provider, OpenRouterConfig):
+    if not isinstance(provider, (OpenRouterConfig, CustomConfig)):
         _validate_catalog_provider(provider.kind, provider.model, provider.max_context_tokens)
 
 
