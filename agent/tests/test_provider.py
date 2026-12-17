@@ -11,6 +11,7 @@ import core.config as cfg
 from core.config import (
     ClaudeConfig,
     ClaudeOAuth,
+    CustomConfig,
     KimiConfig,
     OpenAIConfig,
     OpenRouterConfig,
@@ -34,6 +35,7 @@ from core.provider import (
     is_terminal_provider_error,
     observed_provider_failure,
     set_claude,
+    set_custom_provider,
     set_key_provider,
     set_openai,
 )
@@ -74,6 +76,17 @@ def test_derive_zai_authenticated_with_key():
 def test_derive_kimi_authenticated_with_key():
     config = _cfg(KimiConfig.model_validate({"model": "kimi-for-coding", "key": "kimi-key"}))
     assert _derive_kind_and_auth(config) == ("kimi", True)
+
+
+def test_derive_custom_authenticated_without_key():
+    config = _cfg(CustomConfig.model_validate({"base_url": "http://127.0.0.1:11434", "model": "m"}))
+    assert _derive_kind_and_auth(config) == ("custom", True)
+
+
+@pytest.mark.parametrize("base_url", ["", "  ", "ftp://host", "http://", "localhost:11434"])
+def test_custom_rejects_non_http_base_url(base_url):
+    with pytest.raises(pyd.ValidationError):
+        CustomConfig.model_validate({"base_url": base_url, "model": "m"})
 
 
 _CREDS = json.dumps({"claudeAiOauth": {"accessToken": "a", "expiresAt": 2**62}})
@@ -555,3 +568,36 @@ async def test_get_usage_propagates_usage_fetch_error(prov, monkeypatch):
     monkeypatch.setattr(provider_mod, "_fetch_usage_json", fake_fetch)
     with pytest.raises(UsageError):
         await get_usage(cfg.VestaConfig())
+
+
+def test_set_custom_writes_nested_provider_to_store(prov):
+    status = set_custom_provider("http://127.0.0.1:11434/", None, "local-model:latest", 200_000, config=prov)
+    assert status.state == ProviderAuthState.AUTHENTICATED
+    assert status.kind == "custom"
+    assert read_config_store()["provider"] == {
+        "kind": "custom",
+        "base_url": "http://127.0.0.1:11434/",
+        "model": "local-model:latest",
+        "max_context_tokens": 200_000,
+    }
+    fresh = cfg.VestaConfig()
+    assert isinstance(fresh.provider, CustomConfig)
+    assert fresh.provider.base_url == "http://127.0.0.1:11434"
+    assert fresh.provider.key is None
+    assert derive_status(fresh).kind == "custom"
+
+
+def test_set_custom_skips_catalog_and_keeps_key(prov):
+    set_custom_provider("https://gateway.example/anthropic", "gw-secret", "any-model-name", None, config=prov)
+    assert read_config_store()["provider"] == {
+        "kind": "custom",
+        "base_url": "https://gateway.example/anthropic",
+        "model": "any-model-name",
+        "key": "gw-secret",
+    }
+
+
+def test_set_custom_rejects_bad_url_before_writing(prov):
+    with pytest.raises(ValueError):
+        set_custom_provider("not-a-url", None, "m", None, config=prov)
+    assert read_config_store() == {}

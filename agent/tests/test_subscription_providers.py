@@ -2,7 +2,7 @@
 
 import core.config as cfg
 from core.client import KIMI_ANTHROPIC_URL, ZAI_ANTHROPIC_URL, build_client_options
-from core.config import KimiConfig, OpenAIConfig, ZaiConfig
+from core.config import CustomConfig, KimiConfig, OpenAIConfig, ZaiConfig
 
 
 def test_build_client_options_routes_to_zai(tmp_path, state):
@@ -122,3 +122,35 @@ def test_build_client_options_routes_openai_through_subscription_bridge(tmp_path
     assert options.env["ANTHROPIC_SMALL_FAST_MODEL"] == "gpt-5.6-luna[1m]"
     assert options.env["CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK"] == "1"
     assert options.thinking is not None and options.thinking["type"] == "adaptive"
+
+
+def test_build_client_options_routes_to_custom_endpoint(tmp_path, state):
+    config = cfg.VestaConfig(
+        agent_dir=tmp_path / "agent",
+        provider=CustomConfig(base_url="http://127.0.0.1:11434/", model="local-model:latest", max_context_tokens=200_000),
+    )
+    config.agent_dir.mkdir(parents=True)
+    (config.agent_dir / "MEMORY.md").write_text("test memory")
+
+    options = build_client_options(config, state)
+
+    assert options.model == "local-model:latest"
+    assert options.env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:11434"
+    assert options.env["ANTHROPIC_AUTH_TOKEN"] == "unused"
+    for name in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"):
+        assert options.env[name] == "local-model:latest"
+    assert options.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "200000"
+
+
+def test_build_client_options_custom_endpoint_sends_key_when_set(tmp_path, state):
+    config = cfg.VestaConfig(
+        agent_dir=tmp_path / "agent",
+        provider=CustomConfig(base_url="https://gateway.example/anthropic", model="m", key="gw-secret"),
+    )
+    config.agent_dir.mkdir(parents=True)
+    (config.agent_dir / "MEMORY.md").write_text("test memory")
+
+    options = build_client_options(config, state)
+
+    assert options.env["ANTHROPIC_AUTH_TOKEN"] == "gw-secret"
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in options.env

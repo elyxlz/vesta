@@ -52,7 +52,16 @@ from .events import EventBus, SnapshotConfig, SnapshotEvent, VestaEvent
 from .helpers import get_memory_path
 from .models import State
 from .personalities import read_personality_catalog
-from .provider import ProviderAuthState, UsageError, clear_provider, get_usage, set_claude, set_key_provider, set_openai
+from .provider import (
+    ProviderAuthState,
+    UsageError,
+    clear_provider,
+    get_usage,
+    set_claude,
+    set_custom_provider,
+    set_key_provider,
+    set_openai,
+)
 
 logger = logging.getLogger("vesta.api")
 
@@ -288,11 +297,19 @@ class _OpenAISignIn(pyd.BaseModel):
     credentials: str
 
 
+class _CustomSignIn(pyd.BaseModel):
+    kind: tp.Literal["custom"]
+    base_url: _NonEmptyString
+    model: _NonEmptyString
+    max_context_tokens: int | None = None
+    key: _NonEmptyString | None = None
+
+
 _ProviderSignIn = tp.Annotated[
-    _ClaudeSignIn | _KeySignIn | _OpenAISignIn,
+    _ClaudeSignIn | _KeySignIn | _OpenAISignIn | _CustomSignIn,
     pyd.Field(discriminator="kind"),
 ]
-_SIGN_IN_ADAPTER: pyd.TypeAdapter[_ClaudeSignIn | _KeySignIn | _OpenAISignIn] = pyd.TypeAdapter(_ProviderSignIn)
+_SIGN_IN_ADAPTER: pyd.TypeAdapter[_ClaudeSignIn | _KeySignIn | _OpenAISignIn | _CustomSignIn] = pyd.TypeAdapter(_ProviderSignIn)
 
 
 class _ProviderPrefs(pyd.BaseModel):
@@ -368,6 +385,10 @@ async def _provider_put_handler(request: web.Request) -> web.Response:
             state.provider_status = await asyncio.to_thread(
                 set_key_provider, signin.kind, signin.key, signin.model, signin.max_context_tokens, config=config
             )
+        elif isinstance(signin, _CustomSignIn):
+            state.provider_status = await asyncio.to_thread(
+                set_custom_provider, signin.base_url, signin.key, signin.model, signin.max_context_tokens, config=config
+            )
         else:
             state.provider_status = await asyncio.to_thread(
                 set_openai, signin.credentials, signin.model, signin.max_context_tokens, config=config
@@ -402,7 +423,7 @@ async def _provider_patch_handler(request: web.Request) -> web.Response:
         isinstance(patch.get("model"), str)
         and "max_context_tokens" not in patch
         and config.provider is not None
-        and config.provider.kind not in {"claude", "openrouter"}
+        and config.provider.kind not in {"claude", "openrouter", "custom"}
     ):
         patch["max_context_tokens"] = provider_context_default(config.provider.kind, tp.cast("str", patch["model"]))
     return await _validate_and_store(config, {"provider": patch}, label="provider")
