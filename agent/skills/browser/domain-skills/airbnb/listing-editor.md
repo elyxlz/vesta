@@ -53,3 +53,8 @@ section being edited, never by text across the whole page.
   on channel-managed listings. Dates beyond the channel manager's push window stay closed.
 - Displayed prices can differ from the channel manager's by Airbnb-side promotions (e.g. a
   new-listing discount), not only by the channel's price correction.
+
+## Discounts on listings connected to a channel manager
+- Read discounts at `/multicalendar/<id>/discounts`: weekly, monthly, last minute and early bird.
+- Read cancellation at `/multicalendar/<id>/cancellation`: the policy plus the non-refundable option %.
+- When a channel manager owns pricing, the editor opens, but typing does not register, Salva stays disabled, and a modal points to the "software di gestione". Change them in the channel manager, or have the host try from their own account.
