@@ -86,6 +86,44 @@ def test_dead_daemon_record_goes_red(tmp_path):
     assert "RED daemon ghost" in run.stdout
 
 
+def _voice_home(tmp_path: pl.Path, status_script: str) -> pl.Path:
+    home = _healthy_home(tmp_path)
+    (home / "agent" / "data" / "daemons" / "voice.pid").write_text(f"{os.getpid()} 12345")
+    fake_voice = home / "bin" / "voice"
+    fake_voice.write_text(f"#!/bin/sh\n{status_script}\n")
+    fake_voice.chmod(0o755)
+    return home
+
+
+def test_a_voice_daemon_with_roles_off_reports_red(tmp_path):
+    # The daemon answers every call and ends it with not_configured, so its own record reads green.
+    home = _voice_home(tmp_path, """echo '{"stt": {"on": false}, "tts": {"on": false}}'""")
+
+    run = _run(home)
+
+    assert run.returncode == 1, run.stdout + run.stderr
+    assert "OK  daemon voice is running" in run.stdout
+    assert "RED voice daemon runs but role(s) off: stt tts" in run.stdout
+
+
+def test_a_voice_daemon_with_both_roles_on_stays_green(tmp_path):
+    home = _voice_home(tmp_path, """echo '{"stt": {"on": true}, "tts": {"on": true}}'""")
+
+    run = _run(home)
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "OK  voice stt and tts are on" in run.stdout
+
+
+def test_an_unreadable_voice_status_reports_red(tmp_path):
+    home = _voice_home(tmp_path, "exit 1")
+
+    run = _run(home)
+
+    assert run.returncode == 1, run.stdout + run.stderr
+    assert "RED voice status unreadable" in run.stdout
+
+
 def test_error_storm_in_a_recent_log_goes_red(tmp_path):
     # The RED must survive the loop: a counter incremented in a pipeline subshell is lost by the
     # time the exit code is computed, which turns a red probe into a green exit.
