@@ -511,6 +511,19 @@ def test_cmd_send_still_lints_text_when_attaching(tmp_path, monkeypatch, capsys)
     assert "error" in json.loads(capsys.readouterr().err)
 
 
+def test_cmd_send_lint_rejection_names_the_offending_bubble(tmp_path, monkeypatch, capsys):
+    sent = _capture_socket_request(monkeypatch)
+    wall = "x" * 300
+
+    with pytest.raises(SystemExit):
+        commands.cmd_send(_send_args(tmp_path, message=["one", wall, "three"]))
+
+    assert sent == []
+    err = json.loads(capsys.readouterr().err)
+    assert err["bubble_index"] == 1
+    assert err["bubble"] == wall
+
+
 def test_cmd_send_requires_text_or_attach(tmp_path, monkeypatch, capsys):
     _capture_socket_request(monkeypatch)
 

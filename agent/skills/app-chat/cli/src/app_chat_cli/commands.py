@@ -47,10 +47,11 @@ def cmd_send(args: argparse.Namespace) -> None:
     if not args.longform:
         # Lint every bubble before sending any of it, so a malformed bubble never leaves a
         # half-sent waterfall behind.
-        for bubble in bubbles:
+        for index, bubble in enumerate(bubbles):
             reason = bubble_lint_reason(bubble)
             if reason:
-                _fail({"error": reason})
+                # Name the offending bubble, so the fix never needs a probe send to find it.
+                _fail({"error": reason, "bubble_index": index, "bubble": bubble})
 
     sock_path = pl.Path(args.socket or (pl.Path.home() / ".app-chat" / "app-chat.sock"))
 
