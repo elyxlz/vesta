@@ -87,7 +87,7 @@ passed through by our wrapper:
 
 ```bash
 INBOX_ID=$(agentmail status | python3 -c "import sys,json; print(json.load(sys.stdin)['inbox_id'])")
-agentmail inboxes:messages send \
+agentmail inboxes messages send \
   --inbox-id "$INBOX_ID" \
   --to <your-personal-email> \
   --subject "test from $AGENT_NAME" \
