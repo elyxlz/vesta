@@ -58,3 +58,7 @@ section being edited, never by text across the whole page.
 - Read discounts at `/multicalendar/<id>/discounts`: weekly, monthly, last minute and early bird.
 - Read cancellation at `/multicalendar/<id>/cancellation`: the policy plus the non-refundable option %.
 - When a channel manager owns pricing, the editor opens, but typing does not register, Salva stays disabled, and a modal points to the "software di gestione". Change them in the channel manager, or have the host try from their own account.
+- Octorate (per its community documentation): Booking Engine EVO > Sconti, create the discount, switch "Invia a Airbnb" on, Salva.
+  - Early booking lead time ("Giorni di Anticipo") must be 28, 30, or a multiple of those (3 months is 90); last minute is 28 days or fewer.
+  - One condition per discount; last minute and long stay cannot be combined. All Airbnb discounts share the same dates and rooms; when two overlap, Airbnb keeps the last saved.
+  - Weekly and monthly discounts live in Octorate's Airbnb listing edit section, and a Booking Engine EVO discount sent to Airbnb can overwrite them.

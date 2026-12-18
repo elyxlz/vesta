@@ -25,5 +25,5 @@ your inbox"). The link must be opened on the same device, is single-use, and exp
 
 ## Session and page traps
 - The session can drop within about 20 minutes even during active use, and it always drops when the browser idles out. Batch the work right after a login.
-- To check state without navigating, use `list_tabs()`: a tab on `/octobook/user/dashboard.xhtml` means logged in. Only `/octobook/` or recaptcha frames means the login page.
+- A logged-out session keeps the requested URL (e.g. `reservation/list.xhtml`) and the title "Octorate" but renders the login form, so neither the URL, the title, nor a `list_tabs()` entry proves a session. Read the body: Username/Password fields mean logged out; a signed-in page has its iframe content loaded.
 - Blue notice banners (security notices, product news) cover the top of every page and swallow clicks on filter bars and "..." menus. Close the banner first. Click coordinates taken from a clean page then land on the banner.
