@@ -4,18 +4,19 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "agentmail"
-version = "0.5.8"
+version = "2.0.33"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "anyio" },
     { name = "httpx" },
     { name = "pydantic" },
     { name = "pydantic-core" },
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/09/5c/85ca86daa8cbac5f02fd623e2413d27e2b2a08fa4de5aef776a4dc1f6ee9/agentmail-0.5.8.tar.gz", hash = "sha256:085eb0e847593f87315712102f86a249b52bea93359c477c48d6d646883dde5f", size = 142977, upload-time = "2026-07-15T07:57:06.301Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c7/c7/80969cbd82f8dd1d2b9fa02cfaaabe088d6822313f83fd2d43b444a48f0f/agentmail-2.0.33.tar.gz", hash = "sha256:e95d884f2aa50dcb30f56bb41ed45be150fb0b475a979cba1420319ec26ee023", size = 309157, upload-time = "2026-12-17T22:18:51.762Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/dc/6f/1ee48bdf4a3dd64bde84f79109417e890a60edb119cd9d8024e46442b319/agentmail-0.5.8-py3-none-any.whl", hash = "sha256:e9479bf2d5c473ffbe6874d67a1a3679071e4eb99a4bc9f192473082ec4befd3", size = 307190, upload-time = "2026-07-15T07:57:04.948Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/df/28f1803b81abbab96744af0cb89fc7cae785497408c28699763f69fd268b/agentmail-2.0.33-py3-none-any.whl", hash = "sha256:41da542529f8dadb20e81fb893847ba56b9d5627d4da83bfa73821506443ca37", size = 656121, upload-time = "2026-12-17T22:18:50.307Z" },
 ]
 
 [[package]]
@@ -37,7 +38,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agentmail", specifier = ">=0.4" },
+    { name = "agentmail", specifier = ">=2.0" },
     { name = "click", specifier = ">=8.1" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },

@@ -12,6 +12,7 @@ import sys
 
 import click
 from agentmail import AgentMail
+from agentmail.inboxes import CreateInboxRequest
 
 from agentmail_bridge import disposable_mail
 from agentmail_bridge.config import (
@@ -116,15 +117,22 @@ def _create_inbox_for_existing_account(username: str) -> dict:
     """--skip-signup path: caller already set AGENTMAIL_API_KEY."""
     key = os.environ[AGENTMAIL_API_KEY_ENV].strip()
     client = AgentMail(api_key=key)
-    inbox = client.inboxes.create(
-        username=username,
-        display_name=agent_name(),
-        client_id=f"vesta-{agent_name()}",
-    )
+    # Sign-up already creates the username's inbox; reuse it rather than create a second.
+    existing = [i for i in client.inboxes.list().inboxes if i.inbox_id.split("@")[0] == username]
+    if existing:
+        inbox = existing[0]
+    else:
+        inbox = client.inboxes.create(
+            request=CreateInboxRequest(
+                username=username,
+                display_name=agent_name(),
+                client_id=f"vesta-{agent_name()}",
+            )
+        )
     return {
         "api_key": key,
         "inbox_id": inbox.inbox_id,
-        "email_address": inbox.email_address,
+        "email_address": inbox.email,
     }
 
 
@@ -180,7 +188,7 @@ def _print_summary(inbox: dict, webhook_url: str) -> None:
     click.echo(f"  webhook: {webhook_url}")
     click.echo(f"  npm cli: {NPM_CLI_BIN}")
     click.echo("\nfor send / list / etc., the wrapper passes through to the official CLI:")
-    click.echo(f"  agentmail inboxes:messages send --inbox-id {inbox['inbox_id']} \\")
+    click.echo(f"  agentmail inboxes messages send --inbox-id {inbox['inbox_id']} \\")
     click.echo("    --to recipient@example.com --subject 'hi' --text 'hello'")
     click.echo("\nnext: start the local webhook receiver (it registers its own public port)")
     click.echo("  agentmail daemon start")
@@ -232,7 +240,7 @@ def setup_cmd(username: str | None, use_prompt: bool, skip_signup: bool) -> None
 
     # Install the npm CLI for passthrough before the webhook step so that even
     # a partial setup (e.g. webhook fails because VESTAD_TUNNEL isn't set yet)
-    # leaves the agent able to use `agentmail inboxes:messages send` etc.
+    # leaves the agent able to use `agentmail inboxes messages send` etc.
     click.echo("")
     _install_npm_cli()
 

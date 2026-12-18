@@ -27,10 +27,10 @@ agentmail status
 agentmail teardown
 
 # Passthrough to the official CLI (full reference: https://docs.agentmail.to/integrations/cli)
-agentmail inboxes:messages send --inbox-id <id> --to <addr> --subject <s> --text <t>
-agentmail inboxes:messages reply --inbox-id <id> --message-id <id> --text <t>
-agentmail inboxes:threads list --inbox-id <id>
-agentmail inboxes:messages list --inbox-id <id>
+agentmail inboxes messages send --inbox-id <id> --to <addr> --subject <s> --text <t>
+agentmail inboxes messages reply --inbox-id <id> --message-id <id> --text <t>
+agentmail inboxes threads list --inbox-id <id>
+agentmail inboxes messages list --inbox-id <id>
 agentmail webhooks list
 agentmail --help                                                 # both Vesta verbs and passthrough help
 ```
@@ -42,7 +42,7 @@ The `--inbox-id` is in `agentmail status` (key `inbox_id`).
 Use the upstream verb:
 
 ```bash
-agentmail inboxes:messages send \
+agentmail inboxes messages send \
   --inbox-id "$(agentmail status | jq -r .inbox_id)" \
   --to recipient@example.com \
   --subject "Hello" \
@@ -55,11 +55,11 @@ body verbatim on failure. Pass both `--text` and `--html` when you can -
 text-only sends score worse on spam filters; HTML-only breaks for clients
 that strip HTML.
 
-To reply on the same thread, use `inboxes:messages reply` (the upstream
+To reply on the same thread, use `inboxes messages reply` (the upstream
 CLI sets `In-Reply-To` and `References` correctly):
 
 ```bash
-agentmail inboxes:messages reply \
+agentmail inboxes messages reply \
   --inbox-id <inbox_id> \
   --message-id "<inbound-message-id>" \
   --text "Tomorrow at 1pm works."
@@ -103,5 +103,3 @@ can coexist; each inbound notification is tagged with its `source` for routing.
 | Send fails with 401 | `AGENTMAIL_API_KEY` missing or rotated | Re-run `agentmail setup`, or `source ~/.bashrc` if just rotated |
 | Send fails with 429 | Hit the 100/day or 3,000/month cap | Wait, or upgrade to a paid plan |
 | Inbound never arrives | Webhook can't reach the local service | `agentmail status` must show `webhook_url`; `agentmail daemon status` must report it running on a port (registered public) |
-| Send fails: `string was used where mapping is expected` on `--headers` | Upstream bug: an angle-bracketed Message-Id (`In-Reply-To=<msg-id>`) makes the CLI read the leading `<` as a YAML list | Use `inboxes:messages reply --message-id "<parent-id>"`; it sets `In-Reply-To`/`References` server-side |
-| Send fails: `Invalid input: expected string, received object` on `subject` | Upstream bug: a `": "` in `--subject` is parsed as a YAML mapping | Drop the space (`Re:topic`) or avoid `": "`; or use `inboxes:messages reply`, which derives the subject from the parent |
