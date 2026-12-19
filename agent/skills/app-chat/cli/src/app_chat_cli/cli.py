@@ -66,6 +66,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Bypass the bubble lint for genuine reference material (a brief, code block, or list they asked for)",
     )
+    send_p.add_argument(
+        "--silence-ok",
+        default=None,
+        metavar="REASON",
+        help="Why this send cannot wait although 3 turns in a row already went unanswered (bypasses the silence lint)",
+    )
 
     attachments_p = sub.add_parser("attachments", help="Inspect and clean up attachment disk usage")
     att_sub = attachments_p.add_subparsers(dest="action")

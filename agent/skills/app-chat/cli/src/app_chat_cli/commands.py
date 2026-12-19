@@ -12,6 +12,7 @@ import typing as tp
 
 from app_chat_cli import attachments
 from app_chat_cli.bubblelint import bubble_lint_reason
+from app_chat_cli.silencelint import silence_lint_reason
 from app_chat_cli.store import Store, store_path
 
 
@@ -53,6 +54,14 @@ def cmd_send(args: argparse.Namespace) -> None:
                 _fail({"error": reason})
 
     sock_path = pl.Path(args.socket or (pl.Path.home() / ".app-chat" / "app-chat.sock"))
+
+    silence_ok = getattr(args, "silence_ok", None)
+    if silence_ok is None:
+        reason = silence_lint_reason(store_path(sock_path.parent))
+        if reason:
+            _fail({"error": reason})
+    elif not silence_ok.strip():
+        _fail({"error": "--silence-ok needs the actual reason, not an empty string"})
 
     if not sock_path.exists():
         _fail({"error": f"daemon not running (no socket at {sock_path})"})
