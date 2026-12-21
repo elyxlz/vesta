@@ -382,6 +382,8 @@ def _apply_forward(state: _Compose, req: SendRequest, acc: str | None) -> None:
 def _compose(req: SendRequest, acc: str | None, user: str, display: str) -> Outbound:
     """Resolve reply/forward defaults and validate into a complete Outbound."""
     cc_explicit = req.cc is not None and len(req.cc) > 0
+    if req.reply_to_uid and not (req.body or "").strip() and not req.body_html:
+        sys.exit("reply has no text of its own: --body is empty (did a command substitution fail?)")
     state = _Compose(to=req.to, subject=req.subject, body=req.body, cc=list(req.cc or []))
     if req.reply_to_uid:
         _apply_reply(state, req, acc, cc_explicit)
