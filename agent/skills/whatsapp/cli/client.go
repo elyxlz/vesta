@@ -151,6 +151,11 @@ func newWhatsAppClient(dataDir, notificationsDir, instance string, readOnly bool
 	waStore.DeviceProps.HistorySyncConfig.RecentSyncDaysLimit = proto.Uint32(730)
 	waStore.DeviceProps.HistorySyncConfig.SupportGroupHistory = proto.Bool(true)
 
+	// The baked-in WA version lags the server minimum; a stale one is rejected with 405.
+	if v, err := whatsmeow.GetLatestVersion(context.Background(), nil); err == nil {
+		waStore.SetWAVersion(*v)
+	}
+
 	// Ban-avoidance: present as a real Chrome-on-Linux client instead of
 	// whatsmeow's giveaway default Os="whatsmeow"/PlatformType=UNKNOWN. A lazy
 	// fingerprint tell; not sufficient alone (behaviour dominates), but free.
