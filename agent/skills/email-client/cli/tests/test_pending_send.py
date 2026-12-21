@@ -398,3 +398,44 @@ def test_a_delayed_send_is_refused_when_no_daemon_can_dispatch_it(tmp_path, monk
         smtp_send.send(smtp_send.SendRequest(to="bob@example.com", subject="Hello", body="Body", account="personal"))
 
     assert pending_send.list_pending(tmp_path) == []
+
+
+@pytest.mark.parametrize("body", ["", "  \n"])
+def test_a_reply_with_no_text_of_its_own_is_refused_before_fetching(tmp_path, monkeypatch, body):
+    monkeypatch.setenv("EMAIL_CLIENT_DIR", str(tmp_path))
+    _patch_account(monkeypatch)
+    _patch_daemon(monkeypatch, running=True)
+    monkeypatch.setattr(smtp_send, "fetch_original", lambda *_args: pytest.fail("must not fetch"))
+
+    with pytest.raises(SystemExit, match="no text of its own"):
+        smtp_send.send(smtp_send.SendRequest(reply_to_uid="10", to=None, subject=None, body=body, account="personal"))
+
+    assert pending_send.list_pending(tmp_path) == []
+
+
+def test_a_reply_with_text_still_composes_with_the_quote(monkeypatch):
+    monkeypatch.setattr(smtp_send, "fetch_original", lambda *_args: _original_message())
+
+    out = smtp_send._compose(
+        smtp_send.SendRequest(reply_to_uid="10", to=None, subject=None, body="Thanks"),
+        "personal",
+        "me@example.com",
+        "Me",
+    )
+
+    assert out.to == "alice@example.com"
+    assert out.body.startswith("Thanks")
+    assert "> Original body" in out.body
+
+
+def test_a_forward_with_no_note_is_still_allowed(monkeypatch):
+    monkeypatch.setattr(smtp_send, "fetch_original", lambda *_args: _original_message())
+
+    out = smtp_send._compose(
+        smtp_send.SendRequest(forward_uid="11", to="bob@example.com", subject=None, body=""),
+        "personal",
+        "me@example.com",
+        "Me",
+    )
+
+    assert "Forwarded message" in out.body
