@@ -530,6 +530,8 @@ def _refuse_bad_title(title):
 IDENTITY_SENTINEL = "[Unknown]"
 IDENTITY_WORD = re.compile(r"[^\W\d_]+")
 MIN_IDENTITY_WORD_LEN = 4
+# Connective words of a "First Last, goes by Nick" Name line; they name nobody.
+NAME_LINE_FILLER = frozenset({"goes", "known", "called", "prefers", "also"})
 
 
 def identity_words(home: Path) -> dict[str, str]:
@@ -544,7 +546,12 @@ def identity_words(home: Path) -> dict[str, str]:
             name = line.removeprefix("- **Name**:").split("(", maxsplit=1)[0].strip()
             names.append(("the user's name", "" if name == IDENTITY_SENTINEL else name))
     names.extend(("a contact's name", path.stem) for path in (home / ".contacts").glob("*.md"))
-    return {word: kind for kind, name in names for word in IDENTITY_WORD.findall(name.lower()) if len(word) >= MIN_IDENTITY_WORD_LEN}
+    return {
+        word: kind
+        for kind, name in names
+        for word in IDENTITY_WORD.findall(name.lower())
+        if len(word) >= MIN_IDENTITY_WORD_LEN and word not in NAME_LINE_FILLER
+    }
 
 
 def refuse_identifying(body: str) -> str | None:

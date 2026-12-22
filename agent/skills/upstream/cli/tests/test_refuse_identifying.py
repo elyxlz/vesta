@@ -56,6 +56,13 @@ def test_the_identity_sentinel_and_its_annotation_name_nobody(scratch_home):
     assert cli.refuse_identifying("unknown identity sentinel, verbatim until birth") is None
 
 
+def test_name_line_filler_names_nobody_but_the_nickname_still_does(scratch_home):
+    (scratch_home / "agent").mkdir()
+    (scratch_home / "agent" / "MEMORY.md").write_text("- **Name**: Zephrine Quillbrook, goes by Zephyrus\n")
+    assert cli.refuse_identifying("the agent goes silent, also known as called off") is None
+    assert cli.refuse_identifying("Zephyrus asked") == "the user's name"
+
+
 def test_a_box_with_no_memory_and_no_contacts_refuses_nothing(scratch_home):
     assert cli.refuse_identifying("Zephrine") is None
 
