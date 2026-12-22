@@ -171,6 +171,8 @@ Hold a live call in your own voice (the `voice` skill's TTS) and hear the other 
 `react`, `revoke-message`, `download-media`, `create-group`, `leave-group`, `rename-group`,
 `set-group-description`, `set-group-photo`, `get-group-invite-link`, `update-group-participants`,
 `archive-chat`, `delete-chat`, `remove-contact`.
+WhatsApp can refuse to add someone to a group (their privacy settings); `create-group` and
+`update-group-participants` name who was refused, and the fix is to send them the `get-group-invite-link` link.
 
 ## Rules
 

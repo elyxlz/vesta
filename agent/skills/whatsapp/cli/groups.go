@@ -44,7 +44,11 @@ func (wac *WhatsAppClient) CreateGroup(name string, participants []string) (bool
 	if resp.JID.String() != "" {
 		wac.store.StoreChat(resp.JID.String(), name, time.Now())
 	}
-	return true, fmt.Sprintf("Group '%s' created successfully", name)
+	msg := fmt.Sprintf("Group '%s' created successfully", name)
+	if failed := failedParticipants(resp.Participants); len(failed) > 0 {
+		msg += "; but WhatsApp did not add: " + strings.Join(failed, ", ") + ". Send them the invite link (get-group-invite-link) instead"
+	}
+	return true, msg
 }
 
 func (wac *WhatsAppClient) LeaveGroup(groupIdentifier string) (bool, string) {
@@ -167,11 +171,39 @@ func (wac *WhatsAppClient) UpdateGroupParticipants(groupIdentifier, action strin
 		return false, "Invalid action: must be 'add', 'remove', 'promote', or 'demote'"
 	}
 
-	_, err = wac.client.UpdateGroupParticipants(context.Background(), jid, participantJIDs, changeType)
+	result, err := wac.client.UpdateGroupParticipants(context.Background(), jid, participantJIDs, changeType)
 	if err != nil {
 		return false, fmt.Sprintf("Failed to update participants: %v", err)
 	}
+	if failed := failedParticipants(result); len(failed) > 0 {
+		list := strings.Join(failed, ", ")
+		if len(failed) == len(participantJIDs) {
+			return false, fmt.Sprintf("WhatsApp rejected the %s for: %s. For an add, send them the invite link (get-group-invite-link) instead", action, list)
+		}
+		return true, fmt.Sprintf("Partially %sed participants; WhatsApp rejected: %s", action, list)
+	}
 	return true, fmt.Sprintf("Successfully %sed participants", action)
+}
+
+// failedParticipants lists participants WhatsApp refused individually while the
+// request itself succeeded; 403 means their privacy settings block being added.
+func failedParticipants(ps []types.GroupParticipant) []string {
+	var out []string
+	for _, p := range ps {
+		if p.Error == 0 {
+			continue
+		}
+		who := p.JID.User
+		if !p.PhoneNumber.IsEmpty() {
+			who = "+" + p.PhoneNumber.User
+		}
+		reason := fmt.Sprintf("error %d", p.Error)
+		if p.Error == 403 {
+			reason = "403, privacy settings block adds"
+		}
+		out = append(out, fmt.Sprintf("%s (%s)", who, reason))
+	}
+	return out
 }
 
 func parseParticipantJIDs(participants []string) ([]types.JID, error) {
