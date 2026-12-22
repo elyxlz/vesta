@@ -128,6 +128,24 @@ def test_empty_message_is_not_an_error(monkeypatch, capsys):
     assert out["body_format"] == "text"
 
 
+class _Addr:
+    def __init__(self, full):
+        self.full = full
+
+
+def test_cc_recipients_are_listed(monkeypatch, capsys):
+    """A sent copy must show who was copied, or a --cc send cannot be verified."""
+    msg = _Msg(text="hi")
+    msg.cc_values = (_Addr("Ann Example <ann@example.com>"), _Addr("bob@example.com"))
+    out = _run(monkeypatch, capsys, msg)
+    assert out["cc"] == "Ann Example <ann@example.com>, bob@example.com"
+
+
+def test_no_cc_is_an_empty_string(monkeypatch, capsys):
+    out = _run(monkeypatch, capsys, _Msg(text="hi"))
+    assert out["cc"] == ""
+
+
 def test_script_and_style_text_is_dropped():
     assert imap._html_to_text("<script>bad()</script>keep") == "keep"
     assert imap._html_to_text("<style>.a{color:red}</style>keep") == "keep"

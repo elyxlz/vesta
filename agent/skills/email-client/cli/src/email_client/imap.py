@@ -414,6 +414,11 @@ def _to_full(msg) -> str:
     return ", ".join(a.full for a in msg.to_values)
 
 
+def _cc_full(msg) -> str:
+    """Return the joined ``Cc`` header values, preserving display names."""
+    return ", ".join(a.full for a in msg.cc_values)
+
+
 def _safe_filename(name: str | None, fallback: str) -> str:
     """Sanitize a filename for safe disk write: strip path separators and nulls."""
     if not name:
@@ -618,6 +623,7 @@ def cmd_get(args):
         out = {
             "from": _from_full(m),
             "to": _to_full(m),
+            "cc": _cc_full(m),
             "subject": m.subject,
             "date": m.date_str,
             "body": body[: args.body_chars],
