@@ -8,6 +8,7 @@ in a report the agent prints.
 from __future__ import annotations
 
 import asyncio
+import os
 import pathlib as pl
 
 from . import display, handover_state
@@ -18,6 +19,9 @@ from .procs import run_capture
 from .runtime_paths import Paths
 
 VERSION_PROBE_TIMEOUT_SECS = 10
+# `handover.start` refuses without these (vestad sets them; VESTAD_PUBLIC_URL is unset when no tunnel
+# or LAN gateway exists), so a report that called the handover ready without them would be wrong.
+HANDOVER_ENV = ("VESTAD_PUBLIC_URL", "AGENT_NAME")
 
 
 async def _probe(argv: list[str]) -> str:
@@ -61,6 +65,14 @@ def _tree_bytes(root: pl.Path) -> int:
     return sum(path.stat().st_size for path in root.rglob("*") if path.is_file()) if root.is_dir() else 0
 
 
+def handover_readiness(paths: Paths) -> dict[str, p.JsonValue]:
+    """Stream binaries plus the environment `handover.start` needs, so `ready` predicts a start."""
+    stream = display.stream_readiness(paths)
+    missing = [str(m) for m in stream["missing"]] if isinstance(stream["missing"], list) else []
+    missing += [name for name in HANDOVER_ENV if not os.environ.get(name)]
+    return {"ready": not missing, "missing": missing}
+
+
 async def report(state: State) -> dict[str, p.JsonValue]:
     paths = state.paths
     return {
@@ -68,7 +80,7 @@ async def report(state: State) -> dict[str, p.JsonValue]:
         "engines": {**routes(paths), "versions": await versions(paths)},
         "sessions": sessions_mod.listing(state.table),
         "artifacts": {"root": str(paths.artifacts), "bytes": await asyncio.to_thread(_tree_bytes, paths.artifacts)},
-        "handover": {**display.stream_readiness(paths), **handover_state.diagnostic(state.handover)},
+        "handover": {**handover_readiness(paths), **handover_state.diagnostic(state.handover)},
         "last_error": dict(state.last_error) if state.last_error is not None else None,
     }
 

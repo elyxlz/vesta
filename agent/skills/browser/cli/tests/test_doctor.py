@@ -65,6 +65,8 @@ def test_doctor_reports_a_ready_handover_and_no_live_handover(tmp_path, monkeypa
     env["VESTA_BROWSER_NOVNC_DIR"] = str(novnc.parent)
     env["VESTA_BROWSER_X11_DIR"] = str(x11_dir)
     paths = load_paths(env, tmp_path)
+    monkeypatch.setenv("VESTAD_PUBLIC_URL", "https://box.example")
+    monkeypatch.setenv("AGENT_NAME", "agent")
 
     data = _doctor(paths)["data"]
     assert data["handover"]["ready"] is True and data["handover"]["missing"] == []
@@ -76,6 +78,8 @@ def test_doctor_lists_every_missing_handover_binary_with_an_empty_path(tmp_path,
     env["VESTA_BROWSER_CAMOUFOX_PYTHON"] = sys.executable
     env["VESTA_BROWSER_NOVNC_DIR"] = str(tmp_path / "no-novnc")
     monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("VESTAD_PUBLIC_URL", "https://box.example")
+    monkeypatch.setenv("AGENT_NAME", "agent")
     paths = load_paths(env, tmp_path)
 
     data = _doctor(paths)["data"]
@@ -84,3 +88,24 @@ def test_doctor_lists_every_missing_handover_binary_with_an_empty_path(tmp_path,
     assert data["engines"]["routes"]["standard"]["ready"] is False
     assert data["handover"]["ready"] is False
     assert sorted(data["handover"]["missing"]) == sorted([*display.STREAM_BINARIES, "novnc"])
+
+
+def test_doctor_calls_the_handover_unready_without_a_public_url(tmp_path, monkeypatch):
+    """A start refuses without VESTAD_PUBLIC_URL, so doctor must not report the handover ready."""
+    bin_dir = isolated_path(tmp_path, monkeypatch)
+    x11_dir = tmp_path / "x11"
+    env = write_fakes(bin_dir)
+    write_display_fakes(bin_dir, x11_dir)
+    env["VESTA_BROWSER_CAMOUFOX_PYTHON"] = sys.executable
+    novnc = tmp_path / "novnc" / "core"
+    novnc.mkdir(parents=True)
+    (novnc / "rfb.js").write_text("export default class RFB {}\n")
+    env["VESTA_BROWSER_NOVNC_DIR"] = str(novnc.parent)
+    env["VESTA_BROWSER_X11_DIR"] = str(x11_dir)
+    paths = load_paths(env, tmp_path)
+    monkeypatch.delenv("VESTAD_PUBLIC_URL", raising=False)
+    monkeypatch.setenv("AGENT_NAME", "agent")
+
+    data = _doctor(paths)["data"]
+    assert data["handover"]["ready"] is False
+    assert data["handover"]["missing"] == ["VESTAD_PUBLIC_URL"]
