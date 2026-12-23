@@ -108,6 +108,8 @@ Send the `data.user_url` from the answer to the user, alone. That URL is the who
 port, a local address, or a screenshot of the page helps nobody. The link lives for `--minutes`
 (30 by default, 240 at most). `browser handover status` reports the state while the user works.
 
+A "Sign in with Google" (or other big-provider SSO) from this browser often meets device-verification prompts, because the browser runs on a server the provider has never seen; users find them confusing and give up (verified case: an Overleaf sign-in, two handovers abandoned). Before starting such a handover, say the provider may ask to confirm on their phone ("Try another way" > phone prompt), and offer the site's own password or institutional login first when the site has one.
+
 Run `browser handover stop` as soon as the user reports they are done, and confirm it answered.
 The browser keeps running through the handover; when it ends the session is `ready` with its tabs
 and sign-in in place, so continue with `browser exec` on the same session name. One handover runs
