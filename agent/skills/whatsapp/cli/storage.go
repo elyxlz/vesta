@@ -340,6 +340,16 @@ func (ms *MessageStore) GetMessageSender(messageID string) (string, error) {
 	return "", nil
 }
 
+// IsOutgoingMessage reports whether messageID is already stored as sent by this account.
+func (ms *MessageStore) IsOutgoingMessage(messageID string) (bool, error) {
+	var isFromMe bool
+	err := ms.db.QueryRow(`SELECT is_from_me FROM messages WHERE id = ? LIMIT 1`, messageID).Scan(&isFromMe)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return isFromMe, err
+}
+
 // GetMessageContent returns the text content of a message by ID.
 // If the message is not found, it returns an empty string and no error.
 func (ms *MessageStore) GetMessageContent(messageID string) (string, error) {

@@ -375,6 +375,10 @@ func (wac *WhatsAppClient) handleMessage(evt *events.Message) {
 	}
 	wac.sendersMutex.Unlock()
 
+	// Decided before StoreMessage, which files this very message as from-me and would then
+	// read as one of our own sends.
+	notifiable := !info.IsFromMe || wac.isUserSelfChatMessage(info)
+
 	if err := wac.store.StoreChat(chatKey, chatName, info.Timestamp); err != nil {
 		wac.logger.Warnf("Failed to store chat: %v", err)
 	}
@@ -400,14 +404,14 @@ func (wac *WhatsAppClient) handleMessage(evt *events.Message) {
 	}
 
 	// Build notification context (shared by sync and async paths)
-	shouldNotify := wac.notificationsDir != "" && !wac.noNotify && !info.IsFromMe && !wac.skipSenders[contactPhone]
+	shouldNotify := wac.notificationsDir != "" && !wac.noNotify && notifiable && !wac.skipSenders[contactPhone]
 	var notifCtx NotifContext
 	if shouldNotify {
 		notifCtx = wac.buildNotifContext(info.Chat.String(), chatName, senderDisplay, contactPhone, contactSaved, isDirectChat)
 	}
 
 	// Audio messages: transcribe asynchronously, then send notification
-	if mediaType == MediaTypeAudio && !info.IsFromMe {
+	if mediaType == MediaTypeAudio && notifiable {
 		msgID := info.ID
 		chatJIDStr := chatKey
 		go func() {
@@ -609,7 +613,7 @@ func (wac *WhatsAppClient) storedContent(messageID string) string {
 // notifContextFor applies the same suppressions handleMessage uses, so an edit or a
 // deletion stays as quiet as the message it refers to would have been.
 func (wac *WhatsAppClient) notifContextFor(evt *events.Message) (NotifContext, bool) {
-	if wac.notificationsDir == "" || wac.noNotify || evt.Info.IsFromMe {
+	if wac.notificationsDir == "" || wac.noNotify || (evt.Info.IsFromMe && !wac.isUserSelfChatMessage(evt.Info)) {
 		return NotifContext{}, false
 	}
 	_, senderDisplay, contactPhone, contactSaved, isDirectChat := wac.prepareNotificationInfo(evt.Info.MessageSource)
@@ -617,6 +621,36 @@ func (wac *WhatsAppClient) notifContextFor(evt *events.Message) (NotifContext, b
 		return NotifContext{}, false
 	}
 	return wac.buildNotifContext(evt.Info.Chat.String(), wac.getChatName(evt.Info.Chat), senderDisplay, contactPhone, contactSaved, isDirectChat), true
+}
+
+// isUserSelfChatMessage reports whether a from-me message is one the user typed into their own
+// "message yourself" chat from another device. On a self-managed account that chat is how the
+// user talks to the agent, so it is the one from-me message that notifies. Anything this client
+// sent itself (from this device, or an ID recordOutgoingMessage already filed) is excluded, so
+// the agent's own sends never loop back as notifications.
+func (wac *WhatsAppClient) isUserSelfChatMessage(info types.MessageInfo) bool {
+	if !info.IsFromMe || wac.client == nil || wac.client.Store == nil || wac.client.Store.ID == nil {
+		return false
+	}
+	own := wac.client.Store
+	isOwnAccount := func(jid types.JID) bool {
+		if jid.Server == types.DefaultUserServer {
+			return jid.User == own.ID.User
+		}
+		return isLIDServer(jid.Server) && !own.LID.IsEmpty() && jid.User == own.LID.User
+	}
+	if !isOwnAccount(info.Chat) {
+		return false
+	}
+	if isOwnAccount(info.Sender) && info.Sender.Device == own.ID.Device {
+		return false
+	}
+	if wac.store != nil {
+		if sent, err := wac.store.IsOutgoingMessage(info.ID); err != nil || sent {
+			return false
+		}
+	}
+	return true
 }
 
 func (wac *WhatsAppClient) handleHistorySync(evt *events.HistorySync) {
