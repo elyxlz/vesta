@@ -317,6 +317,15 @@ func extractTextContent(msg *waProto.Message) string {
 	if contact := msg.GetContactMessage(); contact != nil {
 		return formatContactCard(contact.GetDisplayName(), contact.GetVcard())
 	}
+	if arr := msg.GetContactsArrayMessage(); arr != nil {
+		var cards []string
+		for _, c := range arr.GetContacts() {
+			if card := formatContactCard(c.GetDisplayName(), c.GetVcard()); card != "" {
+				cards = append(cards, card)
+			}
+		}
+		return strings.Join(cards, "\n")
+	}
 	return ""
 }
 
