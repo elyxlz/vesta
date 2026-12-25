@@ -14,9 +14,11 @@ Before anything else, confirm the daemons the `restart` skill starts are actuall
 ```bash
 while read -r line; do
   case "$line" in ''|'#'*) continue;; esac
-  printf '%-12s ' "${line%% *}"; ${line/daemon start/daemon status}
+  printf '%-12s ' "${line%% *}"; sh -c "${line/daemon start/daemon status}" 2>&1 | head -1
 done < ~/agent/skills/restart/daemons.sh
 ```
+
+Each line goes through `sh -c`, matching how `start-daemons.sh` runs it. Running the line unquoted instead makes bash treat a leading `VAR=value` as a command name rather than an assignment, so any env-prefixed line in the list reports a false failure on every check.
 
 The list comes off disk, never from a copy in your context, because a check that takes its scope from your context can only speak about what your context holds: a daemon missing from a remembered list returns no line at all, not a red one. No file means this container runs no daemons.
 
