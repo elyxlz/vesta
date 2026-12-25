@@ -7,6 +7,8 @@ description: Use for any Microsoft account, personal or work (Outlook.com, Hotma
 
 **Setup / sign-in**: run **`microsoft auth setup --account <email>`**, one command provisions mail, calendar, and Teams and auto-picks device-code (personal / permissive) or a one-URL browser sign-in (locked work/school tenants), then auto-refreshes so the user signs in only once. Details and the two backends (Graph + browser-capture fallback): see [SETUP.md](SETUP.md).
 
+**Before asking the user for anything (password, 2FA, a handover)**: probe what the tenant accepts. Load the sign-in page for their address once and read the methods it offers: if it offers only a passkey or security key, a password is useless, and a device code on a locked tenant needs admin consent. Also confirm the handover link is reachable from outside the box (a LAN-only link cannot reach their phone). Report the real path (admin consent, or a tunnel plus their own passkey) instead of spending their time on dead ones.
+
 **Background daemon**: `microsoft daemon start`
 
 ## Command groups
