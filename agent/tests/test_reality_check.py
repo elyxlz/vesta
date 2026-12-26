@@ -121,6 +121,23 @@ def test_agent_narration_does_not_count_as_an_error_storm(tmp_path):
     assert "OK  vesta.log: 0 error lines in the last 2 days" in run.stdout
 
 
+def test_subagent_envelopes_do_not_count_as_an_error_storm(tmp_path):
+    # The daemon logs a subagent's own greps as [SYSTEM] [MESSAGE] [task_...] envelopes, so a night
+    # spent diagnosing the log must not read as the log's components failing all night.
+    home = _healthy_home(tmp_path)
+    day = _day(0)
+    envelope = (
+        f'{GREEN}{day} 03:31:20 [SYSTEM] [MESSAGE] [task_progress] {{"type": "system", "subtype": "task_progress", '
+        '"task_id": "abc", "description": "count ERROR lines in vesta.log"}}' + RESET + "\n"
+    )
+    (home / "agent" / "logs" / "vesta.log").write_text(envelope * 260)
+
+    run = _run(home)
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "OK  vesta.log: 0 error lines in the last 2 days" in run.stdout
+
+
 def test_an_untagged_daemon_log_still_storms(tmp_path):
     # The exclusion subtracts [AGENT]; it must not become a whitelist for [SYSTEM], or the five
     # daemon logs that carry neither tag would score zero forever and never RED again.
@@ -133,6 +150,41 @@ def test_an_untagged_daemon_log_still_storms(tmp_path):
     assert "RED whatsapp.log" in run.stdout
 
 
+def _rate_limited_read(number: int) -> str:
+    # What the PR watcher writes when GitHub refuses a read: a warning, then the API's own body.
+    # None of the lines says "error".
+    return (
+        f"Warning: could not read comments of #{number}: {{\n"
+        '\t"message": "API rate limit exceeded for installation ID 1.",\n'
+        '\t"documentation_url": "https://docs.github.com/en/rest/using-the-rest-api/getting-started-with-the-rest-api#rate-limiting",\n'
+        '\t"status": "403"\n'
+        "}\n"
+    )
+
+
+def test_a_storm_of_failed_reads_goes_red_without_the_word_error(tmp_path):
+    # A component that degrades by design logs a warning, not an error, and nothing else reaches
+    # the agent: the storm must count under the producer's own wording.
+    home = _healthy_home(tmp_path)
+    (home / "agent" / "logs" / "upstream.log").write_text(_rate_limited_read(12) * 100 + '{"watched": 1, "notified": []}\n')
+
+    run = _run(home)
+
+    assert run.returncode == 1, run.stdout + run.stderr
+    assert "RED upstream.log" in run.stdout
+
+
+def test_a_few_failed_reads_stay_green(tmp_path):
+    # Below the storm threshold the same wording is reported, not escalated.
+    home = _healthy_home(tmp_path)
+    (home / "agent" / "logs" / "upstream.log").write_text(_rate_limited_read(12) * 10 + '{"watched": 1, "notified": []}\n')
+
+    run = _run(home)
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "OK  upstream.log: 30 error lines in the last 2 days" in run.stdout
+
+
 def test_quiet_recent_log_stays_green(tmp_path):
     home = _healthy_home(tmp_path)
     (home / "agent" / "logs" / "calm.log").write_text("INFO fine\n" * 300)
@@ -141,6 +193,18 @@ def test_quiet_recent_log_stays_green(tmp_path):
 
     assert run.returncode == 0
     assert "OK  calm.log" in run.stdout
+
+
+def test_a_fifo_under_logs_does_not_hold_the_probe(tmp_path):
+    # A FIFO or a device named like a log would block tail and grep for good: only regular files are read.
+    home = _healthy_home(tmp_path)
+    os.mkfifo(home / "agent" / "logs" / "stuck.log")
+    os.mkfifo(home / "agent" / "logs" / "vesta.log.6")
+
+    run = _run(home)
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "stuck.log" not in run.stdout
 
 
 def test_undated_traceback_lines_count_with_the_dated_line_above_them(tmp_path):
