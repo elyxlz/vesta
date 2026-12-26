@@ -195,6 +195,18 @@ def test_quiet_recent_log_stays_green(tmp_path):
     assert "OK  calm.log" in run.stdout
 
 
+def test_a_fifo_under_logs_does_not_hold_the_probe(tmp_path):
+    # A FIFO or a device named like a log would block tail and grep for good: only regular files are read.
+    home = _healthy_home(tmp_path)
+    os.mkfifo(home / "agent" / "logs" / "stuck.log")
+    os.mkfifo(home / "agent" / "logs" / "vesta.log.6")
+
+    run = _run(home)
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "stuck.log" not in run.stdout
+
+
 def test_undated_traceback_lines_count_with_the_dated_line_above_them(tmp_path):
     """A traceback's body carries no timestamp of its own, so requiring the date on every counted
     line hides a live multi-line storm under the threshold."""

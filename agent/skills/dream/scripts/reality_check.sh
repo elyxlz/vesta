@@ -73,7 +73,8 @@ today=$(date +%F)
 yesterday=$(date -d yesterday +%F)
 esc=$(printf '\033')
 for log in "$HOME"/agent/logs/*.log; do
-    [ -e "$log" ] || continue
+    # Only a regular file is read: a FIFO or a device named like a log would hold the probe for good.
+    [ -f "$log" ] || continue
     [ -n "$(find "$log" -mmin -1440 2>/dev/null)" ] || continue
     errors=$(tail -n 2000 "$log" | sed "s/$esc\[[0-9;]*m//g" | awk -v today="$today" -v yesterday="$yesterday" '
         BEGIN { recent = 1 }
@@ -91,7 +92,8 @@ done
 # Refused turns: a turn the provider refused logs in=0 out=0 cache_read=0, since nothing ran, while
 # a turn that ran and chose silence still reads its cache. That usage line is the one trace every
 # refusal leaves, so count those lines rather than the daemon's rate-limit warnings.
-refused=$(grep -h "$today .*\[USAGE\] in=0 out=0 cache_read=0 " "$HOME"/agent/logs/vesta.log* 2>/dev/null | wc -l)
+# Only regular files are read: a FIFO or a device named like a log would hold the probe for good.
+refused=$(find "$HOME/agent/logs" -maxdepth 1 -type f -name 'vesta.log*' -exec grep -h "$today .*\[USAGE\] in=0 out=0 cache_read=0 " {} + 2>/dev/null | wc -l)
 if [ "$refused" -ge "$REFUSED_TURNS_RED" ]; then
     bad "the provider refused $refused turns today: each was a message or a job that never ran; find the window in vesta.log and what it dropped"
 else
