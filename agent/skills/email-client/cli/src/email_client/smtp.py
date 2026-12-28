@@ -173,7 +173,7 @@ def fetch_original(account: str | None, folder: str, uid: str) -> dict:
         "from": _from_full(m),
         "to": _to_full(m),
         "cc": cc,
-        "subject": m.subject,
+        "subject": " ".join((m.subject or "").split()),  # unfold CRLF-folded headers
         "date": m.date_str,
         "body": body,
     }
