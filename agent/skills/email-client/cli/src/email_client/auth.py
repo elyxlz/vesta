@@ -43,6 +43,7 @@ from .imap import (
     account_dir,
     list_accounts,
     load_accounts_index,
+    load_config,
     save_accounts_index,
     save_config,
     save_token,
@@ -280,7 +281,12 @@ def run_add(
 
     save_token(account, tok)
 
-    cfg = {"user": user, "provider": name}
+    # Keep fields the user already set (imap_host, smtp_host, notify folders...): a re-auth must not wipe them.
+    try:
+        cfg = dict(load_config(account))
+    except Exception:
+        cfg = {}
+    cfg.update({"user": user, "provider": name})
     save_config(account, cfg)
 
     idx = load_accounts_index()
