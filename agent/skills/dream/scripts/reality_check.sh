@@ -85,6 +85,29 @@ for log in "$HOME"/agent/logs/*.log; do
     fi
 done
 
+# Provider quota/auth: a paid API that ran out of credits or lost a permission fails every call
+# while its daemon stays "running" and its error count can sit under the threshold above.
+# Only the newest lines matter: the latest calls failing this way means the feature is dead now.
+for log in "$HOME"/agent/logs/*.log; do
+    [ -f "$log" ] || continue
+    hit=$(tail -n 30 "$log" 2>/dev/null | grep -icE 'quota_exceeded|exceeds your quota|insufficient_quota|credits remaining|missing_permissions|invalid_api_key')
+    if [ "$hit" -gt 0 ]; then
+        # The voice log writes no line on success, so a quota failure that was since fixed (credits
+        # bought) stays in its last 30 lines indefinitely. Ask the live service before calling it down.
+        if [ "$(basename "$log")" = voice.log ] && command -v voice >/dev/null 2>&1; then
+            vport=$(voice daemon status 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("port") or "")' 2>/dev/null)
+            if [ -n "$vport" ]; then
+                vprobe=$(curl -s -m 20 -o /dev/null -w '%{http_code} %{content_type}' -X POST "http://localhost:$vport/tts/speak" \
+                    -H 'Content-Type: application/json' -d '{"text":"ok","format":"mp3"}' 2>/dev/null)
+                case "$vprobe" in
+                    "200 audio/"*) ok "voice.log: $hit stale quota lines in the tail, but a live /tts/speak probe returns audio now"; continue ;;
+                esac
+            fi
+        fi
+        bad "$(basename "$log"): its newest lines show a provider quota or permission failure ($hit of the last 30); the feature it backs is down until credits or the key are fixed"
+    fi
+done
+
 # Refused turns: a turn the provider refused logs in=0 out=0 cache_read=0, since nothing ran, while
 # a turn that ran and chose silence still reads its cache. That usage line is the one trace every
 # refusal leaves, so count those lines rather than the daemon's rate-limit warnings.
