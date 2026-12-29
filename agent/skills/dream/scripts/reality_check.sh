@@ -85,6 +85,19 @@ for log in "$HOME"/agent/logs/*.log; do
     fi
 done
 
+# Outbound mail that never left: a failed delivery logs "[pending-send] dispatch failed: <reason>",
+# which the error count above misses ("[Errno 101]" holds neither word), and one undelivered message
+# matters more than any volume threshold, so a single line dated today or yesterday is RED.
+mail_log="$HOME/agent/logs/email-client.log"
+if [ -e "$mail_log" ]; then
+    sendfail=$(tail -n 2000 "$mail_log" | sed "s/$esc\[[0-9;]*m//g" | grep -E "^\[?($today|$yesterday)" | grep -c '\[pending-send\] dispatch failed')
+    if [ "$sendfail" -gt 0 ]; then
+        bad "email-client: $sendfail failed send attempt(s) in 2 days; run email-client pending, check Sent, and tell the user what never left"
+    else
+        ok "email-client: no failed send attempts in 2 days"
+    fi
+fi
+
 # Refused turns: a turn the provider refused logs in=0 out=0 cache_read=0, since nothing ran, while
 # a turn that ran and chose silence still reads its cache. That usage line is the one trace every
 # refusal leaves, so count those lines rather than the daemon's rate-limit warnings.
