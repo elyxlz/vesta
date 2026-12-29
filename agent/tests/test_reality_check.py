@@ -249,6 +249,31 @@ def test_turns_that_ran_and_yesterdays_refusals_are_not_refused_turns(tmp_path):
     assert "OK  the provider refused 0 turns today" in run.stdout
 
 
+def test_a_single_failed_mail_dispatch_goes_red(tmp_path):
+    # The line carries "[Errno 101]", not "error", so the storm count never sees it, and one
+    # undelivered message is already the finding.
+    home = _healthy_home(tmp_path)
+    line = f"[{_day(0)} 11:37:10] [pending-send] dispatch failed: [Errno 101] Network is unreachable\n"
+    (home / "agent" / "logs" / "email-client.log").write_text(line)
+
+    run = _run(home)
+
+    assert run.returncode == 1, run.stdout + run.stderr
+    assert "RED email-client: 1 failed send attempt(s) in 2 days" in run.stdout
+
+
+def test_a_mail_dispatch_failure_days_ago_stays_green(tmp_path):
+    home = _healthy_home(tmp_path)
+    lines = f"[{_day(5)} 11:37:10] [pending-send] dispatch failed: [Errno 101] Network is unreachable\n"
+    lines += f"[{_day(0)} 03:00:00] [work:INBOX] connected (IDLE mode)\n"
+    (home / "agent" / "logs" / "email-client.log").write_text(lines)
+
+    run = _run(home)
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "OK  email-client: no failed send attempts in 2 days" in run.stdout
+
+
 def test_this_agent_filling_the_disk_goes_red(tmp_path):
     home = _healthy_home(tmp_path)
     _fake_disk_usage(home, 95)
