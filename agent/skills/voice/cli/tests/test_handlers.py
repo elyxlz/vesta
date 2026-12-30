@@ -7,8 +7,9 @@ import typing as tp
 import aiohttp
 import pytest
 import voice.config as vc
+from aiohttp import web
 from aiohttp.test_utils import TestClient
-from voice import providers
+from voice import providers, server
 from voice.providers.base import Usage
 from voice.settings import JsonValue
 
@@ -87,6 +88,38 @@ def test_a_refused_synthesis_gets_an_error_status(tmp_path: pl.Path, tts: FakeTt
             assert await resp.json() == {"error": "the fake refused the synthesis"}
 
     serve(tmp_path, scenario)
+
+
+def test_a_client_that_closes_the_stream_ends_it_quietly_and_closes_the_synthesis(
+    tmp_path: pl.Path, tts: FakeTts, caplog: pytest.LogCaptureFixture
+) -> None:
+    tts.chunks = tuple(b"x" * 65536 for _ in range(50))
+    gate = tts.gate = asyncio.Event()
+    ended = tts.ended = asyncio.Event()
+
+    async def run() -> None:
+        # Served like `run_app` (the test server cancels the handler on a disconnect instead).
+        runner = web.AppRunner(server.create_app(tmp_path))
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            async with aiohttp.ClientSession() as http:
+                resp = await http.post(f"http://127.0.0.1:{runner.addresses[0][1]}/tts/speak", json={"text": "Hi"})
+                assert resp.status == 200
+                await resp.content.readany()
+                resp.close()
+                await asyncio.sleep(0.05)
+                gate.set()
+                await asyncio.wait_for(ended.wait(), FRAME_TIMEOUT_SECS)
+        finally:
+            await runner.cleanup()
+
+    with caplog.at_level("INFO"):
+        asyncio.run(run())
+    assert tts.yielded < len(tts.chunks)
+    assert not [r for r in caplog.records if r.levelno >= 40]
+    assert "tts stream closed by the client" in caplog.text
 
 
 def test_a_prepared_id_streams_its_text_and_an_unknown_id_is_404(tmp_path: pl.Path, tts: FakeTts) -> None:
