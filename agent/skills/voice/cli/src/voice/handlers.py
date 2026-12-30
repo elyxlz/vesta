@@ -6,6 +6,7 @@ session is open. `/stt/listen` (listen.py) serves older builds of the app.
 """
 
 import asyncio
+import collections.abc as cabc
 import logging
 import time
 
@@ -287,13 +288,20 @@ async def _speak_response(request: web.Request, text: str, playable: tuple[str, 
         return _error(str(e), 502)
     response = web.StreamResponse(status=200, headers={"Content-Type": frames.PLAY_FORMATS[play_format]})
     await response.prepare(request)
-    await response.write(first)
     try:
-        async for chunk in audio:
-            await response.write(chunk)
-    except TtsError as e:
-        logger.error("tts synthesis failed mid-stream: %s", e)
-    await response.write_eof()
+        await response.write(first)
+        try:
+            async for chunk in audio:
+                await response.write(chunk)
+        except TtsError as e:
+            logger.error("tts synthesis failed mid-stream: %s", e)
+        await response.write_eof()
+    except ConnectionResetError:
+        # The client closed the stream (playback interrupted): a normal end, not an error.
+        logger.info("tts stream closed by the client")
+    finally:
+        if isinstance(audio, cabc.AsyncGenerator):
+            await audio.aclose()
     return response
 
 

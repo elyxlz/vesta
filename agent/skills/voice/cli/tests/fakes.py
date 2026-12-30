@@ -103,6 +103,9 @@ class FakeTts:
     gate: asyncio.Event | None = None
     # When set, a synthesis that starts sets it: the engine handled a `speak` that sends no frame.
     heard: asyncio.Event | None = None
+    # When set, a synthesis sets it as it ends, run to the end or closed by its caller.
+    ended: asyncio.Event | None = None
+    yielded: int = 0
     spoken: list[tuple[str, str, str]] = dc.field(default_factory=list)
 
     async def synthesize(
@@ -113,10 +116,15 @@ class FakeTts:
             self.heard.set()
         if self.fail:
             raise TtsError("the fake refused the synthesis")
-        for index, chunk in enumerate(self.chunks):
-            if index == 1 and self.gate is not None:
-                await self.gate.wait()
-            yield chunk + text.encode()
+        try:
+            for index, chunk in enumerate(self.chunks):
+                if index == 1 and self.gate is not None:
+                    await self.gate.wait()
+                yield chunk + text.encode()
+                self.yielded += 1
+        finally:
+            if self.ended is not None:
+                self.ended.set()
 
     async def usage(self, creds: dict[str, str]) -> Usage:
         return self.account
