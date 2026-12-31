@@ -23,6 +23,7 @@ import {
 } from "../../src/session/SessionProvider";
 import {
   WHATS_NEW_LAST_SEEN_KEY,
+  visualAccess,
   visualDelay,
   visualSwitch,
 } from "./launch-query";
@@ -219,6 +220,15 @@ const providers: Record<string, ProviderInfoWire> = {
 const provider: ProviderInfoWire =
   (providerVariant === null ? undefined : providers[providerVariant]) ??
   claudeProvider;
+// What a gateway answers a guest: the active provider alone, with no plan.
+const { plan: _plan, ...unplannedProvider } = provider;
+const guestProvider = {
+  ...unplannedProvider,
+  catalog: {
+    ...providerCatalog,
+    providers: { claude: providerCatalog.providers.claude },
+  },
+};
 const oauthStart = {
   auth_url: "https://claude.ai/oauth/authorize?visual-fixture",
   session_id: "visual-oauth-session",
@@ -437,7 +447,9 @@ function fixtureFor(path: string): unknown {
     throw new Error("The gateway did not answer.");
   }
   if (path.endsWith("/provider")) {
-    return { ...provider, catalog: providerCatalog };
+    return visualAccess === "guest"
+      ? guestProvider
+      : { ...provider, catalog: providerCatalog };
   }
   // The usage of a voice provider, ahead of the usage of the model provider that ends alike.
   if (path.endsWith("/voice/stt/usage")) return sttUsage;

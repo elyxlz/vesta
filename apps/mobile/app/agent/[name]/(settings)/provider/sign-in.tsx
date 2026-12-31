@@ -13,8 +13,9 @@ import {
 import { useProviderDraft } from "@/agent/settings/provider-draft";
 import { ProviderStepScreen } from "@/agent/settings/provider-steps";
 import { FormSectionSkeleton } from "@/components/ui/form-section-skeleton";
+import { OperatorOnly } from "@/session/operator-only";
 
-export default function ProviderSignInScreen() {
+function ProviderSignIn() {
   const { name } = useAgent();
   const { resource } = useProviderResource();
   const { draft, update } = useProviderDraft();
@@ -53,5 +54,13 @@ export default function ProviderSignInScreen() {
         <OpenAISignIn onCredentials={signedIn} />
       )}
     </ProviderStepScreen>
+  );
+}
+
+export default function ProviderSignInScreen() {
+  return (
+    <OperatorOnly>
+      <ProviderSignIn />
+    </OperatorOnly>
   );
 }

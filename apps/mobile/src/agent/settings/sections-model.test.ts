@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AGENT_SETTINGS_SECTIONS,
   findSection,
+  sectionOpenToGuest,
   sectionTitle,
 } from "./sections-model";
 
@@ -20,6 +21,18 @@ describe("sectionTitle", () => {
 
   it("falls back to Settings for a key it does not know", () => {
     expect(sectionTitle("time-travel")).toBe("Settings");
+  });
+});
+
+describe("guest sections", () => {
+  it("opens only the model, voice, and notification rules to a guest", () => {
+    expect(
+      AGENT_SETTINGS_SECTIONS.filter(sectionOpenToGuest).map(({ key }) => key),
+    ).toEqual(["provider", "voice", "notifications"]);
+  });
+
+  it("names no provider to a guest", () => {
+    expect(sectionTitle("provider", "guest")).toBe("Model and context");
   });
 });
 

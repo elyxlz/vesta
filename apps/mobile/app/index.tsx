@@ -45,7 +45,7 @@ export default function HomeScreen() {
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { status } = useSession();
-  const { agents, agentsReady } = useRoster();
+  const { agents, agentsReady, access } = useRoster();
   const { colors } = usePreferences();
   const carouselRef = useRef<FlatList<AgentRow>>(null);
   const hapticPageIndex = useRef(0);
@@ -146,9 +146,29 @@ export default function HomeScreen() {
 
   return (
     <Screen scroll={false} contentStyle={styles.screen}>
-      <HomeHeader showCreate />
+      <HomeHeader showCreate={access === "operator"} />
 
-      {agents.length === 0 ? (
+      {agents.length === 0 && access === "guest" ? (
+        <View style={styles.agentPage}>
+          <AgentOrb
+            status="stopped"
+            animated={false}
+            size={AGENT_IDENTITY_ORB_SIZE}
+          />
+          <View style={styles.agentDetails}>
+            <Text
+              accessibilityRole="header"
+              family="heading"
+              style={[styles.emptyTitle, { color: colors.text }]}
+            >
+              There is no agent here yet.
+            </Text>
+            <Text style={[styles.emptyDetail, { color: colors.secondaryText }]}>
+              Contact the person who gave you your link.
+            </Text>
+          </View>
+        </View>
+      ) : agents.length === 0 ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Create your agent"
@@ -581,6 +601,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 28,
   },
   agentDetails: { alignItems: "center", gap: 6 },
+  emptyTitle: { fontSize: 21, fontWeight: "500", textAlign: "center" },
+  emptyDetail: { fontSize: 15, lineHeight: 21, textAlign: "center" },
   orbHandoff: {
     width: AGENT_IDENTITY_ORB_SIZE,
     height: AGENT_IDENTITY_ORB_SIZE,

@@ -12,12 +12,19 @@ import {
   ContextList,
   ProviderStepScreen,
 } from "@/agent/settings/provider-steps";
+import { FormSectionSkeleton } from "@/components/ui/form-section-skeleton";
+import { RouteExit } from "@/session/operator-only";
+import { useRoster } from "@/session/RosterProvider";
 
 // Setup's last step, or a change to the signed-in agent's window. Claude gates the larger
 // windows on the plan: setup reads it from the fresh credentials, a change from the agent.
+// A guest never sets a provider up, so every link here is a change.
 export default function ProviderContextScreen() {
   const { name } = useAgent();
-  const change = useLocalSearchParams<{ change?: string }>().change === "1";
+  const { access } = useRoster();
+  const guest = access === "guest";
+  const parameters = useLocalSearchParams<{ change?: string }>();
+  const change = guest || parameters.change === "1";
   const { resource, signedInKind } = useProviderResource();
   const { draft } = useProviderDraft();
   const { finish, provision } = useFinishSetup();
@@ -34,8 +41,17 @@ export default function ProviderContextScreen() {
           model,
         );
 
-  if (kind === null || (resource.data && !policy)) {
+  if (access === undefined || (guest && resource.isLoading)) {
     return (
+      <ProviderStepScreen title="Context window">
+        <FormSectionSkeleton rows={3} label="Loading context windows" />
+      </ProviderStepScreen>
+    );
+  }
+  if (kind === null || (resource.data && !policy)) {
+    return guest ? (
+      <RouteExit />
+    ) : (
       <Redirect
         href={{ pathname: "/agent/[name]/provider/choose", params: { name } }}
       />

@@ -4,6 +4,7 @@ import {
   TRIM_HISTORY_SETTLE_MS,
   conversationPhase,
   fetchVoiceStatus,
+  guestChatLine,
   type OrbMotion,
 } from "@vesta/core";
 import { StyleSheet, View, useWindowDimensions } from "react-native";
@@ -27,6 +28,7 @@ import {
 import { CHAT_COMPOSER_CONTROL_HEIGHT } from "@/components/chat-composer-input.types";
 import { useToast } from "@/components/native-toast";
 import { usePreferences } from "@/preferences/PreferencesProvider";
+import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
 import { useLiveVoice } from "@/voice/useLiveVoice";
 import { createInvertedChatRows, type ChatRow } from "@/agent/chat-list-model";
@@ -35,6 +37,7 @@ import { useInvertedChatScroll } from "@/agent/use-inverted-chat-scroll";
 import { ComposerRow } from "@/agent/chat/composer-row";
 import { usePagerScrollLock } from "@/agent/pager-scroll-lock";
 import { GlassSurface } from "@/components/ui/glass-surface";
+import { Text } from "@/components/ui/Typography";
 import {
   AttachGlyph,
   AttachMenuTrigger,
@@ -72,6 +75,7 @@ export default function ChatPage() {
     useWindowDimensions().width * COMPOSER_INSET_CLOSED_FRACTION;
   const { agent, socket, name } = useAgent();
   const { api, connection } = useSession();
+  const { access } = useRoster();
   const { showError } = useToast();
   const { colors } = usePreferences();
   // The draft and armed reply live in a per-agent hold, so popping back to home (or switching
@@ -171,6 +175,11 @@ export default function ChatPage() {
     speechToText.data?.configured && speechToText.data.enabled,
   );
   const canSend = socket.connected && agent?.status === "alive";
+  // A guest reads why the agent is silent here, since the sign-in and the limit are not theirs.
+  const guestLine =
+    access === "guest" && agent
+      ? guestChatLine(name, agent.status, agent.rateLimited ?? null)
+      : null;
   const canSendRef = useRef(canSend);
   useEffect(() => {
     canSendRef.current = canSend;
@@ -373,6 +382,7 @@ export default function ChatPage() {
         rows={rows}
         agentName={name}
         canSpeak={speechEnabled}
+        welcome={guestLine === null}
         historyLoaded={socket.historyLoaded}
         loadingMore={socket.loadingMore}
         composerInset={composerInset}
@@ -436,6 +446,17 @@ export default function ChatPage() {
                   />
                 ) : (
                   <>
+                    {guestLine ? (
+                      <Text
+                        accessibilityLiveRegion="polite"
+                        style={[
+                          styles.guestLine,
+                          { color: colors.secondaryText },
+                        ]}
+                      >
+                        {guestLine}
+                      </Text>
+                    ) : null}
                     <ReplySlot
                       target={replyTarget}
                       height={replyHeight}
@@ -521,6 +542,14 @@ const styles = StyleSheet.create({
     padding: COMPOSER_SURFACE_PADDING,
     borderRadius: CHAT_COMPOSER_CONTROL_HEIGHT / 2 + COMPOSER_SURFACE_PADDING,
     overflow: "hidden",
+  },
+  guestLine: {
+    paddingHorizontal: 12,
+    paddingTop: 6,
+    paddingBottom: 10,
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: "center",
   },
   scrollToBottomSlot: {
     position: "absolute",

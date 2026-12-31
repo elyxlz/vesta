@@ -6,9 +6,16 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { AgentRow, DeviceInfo, ReleaseChannel, Tree } from "@vesta/core";
+import type {
+  AgentRow,
+  DeviceInfo,
+  GatewayAccess,
+  ReleaseChannel,
+  Tree,
+} from "@vesta/core";
 import {
   devicesEqual,
+  isGuestGateway,
   rosterFromTree,
   rostersEqual,
   selectDevices,
@@ -30,6 +37,9 @@ interface RosterValue {
   reachable: boolean;
   gatewayVersion: string | undefined;
   gatewayChannel: ReleaseChannel | undefined;
+  // What this client may do on the gateway. Undefined until the first snapshot answers, when a
+  // screen shows neither the operator's controls nor the guest's words.
+  access: GatewayAccess | undefined;
   managed: boolean;
   updateAvailable: boolean;
   latestVersion: string | null;
@@ -38,7 +48,7 @@ interface RosterValue {
 
 const RosterContext = createContext<RosterValue | null>(null);
 
-// The roster consumes five gateway fields; selecting them with their own equality keeps every
+// The roster consumes six gateway fields; selecting them with their own equality keeps every
 // unrelated gateway delta (e.g. an operation phase tick) from re-identifying the context value.
 type GatewaySummary = Omit<RosterSnapshot, "agents">;
 
@@ -48,6 +58,7 @@ function selectGatewaySummary(tree: Tree | null): GatewaySummary | null {
   return {
     gatewayVersion: gateway.version,
     gatewayChannel: gateway.channel,
+    access: isGuestGateway(gateway) ? "guest" : "operator",
     managed: gateway.managed,
     updateAvailable: gateway.updateAvailable,
     latestVersion: gateway.latestVersion,
@@ -62,6 +73,7 @@ function gatewaySummariesEqual(
   return (
     a.gatewayVersion === b.gatewayVersion &&
     a.gatewayChannel === b.gatewayChannel &&
+    a.access === b.access &&
     a.managed === b.managed &&
     a.updateAvailable === b.updateAvailable &&
     a.latestVersion === b.latestVersion
@@ -112,6 +124,7 @@ function servedRoster(
     reachable: live.reachable,
     gatewayVersion: hold.gatewayVersion,
     gatewayChannel: hold.gatewayChannel,
+    access: hold.access,
     managed: hold.managed,
     updateAvailable: hold.updateAvailable,
     latestVersion: hold.latestVersion,

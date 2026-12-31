@@ -1,6 +1,6 @@
-import { useEffect, type ComponentType } from "react";
+import type { ComponentType } from "react";
 import { StyleSheet } from "react-native";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams } from "expo-router";
 import { SheetTitle } from "@/components/sheet-title";
 import { BackupsSection } from "@/agent/settings/BackupsSection";
 import { FilesSection } from "@/agent/settings/FilesSection";
@@ -10,6 +10,7 @@ import { NotificationsSection } from "@/agent/settings/NotificationsSection";
 import { ProviderSection } from "@/agent/settings/ProviderSection";
 import {
   findSection,
+  sectionOpenToGuest,
   sectionTitle,
   type AgentSettingsSectionKey,
 } from "@/agent/settings/sections-model";
@@ -19,6 +20,8 @@ import { NativeSheetCloseButton } from "@/components/native-sheet-close-button";
 import { SheetChrome } from "@/components/sheet-chrome";
 import { Text } from "@/components/ui/Typography";
 import { usePreferences } from "@/preferences/PreferencesProvider";
+import { RouteExit } from "@/session/operator-only";
+import { useRoster } from "@/session/RosterProvider";
 
 const SECTION_CONTENT: Record<AgentSettingsSectionKey, ComponentType> = {
   name: RenameAgentPanel,
@@ -31,24 +34,20 @@ const SECTION_CONTENT: Record<AgentSettingsSectionKey, ComponentType> = {
 };
 
 export default function AgentDetailScreen() {
-  const parameters = useLocalSearchParams<{ name: string; section?: string }>();
-  const router = useRouter();
+  const parameters = useLocalSearchParams<{ section?: string }>();
   const { colors } = usePreferences();
   const section =
     typeof parameters.section === "string" ? parameters.section : "general";
-  // General was folded into Settings. Dismiss to its existing anchor rather
-  // than creating a second Settings panel behind this legacy deep link.
-  useEffect(() => {
-    if (section === "general") {
-      router.dismissTo({
-        pathname: "/agent/[name]/settings",
-        params: { name: parameters.name },
-      });
-    }
-  }, [parameters.name, router, section]);
-  if (section === "general") return null;
-  const title = sectionTitle(section);
+  const { access } = useRoster();
   const found = findSection(section);
+  // General was folded into Settings, and a guest has no page for an operator's section, so both
+  // links end on Settings.
+  if (section === "general") return <RouteExit />;
+  if (access === undefined) return null;
+  if (access === "guest" && (!found || !sectionOpenToGuest(found))) {
+    return <RouteExit />;
+  }
+  const title = sectionTitle(section, access);
   const Section = found ? SECTION_CONTENT[found.key] : null;
   return (
     <>

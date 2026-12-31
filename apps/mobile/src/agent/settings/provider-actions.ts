@@ -15,6 +15,7 @@ import { useAgent } from "@/agent/AgentProvider";
 import { useProviderDraft } from "@/agent/settings/provider-draft";
 import { useToast } from "@/components/native-toast";
 import { ControllerContext } from "@/controller/context";
+import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
 
 export function useProviderResource() {
@@ -70,6 +71,7 @@ type Change =
 
 // A model or context change on a signed-in agent applies at once and returns to the summary.
 export function useProviderChange() {
+  const { access } = useRoster();
   const router = useRouter();
   const queryClient = useQueryClient();
   const { api } = useSession();
@@ -84,7 +86,15 @@ export function useProviderChange() {
       void queryClient.invalidateQueries({ queryKey: ["provider", name] });
       router.back();
     },
-    onError: (error) => showError(error, "Could not update the provider"),
+    onError: (error, next) =>
+      showError(
+        error,
+        access !== "guest"
+          ? "Could not update the provider"
+          : next.type === "model"
+            ? "Could not change the model"
+            : "Could not change the context window",
+      ),
   });
 }
 

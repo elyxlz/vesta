@@ -5,7 +5,7 @@ import type {
   AgentStatus,
   DeviceInfo,
 } from "@vesta/core";
-import { visualSwitch } from "./launch-query";
+import { visualAccess, visualSwitch } from "./launch-query";
 import {
   RosterHoldProvider as ProductionRosterHoldProvider,
   RosterProvider as ProductionRosterProvider,
@@ -45,6 +45,7 @@ const ariaStatus = AGENT_STATUSES.find((status) => status === requestedAgent);
 const ariaOperation = AGENT_OPERATIONS.find(
   (operation) => operation === requestedAgent,
 );
+const ariaLimited = requestedAgent === "limited";
 const ariaBooting = requestedAgent === "booting";
 const ariaThinking = requestedAgent === "thinking";
 const aria: AgentRow = {
@@ -54,6 +55,9 @@ const aria: AgentRow = {
   buildPhase: ariaStatus === "starting" ? "starting" : null,
   operation: ariaOperation ?? null,
   booting: ariaBooting,
+  rateLimited: ariaLimited
+    ? { window: null, resetsAt: Date.UTC(2026, 7, 1, 11, 30) / 1000 }
+    : null,
   startedAt:
     (ariaStatus ?? "alive") === "alive" ? "2026-07-31T08:41:00.000Z" : null,
   services: {
@@ -126,6 +130,7 @@ const fixture: RosterValue = {
   reachable: !startsOffline,
   gatewayVersion: "0.2.0",
   gatewayChannel: visualSwitch("visualChannel") === "beta" ? "beta" : "stable",
+  access: startsLoading ? undefined : visualAccess,
   managed: false,
   updateAvailable: hasGatewayUpdate,
   latestVersion: hasGatewayUpdate ? "0.2.1" : null,

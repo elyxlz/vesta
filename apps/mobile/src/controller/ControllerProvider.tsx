@@ -4,7 +4,6 @@ import { useRouter, useSegments } from "expo-router";
 import {
   gatewayOperationsEqual,
   resolveClientVersion,
-  selectGatewayOperation,
   type Controller,
   type Tree,
 } from "@vesta/core";
@@ -27,6 +26,7 @@ import {
 import { createAppStateForegroundSignal } from "./foreground-signal";
 import { AppBehindScreen } from "./AppBehindScreen";
 import { GatewayOperationContext } from "./gateway-operation-context";
+import { selectShownOperation } from "./gateway-operation-model";
 import { gatewayOperationRouteAction } from "./gateway-operation-route-model";
 import { GatewayUpdateGate } from "./gateway-update-gate";
 
@@ -93,7 +93,7 @@ function ConnectedController({ children }: { children: ReactNode }) {
   const replica = controller?.replica ?? null;
   const updateOperation = useReplica(
     replica,
-    selectGatewayOperation,
+    selectShownOperation,
     gatewayOperationsEqual,
   );
   const gatewayVersion = useReplica(replica, selectGatewayVersion);

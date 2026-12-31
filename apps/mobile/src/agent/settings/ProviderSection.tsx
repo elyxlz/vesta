@@ -1,7 +1,11 @@
 import { useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { resolveProviderIdentity, signOutProvider } from "@vesta/core";
+import {
+  guestChatLine,
+  resolveProviderIdentity,
+  signOutProvider,
+} from "@vesta/core";
 import { useAgent } from "@/agent/AgentProvider";
 import {
   useOpenProviderStep,
@@ -18,15 +22,19 @@ import { useToast } from "@/components/native-toast";
 import { ProviderLogo } from "@/components/ProviderLogo";
 import { FormRow, FormSection } from "@/components/ui/Form";
 import { FormSectionSkeleton } from "@/components/ui/form-section-skeleton";
-import { ErrorState } from "@/components/ui/States";
+import { EmptyState, ErrorState } from "@/components/ui/States";
+import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
 
 // An agent that needs a provider opens straight on the provider choice. A signed-in agent shows
-// what it runs on, and each row pushes the one step that changes it.
+// what it runs on, and each row pushes the one step that changes it. A guest
+// gets the model and the context window alone.
 export function ProviderSection() {
   const queryClient = useQueryClient();
   const { api } = useSession();
   const { name } = useAgent();
+  const { access } = useRoster();
+  const guest = access === "guest";
   const { showError } = useToast();
   const { resource, signedInKind } = useProviderResource();
   const { start } = useProviderDraft();
@@ -41,7 +49,11 @@ export function ProviderSection() {
 
   if (resource.isLoading) {
     return (
-      <FormSectionSkeleton title="Provider" rows={3} label="Loading provider" />
+      <FormSectionSkeleton
+        title={guest ? undefined : "Provider"}
+        rows={guest ? 2 : 3}
+        label={guest ? "Loading model" : "Loading provider"}
+      />
     );
   }
   const provider = resource.data?.provider;
@@ -49,13 +61,23 @@ export function ProviderSection() {
   if (!provider || !catalog) {
     return (
       <ErrorState
-        message="Could not load the provider."
+        message={
+          guest ? "Could not load the model." : "Could not load the provider."
+        }
         retry={() => void resource.refetch()}
       />
     );
   }
 
   if (signedInKind === null) {
+    if (guest) {
+      return (
+        <EmptyState
+          title="Not available right now"
+          detail={guestChatLine(name, "not_authenticated", null)}
+        />
+      );
+    }
     return (
       <ProviderChoiceList
         catalog={catalog}
@@ -77,12 +99,14 @@ export function ProviderSection() {
   return (
     <View style={styles.summary}>
       <FormSection>
-        <FormRow
-          leading={<ProviderLogo kind={signedInKind} size={24} />}
-          label="Provider"
-          value={identity?.providerName ?? signedInKind}
-          onPress={() => openStep("choose")}
-        />
+        {guest ? null : (
+          <FormRow
+            leading={<ProviderLogo kind={signedInKind} size={24} />}
+            label="Provider"
+            value={identity?.providerName ?? signedInKind}
+            onPress={() => openStep("choose")}
+          />
+        )}
         <FormRow
           label="Model"
           value={identity?.modelName ?? "Default"}
@@ -99,14 +123,16 @@ export function ProviderSection() {
           />
         ) : null}
       </FormSection>
-      <FormSection>
-        <FormRow
-          label="Sign out"
-          icon="log-out-outline"
-          destructive
-          onPress={() => setConfirmingSignOut(true)}
-        />
-      </FormSection>
+      {guest ? null : (
+        <FormSection>
+          <FormRow
+            label="Sign out"
+            icon="log-out-outline"
+            destructive
+            onPress={() => setConfirmingSignOut(true)}
+          />
+        </FormSection>
+      )}
       <ConfirmDialog
         visible={confirmingSignOut}
         title="Sign out of the provider?"

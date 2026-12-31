@@ -35,6 +35,7 @@ import {
   SwitchRow,
 } from "@/components/ui/Form";
 import { usePreferences } from "@/preferences/PreferencesProvider";
+import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
 
 function AgentSettingsContent() {
@@ -42,6 +43,8 @@ function AgentSettingsContent() {
   const queryClient = useQueryClient();
   const { api } = useSession();
   const { name, agent, activityState } = useAgent();
+  const { access } = useRoster();
+  const operator = access === "operator";
   const preferences = usePreferences();
   const { showError } = useToast();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -119,7 +122,7 @@ function AgentSettingsContent() {
         booting={agent?.booting}
         rateLimited={agent?.rateLimited ?? null}
         caption={
-          providerIdentity ? (
+          !operator ? null : providerIdentity ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`${sectionTitle("provider")}, ${providerIdentity.providerName}`}
@@ -140,16 +143,20 @@ function AgentSettingsContent() {
         style={styles.identityCard}
       />
       <FormGroup>
-        <FormSection title="Agent">
-          <FormRow label="Name" value={name} onPress={() => open("name")} />
-          {needsProvider ? null : (
-            <FormRow
-              label={sectionTitle("provider")}
-              onPress={() => open("provider")}
-            />
-          )}
-        </FormSection>
-        <FormSection>
+        {operator || !needsProvider ? (
+          <FormSection title="Agent">
+            {operator ? (
+              <FormRow label="Name" value={name} onPress={() => open("name")} />
+            ) : null}
+            {needsProvider ? null : (
+              <FormRow
+                label={sectionTitle("provider", access)}
+                onPress={() => open("provider")}
+              />
+            )}
+          </FormSection>
+        ) : null}
+        <FormSection title={operator || !needsProvider ? undefined : "Agent"}>
           <FormRow
             label={sectionTitle("voice")}
             onPress={() => open("voice")}
@@ -163,10 +170,14 @@ function AgentSettingsContent() {
             onPress={() => openPage("notifications")}
           />
         </FormSection>
-        <FormSection>
-          <FormRow label="Logs" onPress={() => openPage("logs")} />
-        </FormSection>
-        <AgentTechnicalDetails />
+        {operator ? (
+          <>
+            <FormSection>
+              <FormRow label="Logs" onPress={() => openPage("logs")} />
+            </FormSection>
+            <AgentTechnicalDetails />
+          </>
+        ) : null}
       </FormGroup>
       <FormSection title="Pages">
         <SwitchRow
@@ -185,14 +196,16 @@ function AgentSettingsContent() {
             void preferences.update({ showNotificationsPage: value })
           }
         />
-        <SwitchRow
-          label="Logs"
-          detail="Live output from this agent."
-          value={preferences.showLogsPage}
-          onValueChange={(value) =>
-            void preferences.update({ showLogsPage: value })
-          }
-        />
+        {operator ? (
+          <SwitchRow
+            label="Logs"
+            detail="Live output from this agent."
+            value={preferences.showLogsPage}
+            onValueChange={(value) =>
+              void preferences.update({ showLogsPage: value })
+            }
+          />
+        ) : null}
       </FormSection>
       <FormSection title="Chat">
         <SwitchRow
@@ -204,32 +217,39 @@ function AgentSettingsContent() {
           }
         />
       </FormSection>
-      <FormSection title="Access">
-        <FormRow label={sectionTitle("files")} onPress={() => open("files")} />
-        <FormRow
-          label={sectionTitle("host-access")}
-          onPress={() => open("host-access")}
-        />
-      </FormSection>
-      <FormSection
-        title="Backups"
-        actions={
-          <ButtonGroup>
-            <Button variant="card" onPress={() => open("backups")}>
-              Manage backups
-            </Button>
-            <Button
-              variant="card"
-              disabled={busy}
-              loading={request === "backing-up"}
-              loadingLabel="Backing up…"
-              onPress={() => action.mutate("backup")}
-            >
-              Back up now
-            </Button>
-          </ButtonGroup>
-        }
-      />
+      {operator ? (
+        <>
+          <FormSection title="Access">
+            <FormRow
+              label={sectionTitle("files")}
+              onPress={() => open("files")}
+            />
+            <FormRow
+              label={sectionTitle("host-access")}
+              onPress={() => open("host-access")}
+            />
+          </FormSection>
+          <FormSection
+            title="Backups"
+            actions={
+              <ButtonGroup>
+                <Button variant="card" onPress={() => open("backups")}>
+                  Manage backups
+                </Button>
+                <Button
+                  variant="card"
+                  disabled={busy}
+                  loading={request === "backing-up"}
+                  loadingLabel="Backing up…"
+                  onPress={() => action.mutate("backup")}
+                >
+                  Back up now
+                </Button>
+              </ButtonGroup>
+            }
+          />
+        </>
+      ) : null}
       <FormSection
         actions={
           <ButtonGroup>
@@ -257,20 +277,22 @@ function AgentSettingsContent() {
           </ButtonGroup>
         }
       />
-      <FormSection
-        actions={
-          <Button
-            variant="cardDanger"
-            disabled={action.isPending}
-            loading={action.isPending && action.variables === "delete"}
-            onPress={() => {
-              setConfirmingDelete(true);
-            }}
-          >
-            Delete agent
-          </Button>
-        }
-      />
+      {operator ? (
+        <FormSection
+          actions={
+            <Button
+              variant="cardDanger"
+              disabled={action.isPending}
+              loading={action.isPending && action.variables === "delete"}
+              onPress={() => {
+                setConfirmingDelete(true);
+              }}
+            >
+              Delete agent
+            </Button>
+          }
+        />
+      ) : null}
       <ConfirmDialog
         visible={confirmingDelete}
         title={`Delete ${name}?`}
