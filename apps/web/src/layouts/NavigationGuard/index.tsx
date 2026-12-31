@@ -1,6 +1,9 @@
 import { matchPath, Navigate, Outlet, useLocation } from "react-router-dom";
 import { useAuth } from "@/providers/AuthProvider/context";
-import { useGateway } from "@/providers/GatewayProvider/context";
+import {
+  useGateway,
+  type GatewayContextValue,
+} from "@/providers/GatewayProvider/context";
 import { NotificationsPillProvider } from "@/providers/NotificationsPillProvider";
 import type { AgentRow } from "@/lib/types";
 import { loadOnboarding } from "@/lib/onboarding-progress";
@@ -41,19 +44,28 @@ function onboardingRedirect(
   return agent?.status !== "alive" || agent.booting !== false ? "/new" : null;
 }
 
+// The dashboards of a gateway set up for guests are theirs alone: the operator gets the chat.
+function dashboardRedirect(pathname: string): string | null {
+  const dashboard = matchPath("/agent/:name", pathname);
+  if (dashboard === null) return null;
+  return `/agent/${encodeURIComponent(dashboard.params.name ?? "")}/chat`;
+}
+
 function pageRedirect(
   pathname: string,
-  agents: AgentRow[],
-  knownGuest: boolean,
+  { agents, isGuest, servesGuests }: GatewayContextValue,
 ): string | null {
-  return knownGuest
-    ? guestRedirect(pathname)
-    : onboardingRedirect(pathname, agents);
+  if (isGuest) return guestRedirect(pathname);
+  return (
+    onboardingRedirect(pathname, agents) ??
+    (servesGuests ? dashboardRedirect(pathname) : null)
+  );
 }
 
 export function NavigationGuard() {
   const { initialized, connected } = useAuth();
-  const { agentsFetched, agents, gatewayOperation, isGuest } = useGateway();
+  const gateway = useGateway();
+  const { agentsFetched, agents, gatewayOperation, isGuest } = gateway;
   const location = useLocation();
 
   if (!initialized) return null;
@@ -69,12 +81,7 @@ export function NavigationGuard() {
     return <Navigate to="/" replace />;
   }
 
-  const redirect = pageRedirect(
-    location.pathname,
-    agents,
-    // Only the snapshot names a guest: until it lands an operator reads as one too.
-    agentsFetched && isGuest,
-  );
+  const redirect = pageRedirect(location.pathname, gateway);
   if (redirect !== null) return <Navigate to={redirect} replace />;
 
   // Not while an update runs: /new is unreachable then, so this redirect would ping-pong with the

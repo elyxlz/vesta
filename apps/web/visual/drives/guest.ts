@@ -1,5 +1,11 @@
 import { type Page } from "@playwright/test";
-import type { AgentInfo, AgentNode, GatewayInfo } from "@vesta/core";
+import type {
+  AgentInfo,
+  AgentNode,
+  AgentStatus,
+  GatewayAccess,
+  GatewayInfo,
+} from "@vesta/core";
 import { CONVERSATION, rateLimitedLine } from "../harness/chat-fixtures";
 import {
   AGENT,
@@ -11,6 +17,7 @@ import {
   type Scenario,
   type ScenarioState,
 } from "../harness/scenario-state";
+import { VISUAL_CONNECTION } from "../harness/storage";
 import { AGENT_SETTINGS } from "./agent-settings";
 import { APP_SETTINGS } from "./app-settings";
 import { CHAT } from "./chat";
@@ -133,7 +140,67 @@ const PAUSED: Partial<AgentInfo> = {
   rateLimited: { resetsAt: BACK_IN_TWO_HOURS, window: null },
 };
 
+// The operator of a gateway set up for guests: it keeps the host's folders, which is how the app
+// knows, and every sign-in route.
+const HOST_REFUSAL: RouteFixture = {
+  path: "/host/folders",
+  status: 403,
+  json: { error: "not available through the gateway" },
+};
+
+function servingGuests(id: string, status: AgentStatus): ScenarioState {
+  const state = id.startsWith("chat")
+    ? reused(CHAT, id)
+    : reused(AGENT_SETTINGS, id);
+  return {
+    ...state,
+    sync: { ...state.sync, agents: { [AGENT]: guestAgent({ status }) } },
+    routes: [...(state.routes ?? []), HOST_REFUSAL],
+  };
+}
+
+// A gateway that never answers, and what this device last knew of the user there.
+function silentGateway(access: GatewayAccess | null): ScenarioState {
+  const gatewayAccess = access && { url: VISUAL_CONNECTION.url, access };
+  return {
+    route: "/",
+    sync: { mode: "refuse" },
+    storage: {
+      "vesta-preferences": JSON.stringify({
+        state: { gatewayAccess },
+        version: 1,
+      }),
+    },
+  };
+}
+
 export const GUEST: Record<string, Scenario> = {
+  "guest-disconnected": { state: silentGateway("guest"), drive: noDrive },
+  "operator-disconnected": { state: silentGateway("operator"), drive: noDrive },
+  "host-sign-in-chat": {
+    state: servingGuests("chat-populated", "not_authenticated"),
+    drive: noDrive,
+  },
+  "host-sign-in-provider": {
+    state: servingGuests("settings-provider-signed-out", "not_authenticated"),
+    drive: (page) => openTab(page, "provider"),
+  },
+  "host-sign-in-provider-none": {
+    state: servingGuests("settings-provider-none", "unprovisioned"),
+    drive: (page) => openTab(page, "provider"),
+  },
+  "host-sign-in-provider-ready": {
+    state: servingGuests("settings-provider-claude", "alive"),
+    drive: (page) => openTab(page, "provider"),
+  },
+  "host-sign-in-new-agent": {
+    state: { routes: [HOST_REFUSAL] },
+    drive: async (page) => {
+      await page.getByPlaceholder("name your agent").fill(AGENT);
+      await page.getByRole("button", { name: "continue" }).click();
+      await page.getByRole("button", { name: "go home" }).waitFor();
+    },
+  },
   "guest-home-empty": {
     state: asGuest({ route: "/new", sync: { agents: {} } }),
     drive: noDrive,

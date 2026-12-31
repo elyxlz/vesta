@@ -1,5 +1,6 @@
 export { useReplica } from "./use-replica";
 export { useResource } from "./use-resource";
+export { useServesGuests } from "./use-serves-guests";
 export { useServiceKey } from "./use-service-key";
 export { useSyncState } from "./use-watch";
 export { useFocused, useViewing } from "./use-presence";

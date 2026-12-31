@@ -38,11 +38,11 @@ import { GatewayLogsViewer } from "@/components/GatewayLogsViewer";
 export function AppSettings() {
   const { theme, setTheme } = useTheme();
   const { disconnect } = useAuth();
-  const { reachable, gatewayVersion, isGuest } = useGateway();
+  const { reachable, gatewayVersion, isOperator } = useGateway();
   const hostname = connectionHostname();
   const openDialog = useDialogs((s) => s.setOpen);
   const [showLogs, setShowLogs] = useState(false);
-  const canOperate = reachable && !isGuest;
+  const canOperate = reachable && isOperator;
 
   return (
     <div className="mx-auto mt-4 grid w-full max-w-[48rem] grid-cols-1 gap-4 pb-6 md:auto-rows-min md:grid-cols-2">
@@ -63,7 +63,7 @@ export function AppSettings() {
       <StartupCard />
 
       {/* The updates card is not there for a guest in a browser, so this one takes its place too. */}
-      <GetAppsCard className={isGuest ? "md:col-span-2" : undefined} />
+      <GetAppsCard className={isOperator ? undefined : "md:col-span-2"} />
 
       <Card size="sm" className="md:col-span-2">
         <CardContent>
@@ -80,11 +80,7 @@ export function AppSettings() {
             <div className="mt-2 flex flex-col gap-3">
               <div className="flex min-w-0 items-center gap-2 text-base leading-none">
                 <StatusPill showHostname={false} />
-                {isGuest ? (
-                  <span className="text-muted-foreground">
-                    {reachable ? "connected" : "can't reach the gateway"}
-                  </span>
-                ) : (
+                {isOperator ? (
                   <span className="flex min-w-0 flex-1 items-baseline gap-1">
                     <span className="shrink-0 text-muted-foreground">
                       {reachable ? "connected to" : "can't reach"}
@@ -92,6 +88,10 @@ export function AppSettings() {
                     <span className="min-w-0 truncate font-medium text-foreground">
                       {hostname}
                     </span>
+                  </span>
+                ) : (
+                  <span className="text-muted-foreground">
+                    {reachable ? "connected" : "can't reach the gateway"}
                   </span>
                 )}
               </div>
@@ -125,7 +125,7 @@ export function AppSettings() {
                 </Button>
               </div>
             </div>
-            {!isGuest && (
+            {isOperator && (
               <>
                 <ConnectionControls />
                 <GatewaySetupFields />
@@ -137,7 +137,7 @@ export function AppSettings() {
 
       <DevicesCard />
 
-      {!isGuest && (
+      {isOperator && (
         <GatewayLogsViewer open={showLogs} onOpenChange={setShowLogs} />
       )}
     </div>

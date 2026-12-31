@@ -1,7 +1,8 @@
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SyncState, Tree } from "@vesta/core";
+import { ApiError, type SyncState, type Tree } from "@vesta/core";
+import { usePreferences } from "@/stores/use-preferences";
 import {
   ControllerContext,
   ControllerReconnectContext,
@@ -26,6 +27,10 @@ vi.mock("@/components/AppBehindScreen", () => ({
 }));
 vi.mock("@/components/GatewayBehindScreen", () => ({
   GatewayBehindScreen: () => <div data-testid="gateway-behind" />,
+}));
+
+vi.mock("@/lib/connection", () => ({
+  getConnection: () => ({ url: "https://vestad.test" }),
 }));
 
 const BOOT_A = "2026-01-01T00:00:00Z";
@@ -79,6 +84,7 @@ function mount(
 
 beforeEach(() => {
   useRestartPending.setState({ pending: {} });
+  usePreferences.setState({ gatewayAccess: null });
 });
 
 afterEach(() => {
@@ -131,16 +137,56 @@ describe("GatewayProvider", () => {
     },
   );
 
-  // The restricted view comes first, so no operator control flashes at a guest.
-  it("holds the guest view until the first snapshot, then shows the operator's", () => {
+  it("names no role until the first snapshot, then the operator's", () => {
     const fake = fakeController(null, { syncState: "open" });
     const { gateway } = mount(fake);
-    expect(gateway().isGuest).toBe(true);
+    expect(gateway()).toMatchObject({ isGuest: false, isOperator: false });
 
     act(() => {
       fake.controller.replica.applySnapshot(fakeTree());
     });
-    expect(gateway().isGuest).toBe(false);
+    expect(gateway()).toMatchObject({ isGuest: false, isOperator: true });
+  });
+
+  it.each([
+    { name: "guest", access: "guest" as const },
+    { name: "operator", access: "operator" as const },
+  ])(
+    "keeps the $name this device last knew while the gateway is down",
+    (row) => {
+      const { access } = row;
+      mount(fakeController(fakeTree({ gateway: fakeGatewayInfo({ access }) })));
+      cleanup();
+
+      const { gateway } = mount(
+        fakeController(null, { syncState: "reconnecting" }),
+      );
+      expect(gateway()).toMatchObject({
+        agentsFetched: false,
+        isGuest: access === "guest",
+        isOperator: access === "operator",
+      });
+    },
+  );
+
+  it("does not carry a role over to another gateway", () => {
+    usePreferences.getState().update({
+      gatewayAccess: { url: "https://other.test", access: "operator" },
+    });
+    const { gateway } = mount(
+      fakeController(null, { syncState: "reconnecting" }),
+    );
+    expect(gateway().isOperator).toBe(false);
+  });
+
+  it("offers no sign-in to the operator of a gateway set up for guests", async () => {
+    const fake = fakeController(fakeTree());
+    fake.json.mockRejectedValue(new ApiError(403, "refused"));
+    const { gateway } = mount(fake);
+    await waitFor(() => {
+      expect(gateway().servesGuests).toBe(true);
+    });
+    expect(gateway()).toMatchObject({ isOperator: true, canSignIn: false });
   });
 
   it("holds the gateway-behind screen until the snapshot says who the user is", () => {

@@ -29,6 +29,15 @@ describe("pageSwitchFor", () => {
     ["a wide window on the dashboard offers nothing", "wide", DASHBOARD, null],
     ["a subpage offers nothing", "mouse-narrow", SUBPAGE, null],
   ] as const)("%s", (_, layout, page, expected) => {
-    expect(pageSwitchFor(layout, page)).toBe(expected);
+    expect(pageSwitchFor(layout, { ...page, servesGuests: false })).toBe(
+      expected,
+    );
   });
+
+  it.each(["mouse-narrow", "wide"] as const)(
+    "offers no dashboard to the operator of a guest gateway in a %s window",
+    (layout) => {
+      expect(pageSwitchFor(layout, { ...CHAT, servesGuests: true })).toBeNull();
+    },
+  );
 });

@@ -34,7 +34,7 @@ import { ProviderDialogs, SignOutDialog } from "./dialogs";
 import { GuestModelCard } from "./guest-model-card";
 import { useProviderEditor } from "./use-provider-editor";
 import { UsageSection } from "./usage";
-import { signOutProvider } from "@vesta/core";
+import { hostSignInLine, signOutProvider } from "@vesta/core";
 import { httpClient } from "@/api/client";
 
 function LoadingCard() {
@@ -52,12 +52,13 @@ function LoadingCard() {
 }
 
 // Unprovisioned: no provider chosen yet (fresh agent, or signed out). Offer to connect one.
+// On a gateway set up for guests there is no `onSetup`, and one line says where it is done.
 function NotConnectedCard({
   name,
   onSetup,
 }: {
   name: string;
-  onSetup: () => void;
+  onSetup: (() => void) | undefined;
 }) {
   return (
     <Card size="sm">
@@ -74,13 +75,16 @@ function NotConnectedCard({
           </div>
         </div>
         <p className="text-sm text-muted-foreground">
-          {name} needs a provider before it can respond. connect one to get
-          started.
+          {onSetup
+            ? `${name} needs a provider before it can respond. connect one to get started.`
+            : hostSignInLine(name)}
         </p>
-        <Button size="sm" className="self-start" onClick={onSetup}>
-          <Plug className="size-4" />
-          set up provider
-        </Button>
+        {onSetup && (
+          <Button size="sm" className="self-start" onClick={onSetup}>
+            <Plug className="size-4" />
+            set up provider
+          </Button>
+        )}
       </CardContent>
     </Card>
   );
@@ -145,8 +149,57 @@ export function ProviderCard() {
   return isGuest ? <GuestModelCard /> : <OperatorProviderCard />;
 }
 
+// What the operator does next with the chosen provider: change it, or sign in again. With no
+// `onSignIn` (a gateway set up for guests) the sign-in half is not offered.
+function ProviderButtons({
+  ready,
+  onSignIn,
+  onChangeModel,
+}: {
+  ready: boolean;
+  onSignIn: (() => void) | undefined;
+  onChangeModel: () => void;
+}) {
+  if (!ready) {
+    return (
+      onSignIn && (
+        <Button size="sm" className="flex-1" onClick={onSignIn}>
+          <RefreshCw className="size-4" />
+          sign in again
+        </Button>
+      )
+    );
+  }
+  return (
+    <>
+      {onSignIn && (
+        <Button
+          variant="outline"
+          size="sm"
+          className="flex-1"
+          onClick={onSignIn}
+        >
+          change provider
+        </Button>
+      )}
+      <Button
+        variant="outline"
+        size="sm"
+        className="flex-1"
+        onClick={onChangeModel}
+      >
+        change model
+      </Button>
+    </>
+  );
+}
+
 function OperatorProviderCard() {
   const openDialog = useDialogs((s) => s.setOpen);
+  const { servesGuests } = useGateway();
+  const onSignIn = servesGuests
+    ? undefined
+    : () => openDialog("providerAuth", true);
   const editor = useProviderEditor();
   const { name, provider, catalog, applying, error, run } = editor;
   const [signOutOpen, setSignOutOpen] = useState(false);
@@ -163,12 +216,7 @@ function OperatorProviderCard() {
   if (!provider) return <LoadingCard />;
 
   if (provider.kind === "none") {
-    return (
-      <NotConnectedCard
-        name={name}
-        onSetup={() => openDialog("providerAuth", true)}
-      />
-    );
+    return <NotConnectedCard name={name} onSetup={onSignIn} />;
   }
 
   // From here a provider IS chosen. `ready` means its credential is valid; otherwise the card shows a
@@ -209,41 +257,18 @@ function OperatorProviderCard() {
           />
         ) : (
           <p className="text-sm text-muted-foreground">
-            {name}&apos;s credentials expired or were rejected. sign in again to
-            reconnect.
+            {servesGuests
+              ? hostSignInLine(name)
+              : `${name}'s credentials expired or were rejected. sign in again to reconnect.`}
           </p>
         )}
 
         <div className="flex items-center gap-2">
-          {ready ? (
-            <>
-              <Button
-                variant="outline"
-                size="sm"
-                className="flex-1"
-                onClick={() => openDialog("providerAuth", true)}
-              >
-                change provider
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="flex-1"
-                onClick={() => editor.setEditing("model")}
-              >
-                change model
-              </Button>
-            </>
-          ) : (
-            <Button
-              size="sm"
-              className="flex-1"
-              onClick={() => openDialog("providerAuth", true)}
-            >
-              <RefreshCw className="size-4" />
-              sign in again
-            </Button>
-          )}
+          <ProviderButtons
+            ready={ready}
+            onSignIn={onSignIn}
+            onChangeModel={() => editor.setEditing("model")}
+          />
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button

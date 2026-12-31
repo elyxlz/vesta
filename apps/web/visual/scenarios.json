@@ -1091,6 +1091,19 @@
       "group": "Connect"
     },
     {
+      "id": "connect-session-ended",
+      "title": "Connect, session ended",
+      "description": "The connect page after the gateway ended the stored session: who gives a new link.",
+      "group": "Connect",
+      "platforms": ["web", "web-dark", "web-narrow", "web-narrow-dark"]
+    },
+    {
+      "id": "connect-link-refused",
+      "title": "Connect, old link",
+      "description": "The connect page after the gateway refused a pasted link.",
+      "group": "Connect"
+    },
+    {
       "id": "disconnected-overlay",
       "title": "Disconnected",
       "description": "The overlay while the sync socket reconnects.",
@@ -1202,6 +1215,48 @@
       "id": "guest-update",
       "title": "Guest update",
       "description": "The progress of a gateway update, with no version and no action.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-disconnected",
+      "title": "Guest, disconnected",
+      "description": "The overlay of a guest while the gateway is down, with no host name.",
+      "group": "Guest"
+    },
+    {
+      "id": "operator-disconnected",
+      "title": "Operator, disconnected",
+      "description": "The home page of an operator while their gateway stays down: the new-agent button and the host name.",
+      "group": "Connect"
+    },
+    {
+      "id": "host-sign-in-chat",
+      "title": "Operator chat, sign-in on the host",
+      "description": "The chat of a signed-out agent on a gateway set up for guests: one line, no sign-in button, no dashboard.",
+      "group": "Guest"
+    },
+    {
+      "id": "host-sign-in-provider",
+      "title": "Operator provider, expired",
+      "description": "The provider card on a gateway set up for guests after the sign-in expired.",
+      "group": "Guest"
+    },
+    {
+      "id": "host-sign-in-provider-none",
+      "title": "Operator provider, none",
+      "description": "The provider card on a gateway set up for guests with no provider.",
+      "group": "Guest"
+    },
+    {
+      "id": "host-sign-in-provider-ready",
+      "title": "Operator provider, signed in",
+      "description": "The provider card on a gateway set up for guests: change the model, not the provider.",
+      "group": "Guest"
+    },
+    {
+      "id": "host-sign-in-new-agent",
+      "title": "New agent, sign-in on the host",
+      "description": "The last step of a new agent on a gateway set up for guests.",
       "group": "Guest"
     }
   ]

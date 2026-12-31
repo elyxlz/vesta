@@ -27,8 +27,8 @@ export function ActionsCard() {
   // auth row from the list below. Desktop keeps it as a normal list row. Auth is
   // only offered when the gateway is reachable — signing in is moot while offline.
   const isMobile = useIsMobile();
-  const { reachable, isGuest } = useGateway();
-  const showTopSignIn = isMobile && !isAuthenticated && reachable && !isGuest;
+  const { reachable, isGuest, canSignIn } = useGateway();
+  const showTopSignIn = isMobile && !isAuthenticated && reachable && canSignIn;
 
   return (
     <Card size="sm">

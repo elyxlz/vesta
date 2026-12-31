@@ -41,6 +41,8 @@ import {
   TRIM_HISTORY_SETTLE_MS,
   agentNeedsUser,
   guestChatLine,
+  hostSignInLine,
+  type AgentRow,
   type InputMethod,
 } from "@vesta/core";
 
@@ -52,6 +54,17 @@ const CONVERSATION_FADE = {
   transition: { duration: 0.5, ease: sheetEase },
 } as const;
 
+// The one line above the composer for a user who cannot fix the agent from this app.
+function chatStatusLine(
+  { name, status, rateLimited }: AgentRow,
+  user: { isGuest: boolean; servesGuests: boolean },
+): string | null {
+  if (user.isGuest) return guestChatLine(name, status, rateLimited ?? null);
+  return user.servesGuests && agentNeedsUser(status)
+    ? hostSignInLine(name)
+    : null;
+}
+
 interface ChatProps {
   onCollapse?: () => void;
   fullscreen?: boolean;
@@ -60,10 +73,8 @@ interface ChatProps {
 export function Chat({ onCollapse, fullscreen }: ChatProps = {}) {
   const { name, agent } = useSelectedAgent();
   const notAuthenticated = agentNeedsUser(agent.status);
-  const { isGuest } = useGateway();
-  const guestLine = isGuest
-    ? guestChatLine(name, agent.status, agent.rateLimited ?? null)
-    : null;
+  const { isGuest, servesGuests } = useGateway();
+  const statusLine = chatStatusLine(agent, { isGuest, servesGuests });
   const isMobile = useIsMobile();
   const toast = useToast();
   const navbarHeight = useLayout((s) => s.navbarHeight);
@@ -297,7 +308,7 @@ export function Chat({ onCollapse, fullscreen }: ChatProps = {}) {
           historyLoaded={historyLoaded}
           agentName={name}
           notAuthenticated={notAuthenticated}
-          quiet={guestLine !== null}
+          quiet={statusLine !== null}
           isTyping={isTyping}
           isMobile={isMobile}
           scrollLocked={inConversation}
@@ -364,12 +375,12 @@ export function Chat({ onCollapse, fullscreen }: ChatProps = {}) {
             )}
           >
             <BottomBanner error={voiceError} />
-            {guestLine !== null && !inConversation && (
+            {statusLine !== null && !inConversation && (
               <p
                 role="status"
                 className="px-6 pb-3 text-center text-sm text-balance text-muted-foreground"
               >
-                {guestLine}
+                {statusLine}
               </p>
             )}
             <ChatComposer

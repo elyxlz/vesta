@@ -12,7 +12,7 @@ import { Navbar } from "..";
 function Leading() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { reachable, agentsFetched, agents, isGuest } = useGateway();
+  const { reachable, agentsFetched, agents, isOperator } = useGateway();
   const onboardingStep = useOnboarding((s) => s.step);
   const toast = useToast();
 
@@ -21,7 +21,7 @@ function Leading() {
 
   // Rendered whenever the gateway is unreachable too, but a click then raises a toast
   // instead of routing into the create flow that needs a live gateway.
-  if (isHome && !isGuest && (!reachable || agentsFetched)) {
+  if (isHome && isOperator && (!reachable || agentsFetched)) {
     return (
       <Button
         variant="outline"

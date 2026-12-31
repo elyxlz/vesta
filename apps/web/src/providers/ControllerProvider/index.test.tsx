@@ -20,7 +20,6 @@ vi.mock("@/providers/AuthProvider/context", () => ({
     initialized: true,
     connected: true,
     loading: false,
-    expireSession: vi.fn(),
     disconnect: vi.fn(),
   }),
 }));

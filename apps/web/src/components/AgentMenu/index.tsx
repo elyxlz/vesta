@@ -63,7 +63,7 @@ export function AgentMenu() {
     onRestart: () => void restart(),
     onBackup: gateway.isGuest ? undefined : () => openDialog("backups", true),
     onAuthenticate:
-      gateway.reachable && !gateway.isGuest
+      gateway.reachable && gateway.canSignIn
         ? () => openDialog("providerAuth", true)
         : undefined,
     isAuthenticated: !agentNeedsUser(agent.status),

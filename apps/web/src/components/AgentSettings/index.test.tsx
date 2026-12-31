@@ -53,11 +53,21 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function mount(isGuest: boolean, status: AgentStatus = "alive") {
+function mount(
+  isGuest: boolean,
+  status: AgentStatus = "alive",
+  servesGuests = false,
+) {
   const { controller } = fakeController(fakeTree());
   return render(
     <GatewayContext.Provider
-      value={{ ...disconnectedValue, reachable: true, isGuest }}
+      value={{
+        ...disconnectedValue,
+        reachable: true,
+        isGuest,
+        isOperator: !isGuest,
+        servesGuests,
+      }}
     >
       <ControllerContext.Provider value={controller}>
         <MemoryRouter>
@@ -146,5 +156,36 @@ describe("AgentSettings", () => {
     expect(
       await screen.findByText("start ada to see and change the model."),
     ).toBeTruthy();
+  });
+
+  it.each([
+    ["no provider", { kind: "none", authed: false }],
+    ["an expired sign-in", { ...PROVIDER, authed: false }],
+  ])(
+    "says sign-in is done on the host to the operator of a guest gateway with %s",
+    async (_name, answer) => {
+      provider = answer;
+      mount(false, "not_authenticated", true);
+      openTab("provider");
+      expect(
+        await screen.findByText(
+          "ada is not signed in. Sign-in is done on the host.",
+        ),
+      ).toBeTruthy();
+      expect(
+        screen.queryByRole("button", { name: /sign in|set up|change/ }),
+      ).toBeNull();
+    },
+  );
+
+  it("leaves the operator of a guest gateway the model and no provider change", async () => {
+    mount(false, "alive", true);
+    openTab("provider");
+    expect(
+      await screen.findByRole("button", { name: "change model" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "change provider" }),
+    ).toBeNull();
   });
 });

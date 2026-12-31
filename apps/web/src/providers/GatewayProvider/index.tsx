@@ -5,7 +5,6 @@ import {
   devicesEqual,
   dismissGatewayUpdate as requestDismissUpdate,
   gatewayOperationsEqual,
-  isGuestGateway,
   rosterFromTree,
   rostersEqual,
   selectDevices,
@@ -15,16 +14,20 @@ import {
 } from "@vesta/core";
 import {
   useReplica,
+  useServesGuests,
   useSyncState,
   useUpdateResolution,
 } from "@vesta/core/react";
 import { AppBehindScreen } from "@/components/AppBehindScreen";
 import { GatewayBehindScreen } from "@/components/GatewayBehindScreen";
+import { selectAccess, useGatewayAccess } from "@/hooks/use-gateway-access";
+import { getConnection } from "@/lib/connection";
 import { useAuth } from "@/providers/AuthProvider/context";
 import {
   useControllerReconnect,
   useOptionalController,
 } from "@/providers/ControllerProvider/context";
+import { usePreferences } from "@/stores/use-preferences";
 import { useRestartPending } from "@/stores/use-restart-pending";
 import {
   GatewayContext,
@@ -37,7 +40,6 @@ import {
 const checkingValue: GatewayContextValue = {
   ...disconnectedValue,
   versionChecked: false,
-  isGuest: true,
 };
 
 function selectGateway(tree: Tree | null) {
@@ -52,7 +54,6 @@ function gatewayValues(gateway: ReturnType<typeof selectGateway>) {
       gatewayChannel: "stable" as const,
       gatewayAutoUpdate: true,
       gatewayPort: 0,
-      isGuest: true,
       updateAvailable: false,
       latestVersion: null,
       agentsFetched: false,
@@ -64,7 +65,6 @@ function gatewayValues(gateway: ReturnType<typeof selectGateway>) {
     gatewayChannel: gateway.channel,
     gatewayAutoUpdate: gateway.autoUpdate,
     gatewayPort: gateway.port,
-    isGuest: isGuestGateway(gateway),
     updateAvailable: gateway.updateAvailable,
     latestVersion: gateway.latestVersion,
     agentsFetched: true,
@@ -110,6 +110,20 @@ function ConnectedGateway({
   const devices = useReplica(replica, selectDevices, devicesEqual);
   const syncState = useSyncState(controller);
   const reconnect = useControllerReconnect();
+  const access = useGatewayAccess(controller);
+  const said = useReplica(replica, selectAccess);
+  const url = getConnection()?.url ?? null;
+  const servesGuests = useServesGuests(
+    controller?.http ?? null,
+    said === undefined ? null : url,
+    access,
+  );
+
+  // Remember who the user is, for the times this gateway does not answer.
+  useEffect(() => {
+    if (said === undefined || url === null) return;
+    usePreferences.getState().update({ gatewayAccess: { url, access: said } });
+  }, [said, url]);
 
   // Clear any "restart to apply" flag whose agent has since restarted.
   useEffect(() => {
@@ -168,6 +182,10 @@ function ConnectedGateway({
 
   const value: GatewayContextValue = {
     ...gatewayValues(gateway),
+    isGuest: access === "guest",
+    isOperator: access === "operator",
+    canSignIn: access === "operator" && !servesGuests,
+    servesGuests,
     reachable: syncState === "open",
     gatewayVersion,
     versionChecked: true,

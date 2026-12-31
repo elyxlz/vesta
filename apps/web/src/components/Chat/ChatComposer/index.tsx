@@ -95,7 +95,7 @@ export function ChatComposer({
   textareaRef,
 }: ChatComposerProps) {
   const isMobile = useIsMobile();
-  const { isGuest } = useGateway();
+  const { canSignIn } = useGateway();
   const activation = usePreferences((s) => s.voiceActivation);
   // The input shows what dictation has captured so far; a conversation lives in its drawer.
   const useLiveTranscript = recordingMode === "dictation";
@@ -107,7 +107,7 @@ export function ChatComposer({
   const placeholder = placeholderText({
     recordingMode,
     listening,
-    askSignIn: notAuthenticated && !isGuest,
+    askSignIn: notAuthenticated && canSignIn,
     agentName,
     hasAttachments,
   });

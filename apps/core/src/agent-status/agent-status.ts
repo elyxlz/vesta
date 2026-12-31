@@ -168,6 +168,11 @@ export function guestChatLine(
     : `${agent} is paused.`;
 }
 
+// What an operator reads where a sign-in would be, on a gateway set up for guests.
+export function hostSignInLine(agent: string): string {
+  return `${agent} is not signed in. Sign-in is done on the host.`;
+}
+
 export function agentOperationLabel(operation: AgentOperation): string {
   switch (operation) {
     case "backing_up":

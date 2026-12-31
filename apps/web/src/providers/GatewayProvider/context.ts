@@ -8,9 +8,16 @@ export interface GatewayContextValue {
   gatewayChannel: ReleaseChannel;
   gatewayAutoUpdate: boolean;
   gatewayPort: number;
-  /** The gateway's owner lets this user talk to the agents and not run the gateway. True until the
-   * first snapshot answers, so a control the user may not have never shows and then goes away. */
+  /** The gateway's owner lets this user talk to the agents and not run the gateway. False with
+   * `isOperator` false too means that nothing said yet who the user is, so a control that can show
+   * before the first snapshot asks for `isOperator`. */
   isGuest: boolean;
+  isOperator: boolean;
+  /** The user can sign an agent in from this app. */
+  canSignIn: boolean;
+  /** The user is the operator of a gateway set up for guests: sign-in is done on the host, and the
+   * gateway refuses the operator a dashboard. */
+  servesGuests: boolean;
   versionChecked: boolean;
   updateAvailable: boolean;
   latestVersion: string | null;
@@ -41,6 +48,9 @@ export const disconnectedValue: GatewayContextValue = {
   gatewayAutoUpdate: true,
   gatewayPort: 0,
   isGuest: false,
+  isOperator: false,
+  canSignIn: false,
+  servesGuests: false,
   versionChecked: true,
   updateAvailable: false,
   latestVersion: null,

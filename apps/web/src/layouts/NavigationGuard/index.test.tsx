@@ -171,15 +171,24 @@ describe("NavigationGuard", () => {
       });
       expect(getByText("agent")).toBeTruthy();
     });
+  });
 
-    // Until the snapshot lands an operator reads as a guest too, so nothing redirects yet.
-    it("does not redirect before the snapshot names the guest", () => {
-      const { getByText } = renderAt("/new", {
-        isGuest: true,
-        agentsFetched: false,
-        agents: [],
-      });
-      expect(getByText("new")).toBeTruthy();
+  it("does not redirect while nothing says who the user is", () => {
+    const { getByText } = renderAt("/new", {
+      agentsFetched: false,
+      agents: [],
     });
+    expect(getByText("new")).toBeTruthy();
+  });
+
+  it.each([
+    ["/agent/ada", "/agent/ada/chat"],
+    ["/agent/ada/settings", "/agent/ada/settings"],
+  ])("opens %s as %s for the operator of a guest gateway", (path, landing) => {
+    const { getByText } = renderAt(path, {
+      isOperator: true,
+      servesGuests: true,
+    });
+    expect(getByText(landing)).toBeTruthy();
   });
 });

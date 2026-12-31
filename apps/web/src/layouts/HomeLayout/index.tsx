@@ -3,9 +3,9 @@ import { useGateway } from "@/providers/GatewayProvider/context";
 import { HomeNavbar } from "@/components/Navbar/HomeNavbar";
 
 export function HomeLayout() {
-  const { agentsFetched } = useGateway();
-  // The new-agent page waits for the snapshot, which sends a guest home instead.
-  const held = useLocation().pathname === "/new" && !agentsFetched;
+  const { isOperator } = useGateway();
+  // The new-agent page is for an operator, so it waits until the user is known to be one.
+  const held = useLocation().pathname === "/new" && !isOperator;
 
   return (
     <>

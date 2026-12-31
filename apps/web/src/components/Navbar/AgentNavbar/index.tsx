@@ -37,7 +37,7 @@ export function AgentNavbar({
   swipeProgress: MotionValue<number>;
 }) {
   const { connected } = useAuth();
-  const { reachable, isGuest } = useGateway();
+  const { reachable, canSignIn, servesGuests } = useGateway();
   const { name, agent, restart } = useSelectedAgent();
   const openDialog = useDialogs((s) => s.setOpen);
   const navigate = useNavigate();
@@ -67,13 +67,15 @@ export function AgentNavbar({
   const logsMatch = useMatch({ path: "/agent/:name/logs", end: true });
   const settingsMatch = useMatch({ path: "/agent/:name/settings", end: true });
 
-  const showMobileNavbar = bottomNav && (!!agentDashboardMatch || !!chatMatch);
+  const showMobileNavbar =
+    bottomNav && !servesGuests && (!!agentDashboardMatch || !!chatMatch);
   const hideMobileNavbar = bottomNav && !!chatMatch && chatKeyboardFocused;
   // Subpages go back to wherever they were opened from (chat or dashboard); a
   // deep link has no in-app history (location.key === "default"), so fall back
   // to the dashboard, replacing the entry so browser back still exits the app.
   const showBack = !!logsMatch || !!settingsMatch;
   const pageSwitch = pageSwitchFor(navLayout, {
+    servesGuests,
     onDashboard: !!agentDashboardMatch,
     onChat: !!chatMatch,
   });
@@ -108,7 +110,7 @@ export function AgentNavbar({
         trailing={
           connected ? (
             <AgentNavbarTrailing
-              canSignIn={reachable && !isGuest}
+              canSignIn={reachable && canSignIn}
               agentStatus={agent.status}
               isMobile={isMobile}
               restartPending={restartPending}

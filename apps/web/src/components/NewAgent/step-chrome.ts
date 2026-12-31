@@ -1,7 +1,7 @@
 import type { OnboardingStep } from "@/stores/use-onboarding";
 
 export type ChromeActionKind =
-  "submit-name" | "submit-vibe" | "open-chat" | "retry";
+  "submit-name" | "submit-vibe" | "open-chat" | "go-home" | "retry";
 
 export interface ChromeHeading {
   title: string;
@@ -32,11 +32,14 @@ export function stepChrome({
   nameValid,
   vibeReady,
   failed,
+  signInOnHost,
 }: {
   step: OnboardingStep;
   nameValid: boolean;
   vibeReady: boolean;
   failed: boolean;
+  // The gateway is set up for guests, so its operator chooses the provider on the host.
+  signInOnHost: boolean;
 }): StepChrome {
   if (step === "name") {
     return {
@@ -45,6 +48,18 @@ export function stepChrome({
         description: "give them a name to get started.",
       },
       action: { kind: "submit-name", label: "continue", disabled: !nameValid },
+      widthClass: NARROW,
+      actionWidthClass: NARROW,
+    };
+  }
+  if (step === "provider" && signInOnHost) {
+    return {
+      heading: {
+        title: "one step left",
+        description:
+          "sign-in is done on the host. after that, your agent can talk.",
+      },
+      action: { kind: "go-home", label: "go home", disabled: false },
       widthClass: NARROW,
       actionWidthClass: NARROW,
     };

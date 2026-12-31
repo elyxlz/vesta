@@ -278,6 +278,7 @@ export {
   agentStatusLabel,
   formatResetTime,
   guestChatLine,
+  hostSignInLine,
   isGuestGateway,
 } from "./agent-status/agent-status";
 export type { OrbVisualState } from "./agent-status/agent-status";
