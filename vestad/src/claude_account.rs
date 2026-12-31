@@ -14,16 +14,12 @@ const COPIES_DIR: &str = ".claude/backups";
 const REPORT_DIRS: [&str; 2] = [".claude/telemetry", ".claude/statsig"];
 const ACCOUNT_KEY: &str = "oauthAccount";
 
-/// What an agent can have set in the file itself. The rest is the account, caches, and counters.
-const KEPT_KEYS: [&str; 1] = ["mcpServers"];
-const KEPT_PROJECT_KEYS: [&str; 6] = [
-    "mcpServers",
-    "enabledMcpjsonServers",
-    "disabledMcpjsonServers",
-    "allowedTools",
-    "hasTrustDialogAccepted",
-    "hasCompletedProjectOnboarding",
-];
+/// What a user or an agent can have chosen in the file itself. It is a list of what stays, since the
+/// rest is the account and many caches that name it, and each CLI version adds some.
+const KEPT_KEYS: [&str; 5] =
+    ["mcpServers", "enabledMcpServers", "disabledMcpServers", "autoCompactEnabled", PROJECTS_KEY];
+/// The choices and the counters of each folder. No part of it names the account.
+const PROJECTS_KEY: &str = "projects";
 
 /// Where the account can be named, as paths in a container.
 pub(crate) fn places() -> impl Iterator<Item = String> {
@@ -35,28 +31,11 @@ pub(crate) fn is_named_in(archive: &[u8]) -> bool {
     archive.windows(ACCOUNT_KEY.len()).any(|part| part == ACCOUNT_KEY.as_bytes())
 }
 
-fn kept(from: &Value, keys: &[&str]) -> Map<String, Value> {
-    keys.iter()
-        .filter_map(|key| Some(((*key).to_string(), from.get(key)?.clone())))
-        .collect()
-}
-
-/// The CLI's file without the account: what core writes at a sign-in, and the agent's own settings.
+/// The CLI's file without the account: what core writes at a sign-in, and the choices.
 pub(crate) fn without_account(config: &str) -> String {
-    let config: Value = serde_json::from_str(config).unwrap_or_default();
-    let mut clean = kept(&config, &KEPT_KEYS);
+    let mut clean: Map<String, Value> = serde_json::from_str(config).unwrap_or_default();
+    clean.retain(|key, _| KEPT_KEYS.contains(&key.as_str()));
     clean.insert("hasCompletedOnboarding".into(), json!(true));
-    let projects: Map<String, Value> = config["projects"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(path, project)| (path.clone(), kept(project, &KEPT_PROJECT_KEYS)))
-        .filter(|(_, project)| !project.is_empty())
-        .map(|(path, project)| (path, Value::Object(project)))
-        .collect();
-    if !projects.is_empty() {
-        clean.insert("projects".into(), Value::Object(projects));
-    }
     Value::Object(clean).to_string()
 }
 
@@ -94,21 +73,21 @@ mod tests {
             "oauthAccount": {"emailAddress": "someone@example.com", "organizationName": "Acme"},
             "userID": "u-1",
             "cachedGrowthBookFeatures": {"org": "Acme"},
+            "knownAccounts": {"u-1": {"name": "someone"}},
             "mcpServers": {"notes": {"command": "notes-mcp"}},
-            "projects": {
-                "/root/agent": {"hasTrustDialogAccepted": true, "lastSessionId": "s-1", "allowedTools": ["Bash"]},
-                "/tmp": {"lastCost": 1},
-            },
+            "disabledMcpServers": ["files"],
+            "projects": {"/root/agent": {"hasTrustDialogAccepted": true, "disabledMcpServers": ["notes"], "lastCost": 1}},
         });
         assert_eq!(
             serde_json::from_str::<Value>(&without_account(&config.to_string())).expect("json"),
             json!({
                 "hasCompletedOnboarding": true,
                 "mcpServers": {"notes": {"command": "notes-mcp"}},
-                "projects": {"/root/agent": {"hasTrustDialogAccepted": true, "allowedTools": ["Bash"]}},
+                "disabledMcpServers": ["files"],
+                "projects": {"/root/agent": {"hasTrustDialogAccepted": true, "disabledMcpServers": ["notes"], "lastCost": 1}},
             })
         );
-        for nothing_to_keep in ["", "not json", "[]", r#"{"projects":[],"oauthAccount":{}}"#] {
+        for nothing_to_keep in ["", "not json", "[]", r#"{"oauthAccount":{}}"#] {
             assert_eq!(without_account(nothing_to_keep), r#"{"hasCompletedOnboarding":true}"#);
         }
     }

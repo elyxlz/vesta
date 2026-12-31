@@ -30,6 +30,8 @@ struct Machine {
     containers: BTreeMap<String, Container>,
     images: BTreeMap<String, Option<String>>,
     read_only: bool,
+    refuses_starts: bool,
+    refuses_creates: bool,
 }
 
 #[derive(Clone, Default)]
@@ -91,6 +93,14 @@ impl FakeDocker {
         self.machine().read_only = !writable;
     }
 
+    pub(crate) fn refuse_starts(&self, refuse: bool) {
+        self.machine().refuses_starts = refuse;
+    }
+
+    pub(crate) fn refuse_creates(&self, refuse: bool) {
+        self.machine().refuses_creates = refuse;
+    }
+
     pub(crate) fn file(&self, container: &str) -> Option<String> {
         self.machine().containers[container].file.clone()
     }
@@ -119,6 +129,19 @@ impl FakeDocker {
         let path: Vec<&str> = parts.uri.path().split('/').filter(|part| !part.is_empty() && !is_version(part)).collect();
         let mut machine = fake.machine();
         match (&parts.method, path.as_slice()) {
+            (&Method::POST, ["networks", "create"]) => {
+                (StatusCode::CREATED, Json(json!({"Id": "net", "Warning": ""}))).into_response()
+            }
+            (&Method::GET, ["images", "json"]) => {
+                let image = |tag: &String| json!({
+                    "Id": tag, "ParentId": "", "RepoTags": [tag], "RepoDigests": [], "Created": 0,
+                    "Size": 0, "SharedSize": 0, "Labels": {}, "Containers": 0,
+                });
+                Json(machine.images.keys().map(image).collect::<Vec<_>>()).into_response()
+            }
+            (&Method::POST, ["containers", "create"]) if machine.refuses_creates => {
+                refused(StatusCode::INTERNAL_SERVER_ERROR, "no")
+            }
             (&Method::POST, ["containers", "create"]) => {
                 let query = parts.uri.query().unwrap_or_default();
                 let name = query.split('&').find_map(|pair| pair.strip_prefix("name=")).expect("a name");
@@ -141,6 +164,7 @@ impl FakeDocker {
             }
             (method, ["containers", name, rest @ ..]) => {
                 let read_only = machine.read_only;
+                let refuses_starts = machine.refuses_starts;
                 if *method == Method::DELETE {
                     return match machine.containers.remove(*name) {
                         Some(_) => StatusCode::NO_CONTENT.into_response(),
@@ -157,6 +181,7 @@ impl FakeDocker {
                         "State": {"Status": if container.running { "running" } else { "exited" }, "Running": container.running},
                     }))
                     .into_response(),
+                    ["start"] if refuses_starts => refused(StatusCode::INTERNAL_SERVER_ERROR, "no"),
                     ["start" | "stop"] => {
                         container.running = rest == ["start"];
                         StatusCode::NO_CONTENT.into_response()

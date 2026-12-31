@@ -17,7 +17,7 @@ use crate::settings::{
     load_settings, save_settings, AgentBackupOverride, BackupGlobalSettings, ServiceEntry,
     Settings, UserDesired,
 };
-use crate::claude_credential::{self, ClaudeCredential};
+use crate::claude_credential::{self, Held};
 use crate::guest_access::Caller;
 use crate::state::{
     agent_write_guard, err_response, map_docker_err, ok_json, AppState, SharedState,
@@ -998,7 +998,7 @@ enum AgentWrite {
     Config(serde_json::Value),
     /// The agent's `PUT /provider`: sign in / switch provider. `held` is the credential the
     /// gateway keeps while `body` carries its placeholder.
-    Provider { body: serde_json::Value, held: Option<ClaudeCredential> },
+    Provider { body: serde_json::Value, held: Held },
     /// The agent's `PATCH /provider` — change model / context / thinking.
     PatchProvider(serde_json::Value),
     /// The agent's `DELETE /provider` — clear credentials (sign out).
@@ -1021,30 +1021,34 @@ async fn write_to_agent(
     let unstored = |e: claude_credential::CredentialError| err_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     let forward = Box::pin(forward_to_agent(state, name, &write));
     let forwarded = match &write {
-        AgentWrite::Provider { held: Some(credential), .. } => {
+        AgentWrite::Provider { held: credential @ Held::Credential(_), .. } => {
             ensure_agent_exists(state, name).await?;
-            claude_credential::swap(agents_dir, name, Some(credential), forward)
+            claude_credential::swap(agents_dir, name, credential, forward)
                 .await
                 .map_err(unstored)?
                 .map_err(|refusal| partly_done("the gateway holds the new claude token and uses it for this agent", refusal))
         }
         AgentWrite::ClearProvider => {
+            let guest_mode = state.env_config.guest_mode;
             let held_one = !matches!(claude_credential::load(agents_dir, name), Ok(None));
-            claude_credential::swap(agents_dir, name, None, forward)
+            let after = if guest_mode { Held::SignedOut } else { Held::Nothing };
+            claude_credential::swap(agents_dir, name, &after, forward)
                 .await
                 .map_err(unstored)?
                 .map_err(|refusal| {
                     if held_one {
                         partly_done("the gateway deleted the claude token, so this agent cannot use it", refusal)
+                    } else if guest_mode {
+                        partly_done("the agent is signed out on the gateway, which gives it no claude token", refusal)
                     } else {
                         refusal
                     }
                 })
         }
         // The agent keeps this sign-in itself, so one that the gateway held is of no more use.
-        AgentWrite::Provider { held: None, .. } => {
+        AgentWrite::Provider { .. } => {
             forward.await?;
-            claude_credential::store(agents_dir, name, None).map_err(unstored)
+            claude_credential::store(agents_dir, name, &Held::Nothing).map_err(unstored)
         }
         AgentWrite::Config(_) | AgentWrite::PatchProvider(_) => forward.await,
     };
@@ -1196,9 +1200,9 @@ async fn set_provider_handler(
     let held = if state.env_config.guest_mode {
         let taken = claude_credential::take_from_sign_in(&mut body)
             .map_err(|e| err_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
-        Some(taken)
+        Held::Credential(taken)
     } else {
-        None
+        Held::Nothing
     };
     // Detached, so a client that goes away cannot leave the gateway and the agent apart.
     spawn_detached(async move {

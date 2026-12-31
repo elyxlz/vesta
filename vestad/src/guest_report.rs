@@ -8,7 +8,9 @@ use serde_json::Value;
 
 use crate::agent_bundle::human_size;
 use crate::claude_credential;
+use crate::claude_guard::{recorded, stored_wish};
 use crate::docker::{self, ModeRebuild};
+use crate::settings::UserDesired;
 
 const CLAUDE: &str = "claude";
 
@@ -123,11 +125,15 @@ async fn refuse_other_providers(docker: &Docker, agents_dir: &Path) -> Result<()
 /// For `show`: where the Claude token of each agent is, then what the agent needs.
 pub(crate) fn agent_lines(agents_dir: &Path) -> Result<Vec<String>, String> {
     let docker = docker::connect().inspect_err(|e| eprintln!("{e}")).ok();
-    Ok(runtime()?.block_on(lines(docker.as_ref(), agents_dir)))
+    let settings = crate::settings::read_settings();
+    let wanted = |name: &str| stored_wish(settings.as_ref(), name) == UserDesired::Running;
+    Ok(runtime()?.block_on(lines(docker.as_ref(), agents_dir, &wanted)))
 }
 
-async fn lines(docker: Option<&Docker>, agents_dir: &Path) -> Vec<String> {
+async fn lines(docker: Option<&Docker>, agents_dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut lines = Vec::new();
+    let reasons = recorded(agents_dir);
+    let known = docker::env_file_names(agents_dir);
     for (name, place) in crate::claude_guard::token_places(docker, agents_dir).await {
         lines.push(format!("{name}: {place}"));
         let held = claude_credential::load(agents_dir, &name).ok().flatten();
@@ -138,9 +144,10 @@ async fn lines(docker: Option<&Docker>, agents_dir: &Path) -> Vec<String> {
         if let Ok(Some(problem)) = provider_problem(docker, &name).await {
             lines.push(format!("{name}: {problem}"));
         }
-        if matches!(docker::lacks_isolation(docker, &docker::container_name(&name)).await, Ok(true)) {
-            let room = docker::rebuild_room(docker, &name).await;
-            lines.push(format!("{name}: it stays stopped until vestad has rebuilt it with the isolation of guest mode; {room}"));
+        let is_down = docker::find_container(docker, &name).await.is_ok_and(|found| !found.is_some_and(|found| found.running));
+        if is_down && known.contains(&name) && wanted(&name) {
+            let reason = reasons.get(&name).map_or("vestad has recorded no reason yet", String::as_str);
+            lines.push(format!("{name}: it should run but does not, and vestad tries again; {reason}"));
         }
     }
     lines
@@ -218,9 +225,13 @@ mod tests {
 
         let login = r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":1}}"#;
         std::fs::write(dir.path().join("scout.claude.json"), login).expect("a held login");
-        let report = lines(Some(&docker), dir.path()).await.join("\n");
-        for part in ["on the host", "has expired", "\"zai\"", "stays stopped until vestad has rebuilt it"] {
+        std::fs::write(dir.path().join("unfinished.json"), r#"{"scout":"no room"}"#).expect("a reason");
+        let report = lines(Some(&docker), dir.path(), &|_| true).await.join("\n");
+        for part in ["on the host", "has expired", "\"zai\"", "scout: it should run but does not, and vestad tries again; no room"] {
             assert!(report.contains(part), "{part}: {report}");
         }
+        assert!(!lines(Some(&docker), dir.path(), &|_| false).await.join("\n").contains("should run"), "the user stopped it");
+        fake.set_running(&cname, true);
+        assert!(!lines(Some(&docker), dir.path(), &|_| true).await.join("\n").contains("should run"));
     }
 }

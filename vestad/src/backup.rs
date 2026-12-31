@@ -230,7 +230,9 @@ pub async fn restore_backup(
         if let Err(e) = crate::restic::snapshot(name, &BackupType::PreRestore, None, &cname).await {
             if status == ContainerStatus::Running {
                 handoff_boot_reason(docker, name, &cname, &crate::lifecycle::RESTORE_ABORTED).await;
-                start_container(docker, &cname).await;
+                if let Err(e) = start_container(docker, &cname).await {
+                    tracing::error!(agent = %name, error = %e, "could not start the agent after the aborted restore");
+                }
             }
             return Err(DockerError::Failed(format!(
                 "pre-restore safety backup failed: {e}"
@@ -242,7 +244,9 @@ pub async fn restore_backup(
         if let Err(e) = ensure_container_removed(docker, &cname).await {
             if status == ContainerStatus::Running {
                 handoff_boot_reason(docker, name, &cname, &crate::lifecycle::RESTORE_ABORTED).await;
-                start_container(docker, &cname).await;
+                if let Err(e) = start_container(docker, &cname).await {
+                    tracing::error!(agent = %name, error = %e, "could not start the agent after the aborted restore");
+                }
             }
             return Err(e);
         }
@@ -270,11 +274,9 @@ pub async fn restore_backup(
     crate::docker::seal_new_container(docker, env_config, name, user_mounts).await?;
 
     handoff_boot_reason(docker, name, &cname, &crate::lifecycle::RESTORE_BOOT).await;
-    if !start_container(docker, &cname).await {
-        return Err(DockerError::Failed("failed to start restored agent".into()));
-    }
-
-    Ok(())
+    start_container(docker, &cname)
+        .await
+        .map_err(|e| DockerError::Failed(format!("failed to start restored agent: {e}")))
 }
 
 /// Delete a backup snapshot. Verifies the backup belongs to the named agent and

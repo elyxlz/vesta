@@ -59,6 +59,9 @@ const RATE_LIMITED_HEADERS: [&str; 3] = [
 /// How many requests of one agent are under way at once; the next ones wait. Each can hold a body
 /// of `MAX_BODY_BYTES`. A main loop with a full set of subagents stays below it.
 pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 24;
+/// How many of them can wait. Past it the CLI hears that the API is overloaded, and tries again.
+pub(crate) const MAX_WAITING_REQUESTS: usize = 48;
+const RETRY_AFTER_SECS: &str = "5";
 
 const MAX_ID_LEN: usize = 128;
 /// The longest line of an answer that is read for token counts.
@@ -69,24 +72,43 @@ pub(crate) struct Relay {
     pub(crate) upstream: String,
     /// One client for each agent, with the proxy it was built for.
     clients: Mutex<HashMap<String, (Option<ProxyUrl>, reqwest::Client)>>,
-    slots: Mutex<HashMap<String, Arc<Semaphore>>>,
+    queues: Mutex<HashMap<String, Queue>>,
 }
+
+/// The requests of one agent: `places` counts all of them, `slots` the ones under way.
+#[derive(Clone)]
+struct Queue {
+    places: Arc<Semaphore>,
+    slots: Arc<Semaphore>,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS + MAX_WAITING_REQUESTS)),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        }
+    }
+}
+
+/// A request's place and slot. Both are free again when its answer has ended.
+type Slot = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
 impl Default for Relay {
     fn default() -> Self {
-        Self { upstream: ANTHROPIC_API.to_string(), clients: Mutex::default(), slots: Mutex::default() }
+        Self { upstream: ANTHROPIC_API.to_string(), clients: Mutex::default(), queues: Mutex::default() }
     }
 }
 
 impl Relay {
-    /// Wait for a place among the requests of `agent`. It is free again when the answer has ended.
-    async fn slot(&self, agent: &str) -> Option<OwnedSemaphorePermit> {
-        let slots = {
-            let mut slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let new = || Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
-            slots.entry(agent.to_string()).or_insert_with(new).clone()
+    /// Wait for a slot among the requests of `agent`, `None` when too many wait already.
+    async fn slot(&self, agent: &str) -> Option<Slot> {
+        let queue = {
+            let mut queues = self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            queues.entry(agent.to_string()).or_default().clone()
         };
-        slots.acquire_owned().await.ok()
+        let place = queue.places.try_acquire_owned().ok()?;
+        Some((place, queue.slots.acquire_owned().await.ok()?))
     }
 
     /// The client that leaves through `proxy`, built again when the agent's proxy changed.
@@ -191,7 +213,7 @@ struct RequestLog {
     model: Option<String>,
     status: u16,
     answer: PassingAnswer,
-    _slot: Option<OwnedSemaphorePermit>,
+    _slot: Slot,
 }
 
 impl Drop for RequestLog {
@@ -335,6 +357,17 @@ pub(crate) async fn relay_handler(
     let Some(route) = upstream_path(&parts.method, &path) else {
         return refusal(StatusCode::FORBIDDEN, "permission_error", "the gateway does not relay this request");
     };
+    // Before the body, so a request that waits holds none.
+    let Some(slot) = state.claude_relay.slot(&agent).await else {
+        let mut busy = refusal(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", "this agent has too many claude requests at once");
+        busy.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER_SECS));
+        return busy;
+    };
+    let Ok(body) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
+        return refusal(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "the request is larger than the relay takes");
+    };
+
+    // After every wait, so that a token the operator removed or replaced meanwhile is not used.
     let agents_dir = &state.env_config.agents_dir;
     let held = crate::claude_credential::load(agents_dir, &agent).unwrap_or_else(|err| {
         tracing::error!(%agent, error = %err, "claude relay: the credential is unreadable");
@@ -343,11 +376,6 @@ pub(crate) async fn relay_handler(
     let headers = held.and_then(|held| upstream_headers(&parts.headers, held.access_token()));
     let Some(headers) = headers else {
         return refusal(StatusCode::UNAUTHORIZED, "authentication_error", "the gateway holds no claude credential for this agent");
-    };
-    // Before the body, so a request that waits holds none.
-    let slot = state.claude_relay.slot(&agent).await;
-    let Ok(body) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
-        return refusal(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "the request is larger than the relay takes");
     };
 
     let unreachable = |reason: &str| {

@@ -7,7 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 const CREDENTIAL_FILE_SUFFIX: &str = "claude.json";
 const OWNER_ONLY_FILE_MODE: u32 = 0o600;
@@ -15,6 +15,12 @@ const OWNER_ONLY_FILE_MODE: u32 = 0o600;
 /// this value.
 const HELD_BY_GATEWAY: &str = "held-by-gateway";
 const PLACEHOLDER_SCOPE: &str = "user:inference";
+/// What the host file holds after a sign-out: no credential of the container moves over it.
+const SIGNED_OUT: &str = r#"{"signedOut":true}"#;
+const SIGN_IN_KEY: &str = "claudeAiOauth";
+/// The user's own sign-ins to MCP servers and plugins, which the CLI keeps in the same file.
+const MCP_KEY_PREFIX: &str = "mcp";
+const PLUGIN_SECRETS_KEY: &str = "pluginSecrets";
 
 /// Where the Claude CLI keeps its sign-in inside a container.
 pub(crate) const CONTAINER_CREDENTIAL_DIR: &str = "/root/.claude";
@@ -56,10 +62,21 @@ impl std::fmt::Debug for ClaudeCredential {
     }
 }
 
+/// What the gateway holds for an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Held {
+    Nothing,
+    /// The operator signed the agent out, so a sign-in found in its container is not wanted.
+    SignedOut,
+    Credential(ClaudeCredential),
+}
+
 /// What a credentials file holds.
 enum Contents {
     Real(ClaudeCredential),
     Placeholder { expires_at: Option<i64> },
+    /// No Claude sign-in, only what else the CLI keeps there.
+    SignedOut,
     Unusable,
 }
 
@@ -67,7 +84,10 @@ fn read_contents(blob: &str) -> Contents {
     let Ok(parsed) = serde_json::from_str::<Value>(blob) else {
         return Contents::Unusable;
     };
-    let oauth = &parsed["claudeAiOauth"];
+    if parsed.as_object().is_some_and(|file| !file.contains_key(SIGN_IN_KEY)) {
+        return Contents::SignedOut;
+    }
+    let oauth = &parsed[SIGN_IN_KEY];
     let text = |key: &str| oauth[key].as_str().map(str::trim).filter(|value| !value.is_empty());
     let expires_at = oauth["expiresAt"].as_i64();
     let refreshable = text("refreshToken").is_some();
@@ -81,6 +101,16 @@ fn read_contents(blob: &str) -> Contents {
             refreshable,
         }),
     }
+}
+
+/// A container's credentials file without its Claude sign-in. Everything not known to be the user's
+/// own goes too, since the CLI also keeps other parts of the account there.
+fn without_sign_in(file: &str) -> Map<String, Value> {
+    let Ok(Value::Object(mut file)) = serde_json::from_str(file) else {
+        return Map::new();
+    };
+    file.retain(|key, _| key.starts_with(MCP_KEY_PREFIX) || key == PLUGIN_SECRETS_KEY);
+    file
 }
 
 impl ClaudeCredential {
@@ -107,17 +137,17 @@ impl ClaudeCredential {
         )
     }
 
-    /// The credentials file the container gets. Its expiry is the real one, from which core derives
-    /// whether the agent is signed in.
-    pub(crate) fn placeholder(&self) -> String {
-        serde_json::json!({
-            "claudeAiOauth": {
-                "accessToken": HELD_BY_GATEWAY,
-                "expiresAt": self.expires_at,
-                "scopes": [PLACEHOLDER_SCOPE],
-            }
-        })
-        .to_string()
+    /// What the container's credentials `file` becomes. Its expiry is the real one, from which core
+    /// derives whether the agent is signed in.
+    pub(crate) fn placeholder_in(&self, file: &str) -> String {
+        let mut file = without_sign_in(file);
+        let sign_in = json!({
+            "accessToken": HELD_BY_GATEWAY,
+            "expiresAt": self.expires_at,
+            "scopes": [PLACEHOLDER_SCOPE],
+        });
+        file.insert(SIGN_IN_KEY.into(), sign_in);
+        Value::Object(file).to_string()
     }
 }
 
@@ -136,7 +166,7 @@ pub(crate) fn take_from_sign_in(body: &mut Value) -> Result<ClaudeCredential, Cr
     if credential.expires_at.is_none() {
         return refused("the claude credentials have no expiresAt");
     }
-    body["credentials"] = credential.placeholder().into();
+    body["credentials"] = credential.placeholder_in("").into();
     Ok(credential)
 }
 
@@ -147,26 +177,33 @@ fn credential_path(agents_dir: &Path, agent: &str) -> PathBuf {
 }
 
 pub(crate) fn load(agents_dir: &Path, agent: &str) -> Result<Option<ClaudeCredential>, CredentialError> {
+    Ok(match held(agents_dir, agent)? {
+        Held::Credential(credential) => Some(credential),
+        Held::Nothing | Held::SignedOut => None,
+    })
+}
+
+pub(crate) fn held(agents_dir: &Path, agent: &str) -> Result<Held, CredentialError> {
     let path = credential_path(agents_dir, agent);
     let Some(blob) = read_host_file(&path)? else {
-        return Ok(None);
+        return Ok(Held::Nothing);
     };
+    if blob == SIGNED_OUT {
+        return Ok(Held::SignedOut);
+    }
     match read_contents(&blob) {
-        Contents::Real(credential) => Ok(Some(credential)),
+        Contents::Real(credential) => Ok(Held::Credential(credential)),
         _ => Err(CredentialError(format!("{} holds no usable credential", path.display()))),
     }
 }
 
-/// Make `credential` the one the gateway holds for `agent`, or hold none.
-pub(crate) fn store(
-    agents_dir: &Path,
-    agent: &str,
-    credential: Option<&ClaudeCredential>,
-) -> Result<(), CredentialError> {
+/// Make `held` what the gateway holds for `agent`.
+pub(crate) fn store(agents_dir: &Path, agent: &str, held: &Held) -> Result<(), CredentialError> {
     let path = credential_path(agents_dir, agent);
-    match credential {
-        Some(credential) => write_host_file(&path, &credential.blob),
-        None => remove_host_file(&path),
+    match held {
+        Held::Credential(credential) => write_host_file(&path, &credential.blob),
+        Held::SignedOut => write_host_file(&path, SIGNED_OUT),
+        Held::Nothing => remove_host_file(&path),
     }
 }
 
@@ -221,22 +258,17 @@ pub(crate) fn rename(agents_dir: &Path, old: &str, new: &str) -> Result<(), Cred
     moved.map_err(|err| CredentialError(format!("failed to move {}: {err}", from.display())))
 }
 
-/// Make the gateway hold `credential`, or none, and then have the agent follow through `tell_agent`,
-/// whose answer comes back inside. The host decides alone: an agent that refuses or cannot start
-/// neither keeps an old credential nor loses a new one. The start of an agent moves a credential
-/// that is still in its container to the host, so a sign-out clears the host again after it.
+/// Make the gateway hold `held`, and then have the agent follow through `tell_agent`, whose answer
+/// comes back inside. The host decides alone: an agent that refuses or cannot start neither keeps an
+/// old credential nor loses a new one.
 pub(crate) async fn swap<Told>(
     agents_dir: &Path,
     agent: &str,
-    credential: Option<&ClaudeCredential>,
+    held: &Held,
     tell_agent: impl std::future::Future<Output = Told>,
 ) -> Result<Told, CredentialError> {
-    store(agents_dir, agent, credential)?;
-    let told = tell_agent.await;
-    if credential.is_none() {
-        store(agents_dir, agent, None)?;
-    }
-    Ok(told)
+    store(agents_dir, agent, held)?;
+    Ok(tell_agent.await)
 }
 
 // --- The move out of a container ---
@@ -247,29 +279,31 @@ pub(crate) enum SealPlan {
     Nothing,
     /// Store the container's credential on the host, then write its placeholder.
     Move(ClaudeCredential),
-    /// Write the placeholder of the credential the host already holds. `removes_credential` says
-    /// whether the file held a real one.
-    Replace { placeholder: String, removes_credential: bool },
+    /// Write `file`, which follows what the host already decided. `removes_credential` says whether
+    /// the container's file held a real one.
+    Replace { file: String, removes_credential: bool },
 }
 
-/// `in_container` is the credentials file, `None` when there is none. The host's credential wins
-/// over the container's: the operator gave it, while the container's can be from an old backup, a
-/// move that stopped halfway, or the agent itself.
-pub(crate) fn plan_seal(in_container: Option<&str>, held: Option<&ClaudeCredential>) -> SealPlan {
-    let Some(contents) = in_container.map(read_contents) else {
+/// `in_container` is the credentials file, `None` when there is none. The host's decision wins over
+/// the container's sign-in, also when it is a sign-out: the operator made it, while the container's
+/// can be from an old backup, a move that stopped halfway, or the agent itself.
+pub(crate) fn plan_seal(in_container: Option<&str>, held: &Held) -> SealPlan {
+    let Some(file) = in_container else {
         return SealPlan::Nothing;
     };
-    let replace = |held: &ClaudeCredential, removes_credential| SealPlan::Replace {
-        placeholder: held.placeholder(),
+    let follow = |removes_credential| SealPlan::Replace {
+        file: match held {
+            Held::Credential(held) => held.placeholder_in(file),
+            Held::Nothing | Held::SignedOut => Value::Object(without_sign_in(file)).to_string(),
+        },
         removes_credential,
     };
-    match (contents, held) {
-        (Contents::Real(credential), None) => SealPlan::Move(credential),
-        (Contents::Real(_) | Contents::Unusable, Some(held)) => replace(held, true),
-        (Contents::Placeholder { expires_at }, Some(held)) if expires_at != held.expires_at => {
-            replace(held, false)
-        }
-        (Contents::Placeholder { .. } | Contents::Unusable, _) => SealPlan::Nothing,
+    match (read_contents(file), held) {
+        (Contents::Real(credential), Held::Nothing) => SealPlan::Move(credential),
+        (Contents::Real(_), _) | (Contents::Unusable, Held::Credential(_) | Held::SignedOut) => follow(true),
+        (Contents::Placeholder { .. }, Held::SignedOut) => follow(false),
+        (Contents::Placeholder { expires_at }, Held::Credential(held)) if expires_at != held.expires_at => follow(false),
+        (Contents::Placeholder { .. } | Contents::SignedOut | Contents::Unusable, _) => SealPlan::Nothing,
     }
 }
 
@@ -292,6 +326,10 @@ mod tests {
         credential
     }
 
+    fn holds(token: &str) -> Held {
+        Held::Credential(credential(token))
+    }
+
     fn held_token(dir: &Path, agent: &str) -> Option<String> {
         load(dir, agent).expect("load").map(|held| held.access_token().to_string())
     }
@@ -301,7 +339,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         // A leftover of a killed write, with a looser mode.
         std::fs::write(dir.path().join("scout.claude.json.tmp"), "half").expect("leftover");
-        store(dir.path(), "scout", Some(&credential("real"))).expect("store");
+        store(dir.path(), "scout", &holds("real")).expect("store");
 
         let path = dir.path().join("scout.claude.json");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), blob("real"));
@@ -309,16 +347,18 @@ mod tests {
         assert!(!dir.path().join("scout.claude.json.tmp").exists());
         assert_eq!(held_token(dir.path(), "scout").as_deref(), Some("real"));
 
-        store(dir.path(), "scout", None).expect("clear");
-        store(dir.path(), "scout", None).expect("clear twice");
-        assert_eq!(held_token(dir.path(), "scout"), None);
+        store(dir.path(), "scout", &Held::SignedOut).expect("sign out");
+        assert_eq!(held(dir.path(), "scout"), Ok(Held::SignedOut));
+        store(dir.path(), "scout", &Held::Nothing).expect("clear");
+        store(dir.path(), "scout", &Held::Nothing).expect("clear twice");
+        assert_eq!(held(dir.path(), "scout"), Ok(Held::Nothing));
     }
 
     #[test]
     fn a_rename_carries_the_credential_and_drops_one_left_under_the_new_name() {
         let dir = tempfile::tempdir().expect("tempdir");
-        store(dir.path(), "old", Some(&credential("real"))).expect("store");
-        store(dir.path(), "new", Some(&credential("stale"))).expect("store");
+        store(dir.path(), "old", &holds("real")).expect("store");
+        store(dir.path(), "new", &holds("stale")).expect("store");
         rename(dir.path(), "old", "new").expect("rename");
         assert_eq!((held_token(dir.path(), "old"), held_token(dir.path(), "new").as_deref()), (None, Some("real")));
 
@@ -365,25 +405,27 @@ mod tests {
     #[tokio::test]
     async fn an_agent_that_refuses_changes_nothing_of_what_the_gateway_holds() {
         let dir = tempfile::tempdir().expect("tempdir");
-        store(dir.path(), "scout", Some(&credential("earlier"))).expect("store");
+        store(dir.path(), "scout", &holds("earlier")).expect("store");
         let held = || held_token(dir.path(), "scout");
 
-        let next = credential("next");
-        let told = swap(dir.path(), "scout", Some(&next), async {
+        let next = holds("next");
+        let told = swap(dir.path(), "scout", &next, async {
             assert_eq!(held().as_deref(), Some("next"), "the host holds it before the agent is told");
             Err::<(), _>("refused")
         });
         assert_eq!(told.await, Ok(Err("refused")));
         assert_eq!(held().as_deref(), Some("next"));
 
-        let told = swap(dir.path(), "scout", None, async {
+        let told = swap(dir.path(), "scout", &Held::SignedOut, async {
             assert_eq!(held(), None, "it is gone before the agent is told");
-            // The start of an agent whose container still held one.
-            store(dir.path(), "scout", Some(&credential("late"))).expect("store");
             Err::<(), _>("refused")
         });
         assert_eq!(told.await, Ok(Err("refused")));
-        assert_eq!(held(), None);
+        let SealPlan::Replace { file, removes_credential: true } = plan_seal(Some(&blob("late")), &super::held(dir.path(), "scout").expect("held"))
+        else {
+            panic!("a sign-in still in the container leaves it");
+        };
+        assert_eq!((file.as_str(), held()), ("{}", None));
     }
 
     #[test]
@@ -398,47 +440,68 @@ mod tests {
         for refresh in ["", "r"] {
             assert!(advice("a", refresh, expires_at).expect("advice").contains("has expired"));
         }
-        assert_eq!(ClaudeCredential::in_container(&credential("a").placeholder()), None);
+        assert_eq!(ClaudeCredential::in_container(&credential("a").placeholder_in("")), None);
     }
 
     #[test]
     fn a_credential_in_a_container_moves_only_to_an_empty_host_file() {
-        let (real, held) = (blob("real"), credential("held"));
-        assert_eq!(plan_seal(Some(&real), None), SealPlan::Move(credential("real")));
+        let (real, held) = (blob("real"), holds("held"));
+        let placeholder = credential("held").placeholder_in("");
+        assert_eq!(plan_seal(Some(&real), &Held::Nothing), SealPlan::Move(credential("real")));
         // A move that stopped after the host write, an old backup, or a login of the agent's own.
         assert_eq!(
-            plan_seal(Some(&real), Some(&held)),
-            SealPlan::Replace { placeholder: held.placeholder(), removes_credential: true }
+            plan_seal(Some(&real), &held),
+            SealPlan::Replace { file: placeholder.clone(), removes_credential: true }
         );
         // An upload that stopped halfway.
         assert_eq!(
-            plan_seal(Some(&real[..20]), Some(&held)),
-            SealPlan::Replace { placeholder: held.placeholder(), removes_credential: true }
+            plan_seal(Some(&real[..20]), &held),
+            SealPlan::Replace { file: placeholder, removes_credential: true }
         );
     }
 
     #[test]
     fn a_login_that_refreshes_moves_whole() {
         let login = r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":1}}"#;
-        let SealPlan::Move(moved) = plan_seal(Some(login), None) else {
+        let SealPlan::Move(moved) = plan_seal(Some(login), &Held::Nothing) else {
             panic!("the login moves");
         };
         assert!(moved.advice(0).is_some());
         assert_eq!(moved.blob, login, "nothing of it is lost");
-        assert!(!moved.placeholder().contains("refreshToken"));
+        assert!(!moved.placeholder_in(login).contains("refreshToken"));
     }
 
     #[test]
     fn a_sealed_container_is_written_again_only_to_follow_the_real_expiry() {
-        let held = credential("held");
-        assert_eq!(plan_seal(Some(&held.placeholder()), Some(&held)), SealPlan::Nothing);
-        let old = held.placeholder().replace(&EXPIRES_AT.to_string(), "5");
+        let held = holds("held");
+        let placeholder = credential("held").placeholder_in("");
+        assert_eq!(plan_seal(Some(&placeholder), &held), SealPlan::Nothing);
+        let old = placeholder.replace(&EXPIRES_AT.to_string(), "5");
         assert_eq!(
-            plan_seal(Some(&old), Some(&held)),
-            SealPlan::Replace { placeholder: held.placeholder(), removes_credential: false }
+            plan_seal(Some(&old), &held),
+            SealPlan::Replace { file: placeholder, removes_credential: false }
         );
-        assert_eq!(plan_seal(Some(&old), None), SealPlan::Nothing);
-        assert_eq!(plan_seal(Some("not json"), None), SealPlan::Nothing);
-        assert_eq!(plan_seal(None, Some(&held)), SealPlan::Nothing, "a signed-out agent stays signed out");
+        assert_eq!(plan_seal(Some(&old), &Held::Nothing), SealPlan::Nothing);
+        assert_eq!(plan_seal(Some("not json"), &Held::Nothing), SealPlan::Nothing);
+        for signed_out in [None, Some("{}"), Some(r#"{"mcpOAuth":{}}"#)] {
+            assert_eq!(plan_seal(signed_out, &held), SealPlan::Nothing, "a signed-out agent stays signed out");
+        }
+    }
+
+    #[test]
+    fn the_users_own_mcp_sign_ins_stay_and_the_rest_of_the_account_goes() {
+        let own = serde_json::json!({"mcpOAuth": {"notes": {"accessToken": "own"}}, "pluginSecrets": {"p": "s"}});
+        let mut file = own.clone();
+        file["claudeAiOauth"] = serde_json::json!({"accessToken": "real", "expiresAt": EXPIRES_AT});
+        file["organizationUuid"] = "o-1".into();
+        for held in [holds("held"), Held::SignedOut] {
+            let SealPlan::Replace { file, .. } = plan_seal(Some(&file.to_string()), &held) else {
+                panic!("the sign-in leaves");
+            };
+            let mut left: Value = serde_json::from_str(&file).expect("json");
+            assert!(!file.contains("real"));
+            left.as_object_mut().expect("an object").remove("claudeAiOauth");
+            assert_eq!(left, own);
+        }
     }
 }

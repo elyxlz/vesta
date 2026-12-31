@@ -12,8 +12,8 @@ use axum::Router;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
-use crate::claude_credential;
-use crate::claude_relay::MAX_CONCURRENT_REQUESTS;
+use crate::claude_credential::{self, Held};
+use crate::claude_relay::{MAX_CONCURRENT_REQUESTS, MAX_WAITING_REQUESTS};
 use crate::guest_access_tests::{answer, listen, rig_with, Rig, AGENT, AGENT_TOKEN, OPERATOR_KEY, REFUSED_MODEL};
 
 const REAL_TOKEN: &str = "real-token";
@@ -146,7 +146,7 @@ impl Rig {
     fn hold(&self, token: &str) {
         let mut body = json!({"credentials": blob(token)});
         let held = claude_credential::take_from_sign_in(&mut body).expect("a credential");
-        claude_credential::store(&self.state.env_config.agents_dir, AGENT, Some(&held)).expect("store");
+        claude_credential::store(&self.state.env_config.agents_dir, AGENT, &Held::Credential(held)).expect("store");
     }
 
     /// A request as core sends it. The bearer is the placeholder.
@@ -213,7 +213,8 @@ async fn a_sign_out_removes_the_token_also_when_the_agent_cannot_follow() {
 
     let (status, reply) = rig.send("DELETE", &path, OPERATOR_KEY, Value::Null).await;
     assert_eq!(status, 502);
-    assert!(!reply.to_string().contains("deleted"), "there was no token to delete: {reply}");
+    let error = reply["error"].as_str().expect("an error");
+    assert!(error.starts_with("the agent is signed out on the gateway, which gives it no claude token"), "{error}");
 }
 
 #[tokio::test]
@@ -229,6 +230,44 @@ async fn a_request_past_the_limit_waits_for_the_end_of_another() {
     drop(open);
     let answer = tokio::time::timeout(WAIT, waiting).await.expect("a free place");
     assert_eq!(answer.status(), 200);
+}
+
+#[tokio::test]
+async fn a_request_that_waited_uses_the_token_of_the_moment_it_leaves() {
+    let (rig, upstream) = relay_rig(true).await;
+    for next in [Some("next-token"), None] {
+        rig.hold(REAL_TOKEN);
+        let open = futures_util::future::join_all((0..MAX_CONCURRENT_REQUESTS).map(|_| rig.message("endless"))).await;
+        upstream.take();
+        let mut waiting = std::pin::pin!(rig.message("opus"));
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut waiting).await.is_err());
+        match next {
+            Some(token) => rig.hold(token),
+            None => claude_credential::store(&rig.state.env_config.agents_dir, AGENT, &Held::SignedOut).expect("sign out"),
+        }
+        drop(open);
+        let answer = tokio::time::timeout(WAIT, waiting).await.expect("a free slot");
+        let used: Vec<String> = upstream.take().iter().map(|seen| seen.headers["authorization"].to_str().expect("text").to_string()).collect();
+        let expected: Vec<String> = next.iter().map(|token| format!("Bearer {token}")).collect();
+        assert_eq!((answer.status().as_u16(), used), (if next.is_some() { 200 } else { 401 }, expected));
+    }
+}
+
+#[tokio::test]
+async fn a_request_past_the_queue_hears_to_try_again_later() {
+    let (rig, upstream) = relay_rig(true).await;
+    rig.hold(REAL_TOKEN);
+    let open = futures_util::future::join_all((0..MAX_CONCURRENT_REQUESTS).map(|_| rig.message("endless"))).await;
+    let mut waiting = std::pin::pin!(futures_util::future::join_all((0..MAX_WAITING_REQUESTS).map(|_| rig.message("opus"))));
+    assert!(tokio::time::timeout(Duration::from_millis(500), &mut waiting).await.is_err());
+
+    let refused = rig.message("opus").await;
+    assert_eq!((refused.status().as_u16(), refused.headers()["retry-after"].as_bytes()), (503, &b"5"[..]));
+    assert_eq!(refused.json::<Value>().await.expect("json")["error"]["type"], "overloaded_error");
+    drop(open);
+    let answers = tokio::time::timeout(WAIT, waiting).await.expect("the ones that waited");
+    assert!(answers.iter().all(|answer| answer.status() == 200));
+    assert_eq!(upstream.take().len(), MAX_CONCURRENT_REQUESTS + MAX_WAITING_REQUESTS);
 }
 
 #[tokio::test]
