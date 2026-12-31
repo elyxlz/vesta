@@ -41,12 +41,15 @@
    - Get `drive_id` from: `curl -H "Authorization: Bearer <ACCESS_TOKEN>" "https://graph.microsoft.com/v1.0/me/drive"`
    - Write everything into `rclone.conf`: token, drive_id, drive_type
 
-7. Mount:
+7. Check access with `rclone lsd onedrive:`. This needs no mount.
+
+8. Mount, if this agent can:
    ```bash
    mkdir -p ~/onedrive
-   rclone mount onedrive: ~/onedrive --daemon --vfs-cache-mode full
+   python3 ~/agent/skills/onedrive/scripts/onedrive_setup.py can-mount && rclone mount onedrive: ~/onedrive --daemon --vfs-cache-mode full
    ```
-8. Register it for restart (see [vestad](../vestad/SKILL.md)) with this startup command:
+   When `can-mount` fails, this agent cannot mount: skip step 9 and use the `rclone` commands in [SKILL.md](SKILL.md).
+9. Register the mount for restart (see [vestad](../vestad/SKILL.md)) with this startup command:
    ```
-   rclone mount onedrive: ~/onedrive --daemon --vfs-cache-mode full
+   python3 ~/agent/skills/onedrive/scripts/onedrive_setup.py can-mount && rclone mount onedrive: ~/onedrive --daemon --vfs-cache-mode full
    ```

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""OneDrive setup, mount, unmount, and status via rclone."""
+"""OneDrive setup, mount check, mount, unmount, and status via rclone."""
 
 import json
 import os
 import pathlib as pl
 import subprocess
 import sys
+
+CAP_SYS_ADMIN = 21
 
 
 def _env(name: str, default: str | None = None) -> str | None:
@@ -59,8 +61,26 @@ def setup() -> None:
     print(f"Wrote rclone config to {config_path}")
 
 
+def _holds_mount_capability(process_status: str) -> bool:
+    """Whether the text of a /proc/<pid>/status shows an effective CAP_SYS_ADMIN, which a FUSE mount needs."""
+    held = next(line.split()[1] for line in process_status.splitlines() if line.startswith("CapEff:"))
+    return bool(int(held, 16) >> CAP_SYS_ADMIN & 1)
+
+
+def can_mount() -> None:
+    """Exit non-zero with the reason when this container cannot mount a filesystem."""
+    if not _holds_mount_capability(pl.Path("/proc/self/status").read_text()):
+        print(
+            "Error: this container cannot mount a filesystem (it has no SYS_ADMIN capability), and no install or retry changes that. "
+            "Use `rclone ls` and `rclone copy` on `onedrive:` paths: they need no mount.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def mount() -> None:
     """Mount OneDrive via rclone as a background daemon."""
+    can_mount()
     data_dir, mount_dir, logs_dir = _paths()
     config_path = data_dir / "rclone.conf"
     remote_name = _env("ONEDRIVE_REMOTE_NAME", "onedrive")
@@ -175,7 +195,7 @@ def status() -> None:
 
 
 if __name__ == "__main__":
-    commands = {"setup": setup, "mount": mount, "unmount": unmount, "status": status}
+    commands = {"setup": setup, "can-mount": can_mount, "mount": mount, "unmount": unmount, "status": status}
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
         print(f"Usage: {sys.argv[0]} {{{','.join(commands)}}}")
         sys.exit(1)
