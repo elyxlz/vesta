@@ -1,6 +1,7 @@
 //! Guest mode on a real gateway. Across a restart, an agent that already holds a host folder comes
-//! back without it, reads neutral host facts, and a guest reaches only their own surface. The
-//! `vestad guest-mode` tests run the binary alone, with no gateway and no Docker.
+//! back without it, reaches no host port but its gateway's, reads neutral host facts, and a guest
+//! reaches only their own surface. Turning the mode off brings the agent back to its own network.
+//! The `vestad guest-mode` tests run the binary alone, with no gateway and no Docker.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -44,6 +45,15 @@ fn status_and_body(client: &Client, path: &str, auth: ProxyAuth) -> (u16, String
     client.proxy_get(path, auth).expect("get")
 }
 
+fn network_mode(container: &str) -> String {
+    docker_cmd(&["inspect", "-f", "{{.HostConfig.NetworkMode}}", container]).expect("network mode")
+}
+
+fn reaches_host_port(container: &str, port: u16) -> bool {
+    let connect = format!("timeout 5 bash -c '</dev/tcp/host.docker.internal/{port}'");
+    exec_in_container(container, &connect).is_ok()
+}
+
 #[test]
 fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
     let home = tempfile::tempdir().expect("home");
@@ -64,6 +74,9 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
     assert_eq!(grant_folder(&server.client(), &agent, &folder_path), 200);
     server.client().restart_agent(&agent).expect("apply the grant");
     exec_in_container(&container, &format!("test -d {GRANT_PATH}")).expect("the grant is mounted");
+    let host_service = std::net::TcpListener::bind("0.0.0.0:0").expect("bind a host service");
+    let host_port = host_service.local_addr().expect("addr").port();
+    assert!(reaches_host_port(&container, host_port), "an ordinary agent reaches the host");
     let old_id = running_container_id(&container).expect("agent runs");
     server.shutdown();
 
@@ -71,7 +84,7 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
     let cli = GuestModeCli::new(home.path());
     assert!(cli.run("on").status.success(), "guest mode turns on");
 
-    let server = start();
+    let mut server = start();
     let client = server.client();
     wait_for_recreated(&container, &old_id);
 
@@ -81,6 +94,11 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
     assert_eq!(hostname, "vesta");
     let search = exec_in_container(&container, "grep -c '^search' /etc/resolv.conf || true").expect("resolv.conf");
     assert_eq!(search, "0", "no search domain reaches the agent");
+
+    assert!(network_mode(&container).starts_with("container:"), "the filter's sidecar holds the network");
+    assert!(!reaches_host_port(&container, host_port), "no other host port answers");
+    exec_in_container(&container, ". /run/vestad-env && curl -skf -m 10 -o /dev/null https://$BOX_HOST:$VESTAD_PORT/health")
+        .expect("the agent still reaches its own gateway");
 
     assert_eq!(grant_folder(&client, &agent, &folder_path), 403);
     let (status, body) = status_and_body(&client, &format!("/agents/{agent}/mounts"), ProxyAuth::ApiKey);
@@ -110,7 +128,15 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
         assert_eq!(status_and_body(&client, &path, guest).0, expected, "{path}");
     }
 
-    client.destroy_agent(&agent).expect("destroy agent");
+    let guest_id = running_container_id(&container).expect("agent runs");
+    server.shutdown();
+    assert!(cli.run("off").status.success(), "guest mode turns off");
+    let server = start();
+    wait_for_recreated(&container, &guest_id);
+    assert_eq!(network_mode(&container), format!("vesta-agent-{user}-{agent}"));
+    assert!(reaches_host_port(&container, host_port), "the agent is back on its own network");
+
+    server.client().destroy_agent(&agent).expect("destroy agent");
 }
 
 /// `vestad guest-mode` against a home of its own. A `systemctl` stub on PATH says that no service

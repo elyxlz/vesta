@@ -798,8 +798,8 @@ fn tappable_agents(agents: &[ListEntry]) -> HashMap<String, u16> {
         .collect()
 }
 
-/// Repairs each proxied agent's sidecar-crash namespace drift. Lives in the poll, never a read
-/// path: the tap has no heartbeat for a sidecar-only restart, and a GET must never restart a
+/// Repairs the sidecar-crash namespace drift of each agent with a sidecar. Lives in the poll,
+/// never a read path: the tap has no heartbeat for a sidecar-only restart, and a GET must never restart a
 /// container. The operation is registered before the repair is spawned, so the next poll's
 /// `cache.operation` check is the single-flight guard against restarting an agent twice.
 async fn repair_egress_drift(
@@ -810,8 +810,9 @@ async fn repair_egress_drift(
     agents: &[ListEntry],
     state: &SharedState,
 ) {
+    let guest_mode = state.env_config.guest_mode;
     for entry in agents {
-        if !crate::egress::proxy_configured(agents_dir, &entry.name)
+        if !(guest_mode || crate::egress::proxy_configured(agents_dir, &entry.name))
             || cache.operation(&entry.name).is_some()
             || rebuilding.is_rebuilding(&entry.name)
         {

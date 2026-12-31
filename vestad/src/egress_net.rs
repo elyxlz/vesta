@@ -14,6 +14,10 @@ const RELEASE_BASE: &str = "https://github.com/SagerNet/sing-box/releases/downlo
 /// Hex digits of the image content digest kept in the tag (see `image_tag`).
 const IMAGE_DIGEST_LEN: usize = 12;
 const IMAGE_REPO: &str = "vesta-egress";
+const GUEST_IMAGE_REPO: &str = "vesta-egress-guest";
+/// The build file's name in the guest image's build context, which is Docker's own default.
+pub const GUEST_DOCKERFILE: &str = "Dockerfile";
+const GUEST_DOCKERFILE_MODE: u32 = 0o644;
 const SING_BOX_FILE: &str = "sing-box";
 const SING_BOX_MODE: u32 = 0o755;
 const BUSYBOX_MODE: u32 = 0o755;
@@ -59,6 +63,23 @@ pub fn image_tag() -> String {
     format!(
         "{IMAGE_REPO}:{SING_BOX_VERSION}-{}",
         &digest[..IMAGE_DIGEST_LEN]
+    )
+}
+
+/// The guest-mode sidecar image: the filter's base image with the egress image's files on top.
+pub fn guest_image_tag() -> String {
+    let content = format!("{}\n{}", image_tag(), guest_dockerfile());
+    let digest = sha256_hex(content.as_bytes());
+    format!("{GUEST_IMAGE_REPO}:{}", &digest[..IMAGE_DIGEST_LEN])
+}
+
+fn guest_dockerfile() -> String {
+    format!(
+        "FROM {}\nCOPY {} {} {} /\n",
+        crate::guest_net::FILTER_BASE_IMAGE,
+        image_entry_name(crate::egress::SING_BOX_IN_IMAGE),
+        image_entry_name(crate::egress::BUSYBOX_IN_IMAGE),
+        image_entry_name(crate::egress::EGRESS_INIT_IN_IMAGE),
     )
 }
 
@@ -284,10 +305,12 @@ fn append_tar_entry(
 
 /// Pack the sidecar's three assets into the flat tar `docker import` turns into its image:
 /// `sing-box`, `busybox`, and the generated init script, each at the path its own const names.
+/// With a `dockerfile` the tar is the build context of the guest image instead.
 fn assemble_image_tar(
     sing_box: &[u8],
     busybox: &[u8],
     init_script: &str,
+    dockerfile: Option<&str>,
 ) -> Result<Vec<u8>, EgressNetError> {
     let mut builder = tar::Builder::new(Vec::new());
     append_tar_entry(
@@ -308,16 +331,37 @@ fn assemble_image_tar(
         EGRESS_INIT_MODE,
         init_script.as_bytes(),
     )?;
+    if let Some(dockerfile) = dockerfile {
+        append_tar_entry(
+            &mut builder,
+            GUEST_DOCKERFILE,
+            GUEST_DOCKERFILE_MODE,
+            dockerfile.as_bytes(),
+        )?;
+    }
     builder
         .into_inner()
         .map_err(|e| EgressNetError(format!("failed to build image tar: {e}")))
 }
 
 pub async fn fetch_image_tar(http: &reqwest::Client) -> Result<Vec<u8>, EgressNetError> {
+    fetch_tar(http, None).await
+}
+
+pub async fn fetch_guest_build_context(http: &reqwest::Client) -> Result<Vec<u8>, EgressNetError> {
+    fetch_tar(http, Some(guest_dockerfile())).await
+}
+
+async fn fetch_tar(
+    http: &reqwest::Client,
+    dockerfile: Option<String>,
+) -> Result<Vec<u8>, EgressNetError> {
     let (sing_box, busybox) = tokio::try_join!(fetch_sing_box(http), fetch_busybox(http))?;
     let init_script = crate::egress::init_script();
-    tokio::task::spawn_blocking(move || assemble_image_tar(&sing_box, &busybox, &init_script))
-        .await
+    tokio::task::spawn_blocking(move || {
+        assemble_image_tar(&sing_box, &busybox, &init_script, dockerfile.as_deref())
+    })
+    .await
         .map_err(|e| EgressNetError(format!("image assembly task failed: {e}")))?
 }
 
@@ -516,7 +560,7 @@ mod tests {
     #[test]
     fn assemble_image_tar_holds_exactly_the_three_assets_at_their_named_paths() {
         let image =
-            assemble_image_tar(b"SING-BOX-BIN", b"BUSYBOX-BIN", "set -e\n").expect("assemble");
+            assemble_image_tar(b"SING-BOX-BIN", b"BUSYBOX-BIN", "set -e\n", None).expect("assemble");
         let mut archive = tar::Archive::new(image.as_slice());
         let entries: Vec<(String, u32, Vec<u8>)> = archive
             .entries()
@@ -538,6 +582,22 @@ mod tests {
                 ("egress-init.sh".to_string(), 0o644, b"set -e\n".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn the_guest_image_is_the_pinned_filter_base_with_the_egress_files_on_top() {
+        let dockerfile = guest_dockerfile();
+        assert!(dockerfile.starts_with("FROM registry.k8s.io/build-image/distroless-iptables@sha256:"));
+        assert!(dockerfile.ends_with("COPY sing-box busybox egress-init.sh /\n"), "{dockerfile}");
+        assert!(guest_image_tag().starts_with("vesta-egress-guest:"));
+
+        let context = assemble_image_tar(b"S", b"B", "I", Some(&dockerfile)).expect("assemble");
+        let names: Vec<String> = tar::Archive::new(context.as_slice())
+            .entries()
+            .expect("entries")
+            .map(|entry| entry.expect("entry").path().expect("path").display().to_string())
+            .collect();
+        assert_eq!(names, ["sing-box", "busybox", "egress-init.sh", "Dockerfile"]);
     }
 
     #[tokio::test]

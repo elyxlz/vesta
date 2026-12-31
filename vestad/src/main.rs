@@ -22,6 +22,7 @@ mod guest_access;
 #[cfg(test)]
 mod guest_access_tests;
 mod guest_mode;
+mod guest_net;
 mod host_settings_cli;
 mod jwt;
 mod lifecycle;

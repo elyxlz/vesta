@@ -99,7 +99,7 @@ Turn guest mode on when you run a gateway on your machine for someone else:
 vestad guest-mode on     # `off` goes back, `show` prints the state
 ```
 
-It restarts the service and isolates the gateway's agents and clients from the host: every host folder grant is suspended and new ones are refused, agents read a neutral host name and no DNS search domain, and the gateway logs are readable on the host only. No client and no agent can change it.
+It restarts the service and isolates the gateway's agents and clients from the host: every host folder grant is suspended and new ones are refused, agents read a neutral host name and no DNS search domain, agents reach the internet and their own gateway but no other port on the host, no other agent, and nothing on your local network or tailnet, FUSE mounts inside an agent stop working, and the gateway logs are readable on the host only. No client and no agent can change it.
 
 ### 2. Client
 

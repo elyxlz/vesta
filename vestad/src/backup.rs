@@ -209,10 +209,10 @@ pub async fn restore_backup(
         return Err(refusal);
     }
 
-    // Install the egress image, if this agent is proxied, before anything below removes the
+    // Install the sidecar's image, if this agent needs one, before anything below removes the
     // container: an offline host that cannot download it keeps the agent running untouched
     // instead of stranding it with none (mirrors `rebuild_agent`'s own pre-check).
-    prepare_egress(docker, &env_config.agents_dir, name).await?;
+    prepare_egress(docker, env_config, name).await?;
 
     let status = container_status(docker, &cname).await;
     let container_present = status != ContainerStatus::NotFound;
