@@ -95,6 +95,7 @@ pub struct AppState {
     /// process (the success path) from a restart that genuinely failed.
     pub(crate) shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub(crate) http_client: reqwest::Client,
+    pub(crate) claude_relay: crate::claude_relay::Relay,
     pub(crate) settings: RwLock<Settings>,
     /// Revocable, per-service credentials the agent proxy accepts for a private service.
     pub(crate) service_keys: RwLock<crate::service_keys::ServiceKeyStore>,
@@ -177,6 +178,7 @@ impl AppState {
                 operation: Arc::new(operation::OperationSlot::new()),
                 shutdown_tx: tokio::sync::watch::channel(false).0,
                 http_client,
+                claude_relay: crate::claude_relay::Relay::default(),
                 settings: RwLock::new(settings),
                 service_keys: RwLock::new(service_keys),
                 mobile_app,

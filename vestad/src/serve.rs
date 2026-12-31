@@ -17,6 +17,7 @@ use crate::settings::{
     load_settings, save_settings, AgentBackupOverride, BackupGlobalSettings, ServiceEntry,
     Settings, UserDesired,
 };
+use crate::claude_credential::{self, ClaudeCredential};
 use crate::guest_access::Caller;
 use crate::state::{
     agent_write_guard, err_response, map_docker_err, ok_json, AppState, SharedState,
@@ -980,8 +981,9 @@ async fn rename_agent_handler(
 enum AgentWrite {
     /// The agent's `PUT /config` — a sparse preferences diff.
     Config(serde_json::Value),
-    /// The agent's `PUT /provider` — sign in / switch provider.
-    Provider(serde_json::Value),
+    /// The agent's `PUT /provider`: sign in / switch provider. `held` is the credential the
+    /// gateway keeps while `body` carries its placeholder.
+    Provider { body: serde_json::Value, held: Option<ClaudeCredential> },
     /// The agent's `PATCH /provider` — change model / context / thinking.
     PatchProvider(serde_json::Value),
     /// The agent's `DELETE /provider` — clear credentials (sign out).
@@ -1018,11 +1020,16 @@ async fn write_to_agent(
     }
 
     let provider = agent_provider_for(state, name).await?;
+    let agents_dir = &state.env_config.agents_dir;
     let forwarded = match write {
         AgentWrite::Config(body) => provider.put_config(&body).await,
-        AgentWrite::Provider(body) => provider.put_provider(&body).await,
+        AgentWrite::Provider { body, held } => {
+            claude_credential::swap(agents_dir, name, held.as_ref(), provider.put_provider(&body)).await
+        }
         AgentWrite::PatchProvider(body) => provider.patch_provider(&body).await,
-        AgentWrite::ClearProvider => provider.delete_provider().await,
+        AgentWrite::ClearProvider => {
+            claude_credential::swap(agents_dir, name, None, provider.delete_provider()).await
+        }
     };
     forwarded.map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))?;
     Ok(Json(
@@ -1117,7 +1124,7 @@ async fn provider_models_handler(
 async fn set_provider_handler(
     State(state): State<SharedState>,
     Path(name): Path<String>,
-    Json(body): Json<serde_json::Value>,
+    Json(mut body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     // Any other provider keeps its credential in the container, where the agent can read it.
     if state.env_config.guest_mode && body["kind"] != GUEST_MODE_PROVIDER {
@@ -1126,7 +1133,18 @@ async fn set_provider_handler(
             "guest mode supports only the claude provider",
         ));
     }
-    write_to_agent(&state, &name, AgentWrite::Provider(body)).await
+    let held = if state.env_config.guest_mode {
+        let taken = claude_credential::take_from_sign_in(&mut body)
+            .map_err(|e| err_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        Some(taken)
+    } else {
+        None
+    };
+    // Detached, so a client that goes away cannot leave the gateway and the agent apart.
+    spawn_detached(async move {
+        write_to_agent(&state, &name, AgentWrite::Provider { body, held }).await
+    })
+    .await
 }
 
 /// Change model / context / thinking: forward to the agent's `PATCH /provider`. Write only — caller restarts.
@@ -1143,7 +1161,7 @@ async fn clear_provider_handler(
     State(state): State<SharedState>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    write_to_agent(&state, &name, AgentWrite::ClearProvider).await
+    spawn_detached(async move { write_to_agent(&state, &name, AgentWrite::ClearProvider).await }).await
 }
 
 // --- SSE Logs ---
@@ -2907,6 +2925,11 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/agents/{name}/account-token", post(account_token_handler))
         .route("/agents/{name}/user-notification", post(user_notification_handler))
         .route("/agents/{name}/devices", get(crate::user_context::agent_devices_handler))
+        // No deadline: an answer streams for as long as the model writes.
+        .route(
+            "/agents/{name}/anthropic/{*path}",
+            get(crate::claude_relay::relay_handler).post(crate::claude_relay::relay_handler),
+        )
         .route(
             "/agents/{name}/workspace.bundle",
             get(workspace_bundle_handler),

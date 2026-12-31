@@ -160,6 +160,74 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
     server.client().destroy_agent(&agent).expect("destroy agent");
 }
 
+fn claude_credentials(token: &str) -> String {
+    let expires_at = 4_000_000_000_000_i64;
+    serde_json::json!({"claudeAiOauth": {"accessToken": token, "expiresAt": expires_at, "scopes": ["user:inference"]}})
+        .to_string()
+}
+
+/// No file, process environment, or log of the container holds `token`, and neither does its image.
+fn assert_out_of_the_container(container: &str, token: &str) {
+    let search = format!("grep -rlF {token} /root /etc /proc/[0-9]*/environ 2>/dev/null || true");
+    assert_eq!(exec_in_container(container, &search).expect("search the container"), "");
+    let image = docker_cmd(&["inspect", "-f", "{{.Config.Image}}", container]).expect("image");
+    let files = format!("grep -rlF {token} /root /etc 2>/dev/null || true");
+    let found = docker_cmd(&["run", "--rm", "--entrypoint", "sh", &image, "-c", &files]).expect("search the image");
+    assert_eq!(found, "");
+    assert!(!docker_cmd(&["logs", container]).expect("logs").contains(token));
+}
+
+#[test]
+fn guest_mode_keeps_the_claude_credential_out_of_the_container() {
+    let home = tempfile::tempdir().expect("home");
+    let user = unique_user("guest");
+    let start = || {
+        TestServerBuilder::new().user(&user).home(home.path().to_path_buf()).start().expect("start vestad")
+    };
+    let agents_dir = home.path().join(".config/vesta/vestad/agents");
+    let held = |agent: &str| std::fs::read_to_string(agents_dir.join(format!("{agent}.claude.json"))).ok();
+    let in_container = |container: &str| {
+        exec_in_container(container, "cat /root/.claude/.credentials.json").expect("the credentials file")
+    };
+
+    let mut server = start();
+    let client = server.client();
+    let agent = client.create_agent(&unique_agent("held")).expect("create agent");
+    let container = format!("vesta-{user}-{agent}");
+    client.sign_in_claude(&agent, &claude_credentials("first-fake-token"), "opus").expect("sign in");
+    assert!(in_container(&container).contains("first-fake-token"));
+    assert_eq!(held(&agent), None);
+    let backup = client.create_backup(&agent).expect("back up");
+    let old_id = running_container_id(&container).expect("agent runs");
+    server.shutdown();
+
+    // The move of an agent that is already signed in.
+    assert!(GuestModeCli::new(home.path()).run("on").status.success(), "guest mode turns on");
+    let server = start();
+    let client = server.client();
+    wait_for_recreated(&container, &old_id);
+    assert!(held(&agent).expect("the host holds it").contains("first-fake-token"));
+    let mode = std::fs::metadata(agents_dir.join(format!("{agent}.claude.json"))).expect("metadata").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(in_container(&container).contains("held-by-gateway"));
+    assert_out_of_the_container(&container, "first-fake-token");
+
+    // A new sign-in, then a backup from before the mode: the host's credential wins.
+    client.sign_in_claude(&agent, &claude_credentials("second-fake-token"), "opus").expect("sign in");
+    client.restore_backup(&agent, &backup.id).expect("restore");
+    client.wait_until_running(&agent, 60).expect("the restored agent runs");
+    assert!(held(&agent).expect("the host holds it").contains("second-fake-token"));
+    assert!(in_container(&container).contains("held-by-gateway"));
+    assert_out_of_the_container(&container, "first-fake-token");
+    assert_out_of_the_container(&container, "second-fake-token");
+
+    let renamed = client.rename_agent(&agent, &unique_agent("moved")).expect("rename");
+    assert_eq!(held(&agent), None);
+    assert!(held(&renamed).expect("it follows the agent").contains("second-fake-token"));
+    client.destroy_agent(&renamed).expect("destroy agent");
+    assert_eq!(held(&renamed), None);
+}
+
 /// `vestad guest-mode` against a home of its own. A `systemctl` stub on PATH says that no service
 /// runs and records what it is asked, so no test reaches the unit of the user who runs it.
 struct GuestModeCli {

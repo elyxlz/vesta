@@ -21,15 +21,17 @@ use crate::settings::{ServiceEntry, Settings};
 use crate::state::{AppState, GatewayFacts, SharedState};
 use crate::{docker, jwt};
 
-const OPERATOR_KEY: &str = "operator-key";
+pub(crate) const OPERATOR_KEY: &str = "operator-key";
 const GUEST_KEY: &str = "guest-key";
-const AGENT: &str = "scout";
-const AGENT_TOKEN: &str = "agent-token";
+pub(crate) const AGENT: &str = "scout";
+pub(crate) const AGENT_TOKEN: &str = "agent-token";
 const SERVICE: &str = "dashboard";
 const TUNNEL_URL: &str = "https://calm-otter.example.com";
 const LAN_URL: &str = "https://192.0.2.7:7860";
 const REFUSAL: &str = "the operator of this gateway manages this";
 const CATCH_ALL: &str = "/agents/{name}/{*path}";
+/// A sign-in with this model fails in the fake agent.
+pub(crate) const REFUSED_MODEL: &str = "no-such-model";
 const RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Every route behind an auth middleware, and who may call it in guest mode: `O` the operator,
@@ -103,6 +105,8 @@ const ACCESS: &[(&str, &str, &str)] = &[
     ("POST", "/agents/{name}/account-token", "O"),
     ("POST", "/agents/{name}/user-notification", "OA"),
     ("GET", "/agents/{name}/devices", "OA"),
+    ("GET", "/agents/{name}/anthropic/{*path}", "OA"),
+    ("POST", "/agents/{name}/anthropic/{*path}", "OA"),
     ("GET", "/agents/{name}/workspace.bundle", "OA"),
 ];
 
@@ -191,24 +195,24 @@ fn a_route_nobody_listed_is_closed_to_guests_and_agents() {
 // --- The rig ---
 
 #[derive(Clone, Debug)]
-struct Seen {
+pub(crate) struct Seen {
     method: Method,
     path: String,
     headers: HeaderMap,
-    body: String,
+    pub(crate) body: String,
 }
 
 type Record = Arc<Mutex<Vec<Seen>>>;
 
-struct Rig {
-    port: u16,
-    state: SharedState,
+pub(crate) struct Rig {
+    pub(crate) port: u16,
+    pub(crate) state: SharedState,
     seen: Record,
     http: reqwest::Client,
     _home: tempfile::TempDir,
 }
 
-async fn listen(router: Router) -> u16 {
+pub(crate) async fn listen(router: Router) -> u16 {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let port = listener.local_addr().expect("address").port();
     tokio::spawn(async move { axum::serve(listener, router).await });
@@ -224,6 +228,7 @@ async fn fake_agent(
     let (parts, body) = request.into_parts();
     let body = axum::body::to_bytes(body, 1 << 20).await.expect("body");
     let path = parts.uri.path().to_string();
+    let refuses = String::from_utf8_lossy(&body).contains(REFUSED_MODEL);
     seen.lock().expect("record").push(Seen {
         method: parts.method,
         path: parts.uri.to_string(),
@@ -236,6 +241,7 @@ async fn fake_agent(
         });
     }
     match path.as_str() {
+        "/provider" if refuses => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
         "/config" => Json(json!({
             "timezone": "Europe/Rome",
             "notification_rules": [],
@@ -283,6 +289,11 @@ async fn fake_docker(request: Request) -> Response {
 }
 
 async fn rig(guest_mode: bool) -> Rig {
+    rig_with(guest_mode, |_| {}).await
+}
+
+/// The rig after `adjust` changed the daemon's state.
+pub(crate) async fn rig_with(guest_mode: bool, adjust: impl FnOnce(&mut AppState)) -> Rig {
     let home = tempfile::tempdir().expect("tempdir");
     let seen: Record = Arc::default();
     let agent_port = listen(Router::new().fallback(fake_agent).with_state(seen.clone())).await;
@@ -325,21 +336,22 @@ async fn rig(guest_mode: bool) -> Rig {
         expose_lan: true,
         lan_url: Some(LAN_URL.into()),
     };
-    let (state, _worker) =
+    let (mut state, _worker) =
         AppState::new(keys, settings, env_config, docker, Some(TUNNEL_URL.into()), facts);
+    adjust(&mut state);
     let state: SharedState = Arc::new(state);
     let port = listen(crate::serve::build_router(state.clone())).await;
     Rig { port, state, seen, http: reqwest::Client::new(), _home: home }
 }
 
 impl Rig {
-    fn request(&self, method: &str, path: &str, key: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: &str, path: &str, key: &str) -> reqwest::RequestBuilder {
         self.http
             .request(method.parse().expect("method"), format!("http://127.0.0.1:{}{path}", self.port))
             .bearer_auth(key)
     }
 
-    async fn send(&self, method: &str, path: &str, key: &str, body: Value) -> (u16, Value) {
+    pub(crate) async fn send(&self, method: &str, path: &str, key: &str, body: Value) -> (u16, Value) {
         answer(self.request(method, path, key).json(&body)).await
     }
 
@@ -347,7 +359,7 @@ impl Rig {
         answer(self.request("GET", path, key)).await
     }
 
-    fn take_seen(&self) -> Vec<Seen> {
+    pub(crate) fn take_seen(&self) -> Vec<Seen> {
         std::mem::take(&mut self.seen.lock().expect("record"))
     }
 
@@ -415,7 +427,7 @@ async fn send_frame(socket: &mut Socket, frame: Value) {
     socket.send(Message::Text(frame.to_string().into())).await.expect("send");
 }
 
-async fn answer(request: reqwest::RequestBuilder) -> (u16, Value) {
+pub(crate) async fn answer(request: reqwest::RequestBuilder) -> (u16, Value) {
     let response = request.send().await.expect("an answer");
     let status = response.status().as_u16();
     let text = response.text().await.expect("a body");
@@ -608,7 +620,6 @@ async fn only_the_claude_provider_can_be_signed_in() {
         assert_eq!(rig.send("PUT", &path, OPERATOR_KEY, body).await.0, 400);
     }
     assert_eq!(rig.take_seen().len(), 0);
-    assert_eq!(rig.send("PUT", &path, OPERATOR_KEY, json!({"kind": "claude"})).await.0, 200);
 }
 
 // --- What a guest reads ---

@@ -267,6 +267,7 @@ pub async fn restore_backup(
         },
     )
     .await?;
+    crate::docker::seal_new_container(docker, env_config, name, user_mounts, &image).await?;
 
     handoff_boot_reason(docker, name, &cname, &crate::lifecycle::RESTORE_BOOT).await;
     if !start_container(docker, &cname).await {

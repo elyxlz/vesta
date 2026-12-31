@@ -110,7 +110,7 @@ fn agent_allows(method: &str, route: &str) -> bool {
                 | "/agents/{name}/user-notification"
         ) | (
             "GET" | "POST",
-            "/agents/{name}/services/{service}/keys"
+            "/agents/{name}/services/{service}/keys" | "/agents/{name}/anthropic/{*path}"
         ) | (
             "DELETE",
             "/agents/{name}/services/{service}" | "/agents/{name}/services/{service}/keys/{id}"

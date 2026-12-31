@@ -14,6 +14,10 @@ mod app_static;
 mod auth;
 mod backup;
 mod channel;
+mod claude_credential;
+mod claude_relay;
+#[cfg(test)]
+mod claude_relay_tests;
 mod device_registry;
 mod docker;
 mod egress;

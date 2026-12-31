@@ -651,6 +651,10 @@ jobs:
           cache-from: type=gha,scope=agent-image-amd64
           cache-to: type=gha,mode=max,scope=agent-image-amd64
 
+      # One of the #[ignore] tests runs core's side of the Claude relay.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
       - name: Docker integration tests (vestad, Linux only)
         run: VESTAD_AGENT_IMAGE=vesta:local ./check.sh vestad-docker
 
