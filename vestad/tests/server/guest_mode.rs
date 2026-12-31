@@ -401,7 +401,14 @@ fn a_new_link_ends_the_old_one_and_leaves_the_operator_alone() {
     let operator = cli.file("api-key");
     cli.write("service-keys.json", "{}");
     cli.write("devices.json", "{}");
-    let second = cli.stdout("new-link");
+    let mut settings: serde_json::Value = serde_json::from_str(&cli.file("settings.json").expect("settings")).expect("json");
+    settings["services"] = serde_json::json!({"scout": {"page": {"port": 60_000, "public": true}}});
+    cli.write("settings.json", &settings.to_string());
+    let renewed = cli.run("new-link");
+    assert!(String::from_utf8_lossy(&renewed.stderr).contains("each running agent restarts"));
+    let second = succeeded("new-link", renewed);
+    let stored: serde_json::Value = serde_json::from_str(&cli.file("settings.json").expect("settings")).expect("json");
+    assert_eq!(stored["services"], serde_json::json!({}));
     let guest = cli.file("guest-key").expect("guest key");
     assert_eq!(second, format!("https://calm-otter.example.com/app#k={guest}\n"));
     assert_ne!(second, first);

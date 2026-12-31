@@ -50,11 +50,11 @@ pub(crate) struct PushSubscription {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DevicePlace {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::text::reported")]
     pub city: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::text::reported")]
     pub region: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::text::reported")]
     pub country: Option<String>,
 }
 
@@ -98,7 +98,7 @@ pub(crate) enum PositionReport {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DeviceContext {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::text::reported")]
     pub timezone: Option<String>,
     #[serde(default, deserialize_with = "deserialize_position_report", skip_serializing_if = "Option::is_none")]
     pub position: Option<PositionReport>,
@@ -120,12 +120,12 @@ impl DeviceContext {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 struct DeviceRecord {
     kind: ClientKind,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::text::reported")]
     descriptor: Option<String>,
     last_seen: u64,
     #[serde(default)]
     push: Option<PushSubscription>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::text::reported")]
     timezone: Option<String>,
     #[serde(default)]
     position: Option<DevicePosition>,

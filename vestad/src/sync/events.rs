@@ -2,10 +2,24 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::text::{truncate_chars, REPORTED_TEXT_MAX_CHARS};
+
+/// The most pending notifications kept for one agent; past it, the oldest goes. The agent still has
+/// each one: this is only what the clients see as pending.
+const PENDING_MAX: usize = 1000;
+/// The longest name of a file, and so of a notification id.
+const NOTIFICATION_ID_MAX_BYTES: usize = 255;
+/// An event above this keeps only its short form.
+const PENDING_EVENT_MAX_BYTES: usize = 8 * 1024;
+const PENDING_TEXT_MAX_CHARS: usize = 500;
+/// The fields of a `notification` event that a client needs to show it.
+const PENDING_FIELDS: [&str; 9] =
+    ["id", "ts", "type", "notif_id", "source", "summary", "notif_type", "sender", "decided"];
+
 /// The agent's live activity state, present on both a `status` event and the connect `snapshot`
 /// frame (top-level `state`). Keeps the roster's activityState fresh.
 pub(crate) fn activity_state(frame: &Value) -> Option<String> {
-    frame.get("state")?.as_str().map(str::to_string)
+    frame.get("state")?.as_str().map(|state| truncate_chars(state, REPORTED_TEXT_MAX_CHARS))
 }
 
 /// A change to an agent's pending-notification set derived from a live event. `notification` adds
@@ -16,14 +30,35 @@ pub(crate) enum NotificationChange {
     Cleared { notif_id: String },
 }
 
+/// A notification can carry a whole message, and each one stays in memory until the agent clears it.
+fn short_event(event: &Value) -> Value {
+    if event.to_string().len() <= PENDING_EVENT_MAX_BYTES {
+        return event.clone();
+    }
+    let short = PENDING_FIELDS.iter().filter_map(|field| {
+        let value = match event.get(*field)? {
+            Value::String(text) => Value::String(truncate_chars(text, PENDING_TEXT_MAX_CHARS)),
+            Value::Number(number) => Value::Number(number.clone()),
+            _ => return None,
+        };
+        Some(((*field).to_string(), value))
+    });
+    Value::Object(short.collect())
+}
+
+fn notification_id(event: &Value) -> Option<String> {
+    let id = event.get("notif_id")?.as_str()?;
+    (id.len() <= NOTIFICATION_ID_MAX_BYTES).then(|| id.to_string())
+}
+
 pub(crate) fn notification_change(event: &Value) -> Option<NotificationChange> {
     match event.get("type")?.as_str()? {
         "notification" => Some(NotificationChange::Added {
-            notif_id: event.get("notif_id")?.as_str()?.to_string(),
-            event: event.clone(),
+            notif_id: notification_id(event)?,
+            event: short_event(event),
         }),
         "notification_cleared" => Some(NotificationChange::Cleared {
-            notif_id: event.get("notif_id")?.as_str()?.to_string(),
+            notif_id: notification_id(event)?,
         }),
         _ => None,
     }
@@ -48,11 +83,13 @@ impl PendingNotifications {
     /// changed, so the caller emits a delta only on a real change.
     pub fn seed(&mut self, ids: &[String]) -> bool {
         let before = self.render();
-        self.order = ids.to_vec();
+        let kept = ids.iter().filter(|id| id.len() <= NOTIFICATION_ID_MAX_BYTES);
+        let ids: Vec<String> = kept.skip(ids.len().saturating_sub(PENDING_MAX)).cloned().collect();
         self.known.retain(|id, _| ids.contains(id));
-        for id in ids {
+        for id in &ids {
             self.known.entry(id.clone()).or_insert_with(|| stub_notification(id));
         }
+        self.order = ids;
         self.render() != before
     }
 
@@ -63,6 +100,10 @@ impl PendingNotifications {
             NotificationChange::Added { notif_id, event } => {
                 if !self.order.contains(&notif_id) {
                     self.order.push(notif_id.clone());
+                }
+                if self.order.len() > PENDING_MAX {
+                    let oldest = self.order.remove(0);
+                    self.known.remove(&oldest);
                 }
                 self.known.insert(notif_id, event);
             }
@@ -162,5 +203,44 @@ mod tests {
         assert!(pending.render().is_empty());
         // A no-op reseed to the same set reports no change.
         assert!(!pending.seed(&[]));
+    }
+
+    fn notification(id: &str, summary: &str) -> NotificationChange {
+        let event = serde_json::json!({"id": 7, "type": "notification", "notif_id": id, "source": "sms",
+            "summary": summary, "fields": {"chat": summary}});
+        notification_change(&event).expect("a change")
+    }
+
+    #[test]
+    fn a_large_notification_keeps_its_place_and_a_short_text() {
+        let mut pending = PendingNotifications::default();
+        pending.apply(notification("small", "hi"));
+        pending.apply(notification("large", &"x".repeat(1_000_000)));
+        let kept = pending.render();
+        assert_eq!(kept[0]["fields"]["chat"], "hi");
+        assert_eq!((&kept[1]["notif_id"], &kept[1]["source"]), (&"large".into(), &"sms".into()));
+        assert!(kept[1].to_string().len() < 2000);
+        assert!(pending.apply(NotificationChange::Cleared { notif_id: "large".into() }));
+        assert_eq!(pending.render().len(), 1);
+    }
+
+    #[test]
+    fn the_newest_pending_notifications_stay_when_there_are_too_many() {
+        let ids: Vec<String> = (0..50_000).map(|index| format!("n{index}")).collect();
+        let mut pending = PendingNotifications::default();
+        pending.seed(&ids);
+        pending.apply(notification("live", "hi"));
+        let kept = pending.render();
+        assert_eq!((kept.len(), &kept[999]["notif_id"]), (1000, &"live".into()));
+        assert_eq!(kept[0]["notif_id"], "n49001");
+        assert_eq!(pending.known.len(), 1000);
+    }
+
+    #[test]
+    fn an_id_that_no_file_can_have_is_not_kept() {
+        let event = serde_json::json!({"type": "notification", "notif_id": "n".repeat(256)});
+        assert_eq!(notification_change(&event), None);
+        let mut pending = PendingNotifications::default();
+        assert!(!pending.seed(&["n".repeat(256)]));
     }
 }

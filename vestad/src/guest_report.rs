@@ -153,7 +153,7 @@ async fn lines(docker: Option<&Docker>, agents_dir: &Path, wanted: &dyn Fn(&str)
     lines
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

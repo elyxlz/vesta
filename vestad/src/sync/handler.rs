@@ -28,6 +28,9 @@ use super::protocol::{
 };
 use super::MIN_SUPPORTED_CLIENT_VERSION;
 
+/// The largest frame a client sends: a token, or a context whose texts are all short.
+const CLIENT_FRAME_MAX_BYTES: usize = 64 * 1024;
+
 type Tx = futures_util::stream::SplitSink<WebSocket, Message>;
 
 pub(crate) async fn sync_ws_handler(
@@ -40,7 +43,9 @@ pub(crate) async fn sync_ws_handler(
     let Some(connection) = Connection::new(&headers, &uri, &state.client_keys) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    ws.on_upgrade(move |socket| sync_session(state, socket, connection))
+    ws.max_message_size(CLIENT_FRAME_MAX_BYTES)
+        .max_frame_size(CLIENT_FRAME_MAX_BYTES)
+        .on_upgrade(move |socket| sync_session(state, socket, connection))
 }
 
 /// What the connect credential made of this socket. `key` is the one that signed it, so a `reauth`

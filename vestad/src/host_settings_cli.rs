@@ -28,7 +28,7 @@ pub enum GuestModeAction {
     On,
     /// Print the guest's link
     Link,
-    /// Make a new guest link; the old link, its sessions, and every service key stop working
+    /// Make a new guest link; the old link, its sessions, and every service key stop working, and the agents restart
     NewLink,
     /// Go back to a gateway its own user operates; the guest's link stops working and host folder grants are dropped
     Off,
@@ -193,8 +193,18 @@ pub fn run_guest_mode(action: GuestModeAction, config_dir: &Path) -> Result<Opti
                 return Err("guest mode is off, so there is no guest link".into());
             }
             if action == GuestModeAction::NewLink {
-                apply_with_vestad_stopped(|_| guest_mode::renew_guest_key(config_dir))?;
-                eprintln!("the old guest link, its sessions, and every service key stopped working.");
+                apply_with_vestad_stopped(|settings| {
+                    guest_mode::renew_guest_key(config_dir)?;
+                    settings.services.clear();
+                    if let Err(err) = stop_agents(&config_dir.join("agents")) {
+                        eprintln!("warning: an agent that still runs needs a restart before its services open again: {err}");
+                    }
+                    Ok(())
+                })?;
+                eprintln!(
+                    "the old guest link, its sessions, and every service key stopped working.\n\
+                     every page and service of the agents is closed; each running agent restarts with vestad, and opens its own again when it is up."
+                );
             }
             guest_link(config_dir)?.map(Some).ok_or_else(|| {
                 "the gateway has no public url; start it with a tunnel or --expose-lan first, then run `vestad guest-mode link`".into()
@@ -221,6 +231,18 @@ pub fn run_guest_mode(action: GuestModeAction, config_dir: &Path) -> Result<Opti
             Ok(Some("guest mode is off".into()))
         }
     }
+}
+
+/// Stop what a vestad that did not end cleanly left running. A daemon of an agent registers its
+/// service when it starts, so an agent that kept running would never open its services again; the
+/// next vestad starts each agent that should run.
+fn stop_agents(agents_dir: &Path) -> Result<(), String> {
+    if crate::docker::env_file_names(agents_dir).is_empty() {
+        return Ok(());
+    }
+    let docker = crate::docker::connect().map_err(|e| e.to_string())?;
+    crate::guest_report::runtime()?.block_on(crate::docker::stop_all_agents(&docker));
+    Ok(())
 }
 
 /// The pairing with Vesta Cloud is made with the api key, which turning guest mode on replaces.

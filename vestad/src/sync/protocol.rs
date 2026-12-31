@@ -262,14 +262,14 @@ pub(crate) struct ClientContext {
     pub client: ClientKind,
     #[serde(default)]
     pub resync: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::text::reported")]
     pub viewing: Option<String>,
     /// The client-minted installation id identifying the device across reconnects. Absent from
     /// older clients, which are simply not tracked in the device registry.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::text::reported")]
     pub device_id: Option<String>,
     /// A human label the client composes for itself, e.g. "Chrome on macOS".
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::text::reported")]
     pub descriptor: Option<String>,
     /// What the device reports about itself (`timezone`, `position`), read when the frame is built
     /// so a change after mount is reported on the next focus edge or reconnect. The same shape the

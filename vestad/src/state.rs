@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, RwLock};
 use crate::settings::Settings;
 use crate::{agent_status, docker, mobile_app, operation};
 
+const LOGGED_ERROR_MAX_CHARS: usize = 2000;
 pub(crate) const PROXY_MAX_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MB
 
 // Server-originated WebSocket ping cadence for the `/sync` and registered-service proxy
@@ -224,6 +225,8 @@ impl AppState {
 
     pub(crate) async fn agent_lock(&self, name: &str) -> Arc<tokio::sync::RwLock<()>> {
         let mut locks = self.agent_locks.lock().await;
+        // A lock that nobody holds or waits for is worth nothing, and any request can name an agent.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         locks
             .entry(name.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
@@ -253,7 +256,9 @@ pub fn ok_json() -> Json<serde_json::Value> {
 
 pub fn err_response(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     if status.is_server_error() {
-        tracing::error!(status = status.as_u16(), error = msg, "server error");
+        // The message can quote what an agent answered.
+        let error = crate::text::truncate_chars(msg, LOGGED_ERROR_MAX_CHARS);
+        tracing::error!(status = status.as_u16(), %error, "server error");
     }
     (status, Json(serde_json::json!({"error": msg})))
 }

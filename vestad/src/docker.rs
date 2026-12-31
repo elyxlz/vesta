@@ -477,6 +477,7 @@ pub struct StatusJson {
 /// neither the window name nor the reset instant.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitedWindow {
+    #[serde(default, deserialize_with = "crate::text::reported")]
     pub window: Option<String>,
     pub resets_at: Option<i64>,
 }

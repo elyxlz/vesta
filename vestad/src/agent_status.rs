@@ -16,6 +16,7 @@ use crate::docker::{self, ListEntry};
 use crate::settings::ServiceEntry;
 use crate::state::{agent_write_guard, err_response, ok_json, SharedState};
 use crate::sync::{activity_state, notification_change, SyncHub};
+use crate::text::{truncate_chars, REPORTED_TEXT_MAX_CHARS};
 
 const POLL_INTERVAL_SECS: u64 = 3;
 
@@ -623,6 +624,10 @@ impl AgentStatusCache {
 
     /// Notify subscribers that services changed for an agent.
     pub fn update_services(&self, all_services: &HashMap<String, HashMap<String, ServiceEntry>>) {
+        self.revs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|agent, revs| {
+            revs.retain(|service, _| all_services.get(agent).is_some_and(|services| services.contains_key(service)));
+            !revs.is_empty()
+        });
         self.services_tx.send_if_modified(|current| {
             if *current == *all_services {
                 return false;
@@ -1061,6 +1066,17 @@ fn apply_agent_update(cache: &AgentStatusCache, name: String, update: AgentUpdat
     }
 }
 
+/// The largest message an agent's tap may bring. The connect snapshot lists every pending
+/// notification by its id, so this has room for about 80,000 of them. A larger event ends the
+/// connection, and the snapshot of the next one lists it.
+const TAP_MESSAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn tap_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(TAP_MESSAGE_MAX_BYTES))
+        .max_frame_size(Some(TAP_MESSAGE_MAX_BYTES))
+}
+
 /// Connects to a single agent's WebSocket as a read-only tap, relays activity/timezone to the cache,
 /// and feeds the sync hub's notifications projection. Reconnects on failure.
 async fn agent_event_listener(
@@ -1101,7 +1117,7 @@ async fn agent_event_listener(
             None => format!("ws://{host}:{ws_port}/ws"),
         };
 
-        match tokio_tungstenite::connect_async(&url).await {
+        match tokio_tungstenite::connect_async_with_config(&url, Some(tap_config()), false).await {
             Ok((ws, _)) => {
                 delay_ms = RECONNECT_BASE_MS;
                 cache.set_tap_connected(&name, true);
@@ -1132,7 +1148,7 @@ async fn agent_event_listener(
                             .and_then(|config| config.get("timezone"))
                             .and_then(|value| value.as_str())
                         {
-                            let _ = tx.send((name.clone(), AgentUpdate::Timezone(zone.to_string()))).await;
+                            let _ = tx.send((name.clone(), AgentUpdate::Timezone(truncate_chars(zone, REPORTED_TEXT_MAX_CHARS)))).await;
                         }
                         if let Some(enabled) = parsed
                             .get("config")
@@ -1429,6 +1445,40 @@ mod tests {
         let cache = AgentStatusCache::new();
         cache.invalidate_service("agent1", "dashboard");
         assert_eq!(cache.service_revs()["agent1"]["dashboard"], 1);
+    }
+
+    #[tokio::test]
+    async fn the_tap_serves_an_agent_with_many_pending_notifications() {
+        const PENDING: usize = 50_000;
+        let ids: Vec<String> = (0..PENDING).map(|index| format!("1767225600000000-whatsapp-message-{index}")).collect();
+        let snapshot = serde_json::json!({"type": "snapshot", "state": "s".repeat(10_000), "notifications": {"pending": ids}});
+        let agent = axum::Router::new().fallback(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
+            ws.on_upgrade(|mut socket| async move {
+                let _ = socket.send(axum::extract::ws::Message::Text(snapshot.to_string().into())).await;
+                std::future::pending::<()>().await;
+            })
+        });
+        let port = crate::guest_access_tests::listen(agent).await;
+        let (hub, cache) = (Arc::new(SyncHub::new()), Arc::new(AgentStatusCache::new()));
+        cache.set_bridge_ip("ada", "127.0.0.1".into());
+        let mut pending = hub.subscribe_notifications();
+        let (updates, mut received) = tokio::sync::mpsc::channel(8);
+        let home = tempfile::tempdir().expect("tempdir");
+        let tap = tokio::spawn(agent_event_listener("ada".into(), port, home.path().into(), updates, hub.clone(), cache.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(20), pending.changed()).await.expect("a snapshot").expect("open");
+        assert!(cache.tap_connected("ada"));
+        assert_eq!(hub.pending_all()["ada"].len(), 1000);
+        let Some((_, AgentUpdate::Activity(state))) = received.recv().await else { panic!("the first update is the state") };
+        assert!(state.len() < 300);
+        tap.abort();
+    }
+
+    #[test]
+    fn the_rev_of_a_service_goes_with_the_service() {
+        let cache = AgentStatusCache::new();
+        cache.invalidate_service("agent1", "dashboard");
+        cache.update_services(&HashMap::new());
+        assert!(cache.service_revs().is_empty());
     }
 
     #[test]

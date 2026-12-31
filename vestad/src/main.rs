@@ -54,6 +54,7 @@ mod state;
 mod status;
 mod sync;
 mod systemd;
+mod text;
 mod time_utils;
 mod tunnel;
 mod types;

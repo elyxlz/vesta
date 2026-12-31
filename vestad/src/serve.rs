@@ -19,6 +19,7 @@ use crate::settings::{
 };
 use crate::claude_credential::{self, Held};
 use crate::guest_access::Caller;
+use crate::text::truncate_chars;
 use crate::state::{
     agent_write_guard, err_response, map_docker_err, ok_json, AppState, SharedState,
 };
@@ -693,16 +694,20 @@ async fn agent_status_handler(
     Ok(Json(status))
 }
 
-/// The write guard of an agent that exists, so a request that names no agent stores nothing.
+/// Refuse a request that names no agent, so it stores nothing.
+async fn require_agent(state: &SharedState, name: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    docker::validate_name(name).map_err(map_docker_err)?;
+    docker::ensure_exists(&state.docker, &docker::container_name(name)).await.map_err(map_docker_err)
+}
+
+/// The write guard of an agent that exists.
 async fn known_agent_guard(
     state: &SharedState,
     name: &str,
 ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, (StatusCode, Json<serde_json::Value>)> {
     docker::validate_name(name).map_err(map_docker_err)?;
     let guard = agent_write_guard(state, name).await;
-    docker::ensure_exists(&state.docker, &docker::container_name(name))
-        .await
-        .map_err(map_docker_err)?;
+    require_agent(state, name).await?;
     Ok(guard)
 }
 
@@ -826,7 +831,7 @@ fn parse_restart_reason(
                 .and_then(crate::lifecycle::from_token)
                 .or_else(|| {
                     reason.map(|reason| {
-                        crate::lifecycle::LifecycleReason::from_request(reason, agent_message)
+                        crate::lifecycle::LifecycleReason::from_request(&reason, agent_message)
                     })
                 })
         })
@@ -1877,17 +1882,6 @@ struct UserNotificationBody {
     body: String,
 }
 
-/// Truncate to at most `max` chars on a char boundary, appending an ellipsis when it cut. Counting by
-/// `char` keeps multibyte text from being split mid-codepoint.
-fn truncate_chars(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        return value.to_string();
-    }
-    let mut out: String = value.chars().take(max).collect();
-    out.push('…');
-    out
-}
-
 /// `POST /agents/{name}/user-notification`: an agent-injected user-facing notification. Agent-token
 /// authed and self-scoped by the middleware, so an agent can only notify as itself. Fans a
 /// `user_notification` delta to connected `/sync` sessions and an Expo push to backgrounded mobile.
@@ -2548,6 +2542,7 @@ async fn set_agent_backup_settings_handler(
     if let Some(ref ret) = body.retention {
         validate_retention(ret)?;
     }
+    require_agent(&state, &name).await?;
 
     let mut settings = state.settings.write().await;
     let global_retention = settings.backup.retention;
@@ -2634,6 +2629,7 @@ async fn set_mounts_handler(
     Path(name): Path<String>,
     Json(body): Json<SetMountsBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require_agent(&state, &name).await?;
     let inputs: Vec<(String, Option<String>, bool)> = body
         .mounts
         .into_iter()
@@ -3648,7 +3644,7 @@ async fn shutdown_signal() {
 mod tests {
     use super::{
         allocate_service_port, check_new_service, ensure_not_rebuilding, ephemeral_port_high, port_for_registration,
-        resolve_public, spawn_pipeline_sse, truncate_chars, RegisterServiceBody, SERVICE_PORT_MAX,
+        resolve_public, spawn_pipeline_sse, RegisterServiceBody, SERVICE_PORT_MAX,
         SERVICE_PORT_MIN,
     };
 
@@ -3658,18 +3654,6 @@ mod tests {
         assert_eq!(status(&"n".repeat(128), 999), Ok(()));
         assert_eq!(status(&"n".repeat(129), 0), Err(400));
         assert_eq!(status("page", 1000), Err(409));
-    }
-
-    #[test]
-    fn truncate_chars_cuts_on_char_boundaries_with_an_ellipsis() {
-        // Under the cap: unchanged, no ellipsis.
-        assert_eq!(truncate_chars("hello", 10), "hello");
-        assert_eq!(truncate_chars("hello", 5), "hello");
-        // Over the cap: multibyte text is counted and cut by char, never mid-codepoint.
-        let multibyte = "éé😀é"; // 4 chars, each multiple bytes
-        assert_eq!(truncate_chars(multibyte, 2), "éé…");
-        assert_eq!(truncate_chars(multibyte, 3), "éé😀…");
-        assert_eq!(truncate_chars(multibyte, 4), "éé😀é");
     }
 
     #[test]

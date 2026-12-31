@@ -7,6 +7,9 @@ use std::borrow::Cow;
 
 use serde::Serialize;
 
+/// The longest text of a reason that a request brings.
+const REQUESTED_REASON_MAX_CHARS: usize = 1000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LifecycleReason {
     pub log_reason: Cow<'static, str>,
@@ -37,10 +40,11 @@ impl LifecycleReason {
     /// Build the reason a client asked for. A client older than the release that ships agent copy
     /// sends only `reason`; an absent agent message stays absent, because the agent derives its own
     /// copy from a bare log reason and is the single owner of that derivation.
-    pub fn from_request(log_reason: String, agent_message: Option<String>) -> Self {
+    pub fn from_request(log_reason: &str, agent_message: Option<String>) -> Self {
+        let message = agent_message.filter(|message| !message.trim().is_empty()).unwrap_or_default();
         Self::owned(
-            log_reason,
-            agent_message.filter(|message| !message.trim().is_empty()).unwrap_or_default(),
+            crate::text::truncate_chars(log_reason, REQUESTED_REASON_MAX_CHARS),
+            crate::text::truncate_chars(&message, REQUESTED_REASON_MAX_CHARS),
         )
     }
 }
@@ -211,12 +215,12 @@ mod tests {
 
     #[test]
     fn a_request_without_agent_copy_leaves_the_derivation_to_the_agent() {
-        let reason = LifecycleReason::from_request("provider: model changed".to_string(), None);
+        let reason = LifecycleReason::from_request("provider: model changed", None);
         assert_eq!(reason.log_reason, "provider: model changed");
         assert!(reason.agent_message.is_empty());
 
         let blank =
-            LifecycleReason::from_request("provider: model changed".to_string(), Some("  ".into()));
+            LifecycleReason::from_request("provider: model changed", Some("  ".into()));
         assert!(blank.agent_message.is_empty());
     }
 

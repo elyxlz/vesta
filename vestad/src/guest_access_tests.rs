@@ -1181,3 +1181,53 @@ async fn a_lifecycle_request_for_no_agent_stores_nothing() {
         assert!(rig.state.settings.read().await.agents.is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_long_device_text_is_shortened_on_every_way_in() {
+    const LONG: usize = 10_000;
+    let rig = rig(false).await;
+    let long = || "d".repeat(LONG);
+    let (mut socket, _) = rig.snapshot(OPERATOR_KEY).await;
+    let mut frame = client_context("phone");
+    for field in ["descriptor", "timezone", "viewing"] {
+        frame[field] = json!(long());
+    }
+    send_frame(&mut socket, frame).await;
+    let mut devices = rig.state.device_registry.subscribe_devices();
+    let seen = devices.wait_for(|devices| devices.iter().any(|device| device.timezone.is_some()));
+    drop(tokio::time::timeout(RECV_TIMEOUT, seen).await.expect("the device").expect("open"));
+
+    let place = json!({"city": long(), "region": long(), "country": long()});
+    let context = json!({"timezone": long(), "position": {"latitude": 1.0, "longitude": 2.0, "place": place}});
+    assert_eq!(rig.send("PUT", "/devices/phone/context", OPERATOR_KEY, context).await.0, 200);
+
+    let kept = rig.state.device_registry.snapshot();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].position.as_ref().and_then(|position| position.place.as_ref()).is_some());
+    assert!(serde_json::to_string(&kept).expect("json").len() < 2000);
+    let logged = rig.state.user_notification_log.page(None, 10);
+    assert_eq!(logged.len(), 1);
+    assert!(logged[0].title.len() < 300);
+}
+
+#[tokio::test]
+async fn a_client_frame_above_the_limit_ends_the_socket_and_stores_nothing() {
+    let rig = rig(false).await;
+    let (mut socket, _) = rig.snapshot(OPERATOR_KEY).await;
+    let mut frame = client_context("phone");
+    frame["descriptor"] = json!("d".repeat(1_000_000));
+    // The gateway can close before it has read the whole frame.
+    let _ = socket.send(Message::Text(frame.to_string().into())).await;
+    while next_frame(&mut socket).await.is_some() {}
+    assert!(rig.state.device_registry.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn a_backup_setting_or_a_grant_of_no_agent_is_not_stored() {
+    let rig = rig(false).await;
+    for (path, body) in [("settings/backup", json!({"enabled": false})), ("mounts", json!({"mounts": []}))] {
+        assert_eq!(rig.send("PUT", &format!("/agents/nobody/{path}"), OPERATOR_KEY, body).await.0, 404, "{path}");
+    }
+    let settings = rig.state.settings.read().await;
+    assert!(!settings.backup.agents.contains_key("nobody") && !settings.agents.contains_key("nobody"));
+}
