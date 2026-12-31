@@ -3362,7 +3362,7 @@ pub async fn run_server(cfg: ServerConfig) {
     let reconcile_docker = docker.clone();
     let reconcile_env = state.env_config.clone();
     let reconcile_rebuilding = state.rebuilding.clone();
-    let reconcile_status_cache = state.agent_status_cache.clone();
+    let reconcile_state = state.clone();
     tokio::spawn(async move {
         Box::pin(docker::reconcile_containers(
             &reconcile_docker,
@@ -3383,7 +3383,10 @@ pub async fn run_server(cfg: ServerConfig) {
         ))
         .await;
         // Only now is a stable observation the agent's own news, not the tail of the reconcile.
-        reconcile_status_cache.begin_observing();
+        reconcile_state.agent_status_cache.begin_observing();
+        if reconcile_state.env_config.guest_mode {
+            crate::claude_guard::run(reconcile_state).await;
+        }
     });
     // Each agent has its own bridge network, so its calls into vestad (register-service,
     // user-notification, health) cannot reach the loopback bind below; they dial `BOX_HOST`

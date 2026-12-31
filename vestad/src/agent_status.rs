@@ -743,6 +743,11 @@ impl AgentStatusCache {
             .cloned()
     }
 
+    /// Whether an agent is at rest. One that reports no activity is.
+    pub fn is_idle(&self, name: &str) -> bool {
+        self.subscribe_activity().borrow().get(name).is_none_or(|activity| activity == "idle")
+    }
+
     /// Drop the cached bridge IP (agent removed, or a resolve failed and the caller wants a
     /// clean retry next time rather than an indefinitely stale address).
     pub fn clear_bridge_ip(&self, agent: &str) {

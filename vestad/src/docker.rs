@@ -54,6 +54,12 @@ impl From<bollard::errors::Error> for DockerError {
     }
 }
 
+impl From<crate::claude_credential::CredentialError> for DockerError {
+    fn from(e: crate::claude_credential::CredentialError) -> Self {
+        DockerError::Failed(e.to_string())
+    }
+}
+
 /// The agent image registry repository. The tag is vestad's own version (see
 /// [`vesta_image`]), not a floating `:latest`, so the running agent image always
 /// matches the vestad binary and its embedded agent core. This keeps the channel a
@@ -749,25 +755,60 @@ async fn read_small_file(
     Ok(Some(content))
 }
 
+async fn read_container_credential(docker: &Docker, cname: &str) -> Result<Option<String>, DockerError> {
+    use crate::claude_credential::{CONTAINER_CREDENTIAL_DIR, CONTAINER_CREDENTIAL_FILE};
+    let path = format!("{CONTAINER_CREDENTIAL_DIR}/{CONTAINER_CREDENTIAL_FILE}");
+    read_small_file(docker, cname, &path, CREDENTIAL_ARCHIVE_MAX_BYTES).await
+}
+
+pub(crate) async fn container_holds_credential(docker: &Docker, cname: &str) -> Result<bool, DockerError> {
+    let file = read_container_credential(docker, cname).await?;
+    Ok(file.as_deref().is_some_and(crate::claude_credential::is_real))
+}
+
+/// What a run of `seal_claude_credential` did.
+#[derive(Debug)]
+pub(crate) enum Seal {
+    /// The container held no real credential.
+    Unchanged,
+    /// A real credential left the container. `claude_residue.rs` has what else still holds it.
+    Removed,
+    /// The container holds a real credential, and the move failed.
+    StillInside(DockerError),
+}
+
 /// Take the Claude credential of an agent out of its container and into the gateway's own file,
-/// leaving the placeholder (`claude_credential.rs` decides). The host write comes first and is
-/// durable, so a crash between the two leaves both copies and the next run finishes the move.
-/// Returns whether a real credential left the container.
-async fn seal_claude_credential(
+/// leaving the placeholder. An error means that the container could not be read or checked.
+pub(crate) async fn seal_claude_credential(
     docker: &Docker,
     agents_dir: &std::path::Path,
     name: &str,
     cname: &str,
+) -> Result<Seal, DockerError> {
+    let in_container = read_container_credential(docker, cname).await?;
+    match move_claude_credential(docker, agents_dir, name, cname, in_container.as_deref()).await {
+        Ok(true) => Ok(Seal::Removed),
+        Ok(false) => Ok(Seal::Unchanged),
+        Err(e) if in_container.as_deref().is_some_and(crate::claude_credential::is_real) => Ok(Seal::StillInside(e)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Do what `claude_credential.rs` decides. The host writes come first and are durable, so a crash
+/// leaves both copies and the next run finishes the move. Returns whether a real credential left.
+async fn move_claude_credential(
+    docker: &Docker,
+    agents_dir: &std::path::Path,
+    name: &str,
+    cname: &str,
+    in_container: Option<&str>,
 ) -> Result<bool, DockerError> {
     use crate::claude_credential::{self as credential, SealPlan};
-    let failed = |e: credential::CredentialError| DockerError::Failed(e.to_string());
-    let path = format!("{}/{}", credential::CONTAINER_CREDENTIAL_DIR, credential::CONTAINER_CREDENTIAL_FILE);
-    let in_container = read_small_file(docker, cname, &path, CREDENTIAL_ARCHIVE_MAX_BYTES).await?;
-    let held = credential::load(agents_dir, name).map_err(failed)?;
-    let (placeholder, removes_credential) = match credential::plan_seal(in_container.as_deref(), held.as_ref()) {
+    let held = credential::load(agents_dir, name)?;
+    let (placeholder, removes_credential) = match credential::plan_seal(in_container, held.as_ref()) {
         SealPlan::Nothing => return Ok(false),
         SealPlan::Move(found) => {
-            credential::store(agents_dir, name, Some(&found)).map_err(failed)?;
+            credential::store(agents_dir, name, Some(&found))?;
             if found.refreshable() {
                 tracing::warn!(agent = %name, "the claude login works only until it expires, since the gateway never refreshes one; sign in with a token from `claude setup-token`");
             }
@@ -775,6 +816,16 @@ async fn seal_claude_credential(
         }
         SealPlan::Replace { placeholder, removes_credential } => (placeholder, removes_credential),
     };
+    if removes_credential {
+        let info = docker.inspect_container(cname, None).await?;
+        // A rebuild that stopped halfway can leave a snapshot that no container uses.
+        let snapshots = rebuild_snapshots_by_agent(docker).await.remove(name).unwrap_or_default();
+        let (Some(id), Some(image)) = (info.id, info.image) else {
+            return Err(DockerError::Failed("docker names no image for the container".into()));
+        };
+        let images = std::iter::once(image).chain(snapshots.into_iter().map(|(_, tag)| tag));
+        crate::claude_residue::add(agents_dir, name, &id, images)?;
+    }
     upload_to_container(
         docker,
         cname,
@@ -789,28 +840,101 @@ async fn seal_claude_credential(
     Ok(removes_credential)
 }
 
+/// The id of a container, `None` when there is none.
+async fn container_id(docker: &Docker, cname: &str) -> Result<Option<String>, DockerError> {
+    match docker.inspect_container(cname, None).await.map_err(DockerError::from) {
+        Ok(info) => Ok(info.id),
+        Err(DockerError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the agent still has the container that held its credential. A write hides nothing of the
+/// image below it, nor of the container's log, so only a rebuild finishes the move.
+pub(crate) async fn container_awaits_rebuild(
+    docker: &Docker,
+    agents_dir: &std::path::Path,
+    name: &str,
+) -> Result<bool, DockerError> {
+    let Some(residue) = crate::claude_residue::load(agents_dir, name)? else {
+        return Ok(false);
+    };
+    Ok(container_id(docker, &container_name(name)).await?.is_some_and(|id| id == residue.container))
+}
+
+/// Remove the images that still hold the credential of an agent, once it no longer runs on them.
+/// One that stays keeps its place in the record, so a later call tries it again.
+pub(crate) async fn remove_credential_images(
+    docker: &Docker,
+    agents_dir: &std::path::Path,
+    name: &str,
+) -> Result<(), DockerError> {
+    let Some(mut residue) = crate::claude_residue::load(agents_dir, name)? else {
+        return Ok(());
+    };
+    if container_awaits_rebuild(docker, agents_dir, name).await? {
+        return Ok(());
+    }
+    let mut last_error = None;
+    for image in residue.images.clone() {
+        match remove_if_it_holds_credential(docker, &image).await {
+            Ok(()) => {
+                residue.images.remove(&image);
+            }
+            Err(e) => last_error = Some(e),
+        }
+    }
+    crate::claude_residue::store(agents_dir, name, &residue)?;
+    last_error.map_or(Ok(()), Err)
+}
+
+/// The image is read through a container that never starts. The removal is not forced: Docker then
+/// refuses for an image that a container uses, while a forced one only takes its name away.
+async fn remove_if_it_holds_credential(docker: &Docker, image: &str) -> Result<(), DockerError> {
+    let probe = format!("vesta-credential-probe-{}", crate::paths::current_user());
+    ensure_container_removed(docker, &probe).await?;
+    let options = CreateContainerOptions { name: Some(probe.clone()), ..Default::default() };
+    let body = ContainerCreateBody {
+        image: Some(image.to_string()),
+        // An imported image has no command, and Docker creates no container without one.
+        cmd: Some(vec!["true".to_string()]),
+        labels: Some(HashMap::from([(LABEL_MANAGED.to_string(), "false".to_string())])),
+        ..Default::default()
+    };
+    match docker.create_container(Some(options), body).await.map_err(DockerError::from) {
+        Ok(_) => {}
+        Err(DockerError::NotFound(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let holds = container_holds_credential(docker, &probe).await;
+    remove_container_force(docker, &probe).await?;
+    if holds? {
+        docker.remove_image(image, None::<RemoveImageOptions>, None).await?;
+        tracing::info!(%image, "removed an old image that held a claude credential");
+    }
+    Ok(())
+}
+
 /// In guest mode, seal a container just created from an image that came from outside this run (a
-/// backup, a bundle). An image keeps what a later write hides, so one that held a credential is
-/// replaced by the sealed filesystem before the agent's first start.
+/// backup, a bundle), and rebuild one that held a credential before the agent's first start.
 pub(crate) async fn seal_new_container(
     docker: &Docker,
     env_config: &AgentEnvConfig,
     name: &str,
     user_mounts: &[crate::mounts::HostMount],
-    source_image: &str,
 ) -> Result<(), DockerError> {
-    if !env_config.guest_mode
-        || !seal_claude_credential(docker, &env_config.agents_dir, name, &container_name(name)).await?
-    {
+    if !env_config.guest_mode {
         return Ok(());
     }
-    // The container is sealed already, so a failure here must not cost the user the restore.
-    let cleaned = match rebuild_agent(docker, name, env_config, user_mounts, &RebuildTracker::default()).await {
-        Ok(()) => remove_image(docker, source_image).await,
-        failed => failed,
-    };
-    if let Err(e) = cleaned {
-        tracing::error!(agent = %name, image = %source_image, error = %e, "an image on this host still holds the agent's claude credential");
+    match seal_claude_credential(docker, &env_config.agents_dir, name, &container_name(name)).await? {
+        Seal::Unchanged => return Ok(()),
+        Seal::Removed => {}
+        Seal::StillInside(e) => return Err(e),
+    }
+    // The container is sealed already, so a failure here must not cost the user the restore. The
+    // daemon's watch (`claude_guard.rs`) removes the image, and tries a failed rebuild again.
+    if let Err(e) = Box::pin(rebuild_agent(docker, name, env_config, user_mounts, &RebuildTracker::default())).await {
+        tracing::error!(agent = %name, error = %e, "an image on this host still holds the agent's claude credential");
     }
     Ok(())
 }
@@ -1643,7 +1767,7 @@ pub async fn start_container(docker: &Docker, cname: &str) -> bool {
                 .and_then(|labels| labels.get(LABEL_AGENT_NAME));
             let agents_dir = crate::paths::config_dir_or_relative().join("agents");
             if let Some(name) = agent {
-                if let Err(e) = seal_claude_credential(docker, &agents_dir, name, cname).await {
+                if let Ok(Seal::StillInside(e)) | Err(e) = seal_claude_credential(docker, &agents_dir, name, cname).await {
                     tracing::error!(container = %cname, error = %e, "not starting: guest mode is on and the container may still hold a claude credential");
                     return false;
                 }
@@ -2716,7 +2840,6 @@ pub async fn compact_agent(
     env_config: &AgentEnvConfig,
     user_mounts: &[crate::mounts::HostMount],
     live_bytes: u64,
-    target: CompactionTarget,
     rebuilding: &RebuildTracker,
 ) -> Result<(), DockerError> {
     validate_name(name)?;
@@ -2725,21 +2848,45 @@ pub async fn compact_agent(
             "cannot compact '{name}': the disk has no room for a {live_bytes}-byte image beside the current one"
         )));
     }
-    let recreated = recreate_agent(
-        docker,
-        name,
-        env_config,
-        user_mounts,
-        rebuilding,
-        &crate::lifecycle::DISK_COMPACTION,
-    )
-    .await;
-    if recreated.is_err() && target.running {
+    recreate_or_resume(docker, name, env_config, user_mounts, rebuilding, &crate::lifecycle::DISK_COMPACTION).await
+}
+
+/// Recreate an agent, and start one that ran again when that fails.
+async fn recreate_or_resume(
+    docker: &Docker,
+    name: &str,
+    env_config: &AgentEnvConfig,
+    user_mounts: &[crate::mounts::HostMount],
+    rebuilding: &RebuildTracker,
+    reason: &crate::lifecycle::LifecycleReason,
+) -> Result<(), DockerError> {
+    let was_running = container_status(docker, &container_name(name)).await == ContainerStatus::Running;
+    let recreated = recreate_agent(docker, name, env_config, user_mounts, rebuilding, reason).await;
+    if recreated.is_err() && was_running {
         if let Err(start_error) = start_agent(docker, name, None).await {
-            tracing::error!(agent = %name, error = %start_error, "could not start the agent after a failed compaction");
+            tracing::error!(agent = %name, error = %start_error, "could not start the agent after a failed recreate");
         }
     }
     recreated
+}
+
+/// Rebuild an agent whose container held a credential, so that its old image and log can go.
+/// Refused while the disk has no room for the new image beside the old one.
+pub(crate) async fn replace_sealed_container(
+    docker: &Docker,
+    name: &str,
+    env_config: &AgentEnvConfig,
+    user_mounts: &[crate::mounts::HostMount],
+    rebuilding: &RebuildTracker,
+) -> Result<(), DockerError> {
+    let size = container_size_root_fs(docker, &container_name(name)).await;
+    let available = docker_storage_available_bytes(docker).await;
+    if !size.is_some_and(|size| compaction_has_room(available, size)) {
+        return Err(DockerError::Failed("the disk has no room for a new image, or its size is unknown".into()));
+    }
+    crate::agent_code::ensure_agent_code(&env_config.config_dir)
+        .map_err(|e| DockerError::Failed(format!("failed to ensure agent code: {e}")))?;
+    recreate_or_resume(docker, name, env_config, user_mounts, rebuilding, &crate::lifecycle::CONTAINER_UPDATE).await
 }
 
 /// Whether the disk can take a compaction's new image with the reconcile floor to spare. Unknown
@@ -3549,8 +3696,9 @@ pub async fn reconcile_containers(
     // waiting their turn must already report `Rebuilding`, not `Stopped`.
     let gpu_ready = gpu_passthrough_ready(docker).await;
     let mut pending = Vec::new();
-    // Whose container lost a real credential: its image and its running process still hold it.
+    // Whose container lost a real credential now, so that its running process can still hold it.
     let mut unsealed = HashSet::new();
+    let mut still_inside = HashSet::new();
     for ManagedAgent {
         cname,
         agent_name: name,
@@ -3567,16 +3715,27 @@ pub async fn reconcile_containers(
         let expected_network = expected_network_mode(docker, env_config, name).await;
         if env_config.guest_mode {
             match seal_claude_credential(docker, &env_config.agents_dir, name, cname).await {
-                Ok(true) => {
+                Ok(Seal::Removed) => {
                     unsealed.insert(name.as_str());
                 }
-                Ok(false) => {}
-                Err(e) => tracing::error!(agent = %name, error = %e, "failed to move the claude credential to the gateway"),
+                Ok(Seal::Unchanged) => {}
+                Ok(Seal::StillInside(e)) => {
+                    tracing::error!(agent = %name, error = %e, "failed to move the claude credential to the gateway");
+                    still_inside.insert(name.as_str());
+                }
+                Err(e) => tracing::error!(agent = %name, error = %e, "could not check the container for a claude credential"),
             }
         }
+        // A rebuild now would put the credential into a new image.
+        let awaits_rebuild = env_config.guest_mode
+            && !still_inside.contains(name.as_str())
+            && container_awaits_rebuild(docker, &env_config.agents_dir, name).await.unwrap_or_else(|e| {
+                tracing::warn!(agent = %name, error = %e, "could not read what still holds the claude credential");
+                false
+            });
         if !needs_rebuild(cname, &expected_network, &raw, &desired_mounts, gpu_ready)
             && holds_fuse_capability(&raw) != env_config.guest_mode
-            && !unsealed.contains(name.as_str())
+            && !awaits_rebuild
         {
             tracing::info!(agent = %name, "config ok, no rebuild needed");
             continue;
@@ -3657,6 +3816,11 @@ pub async fn reconcile_containers(
         if barred {
             tracing::error!(agent = %name, "stopping: guest mode is on and the container was made without its isolation; free disk space and restart vestad to recreate it");
         }
+        let holds_token = running && still_inside.contains(name.as_str());
+        if holds_token {
+            tracing::error!(agent = %name, "stopping: the claude credential is still in the container; the agent starts again when the move works");
+        }
+        let barred = barred || holds_token;
         if wants_running(name) && !barred {
             if !running {
                 tracing::info!(agent = %name, "starting (desired running)");
@@ -4147,6 +4311,7 @@ pub async fn rename_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_docker::FakeDocker;
 
     #[test]
     fn socket_defaults_when_unset_or_blank() {
@@ -8056,60 +8221,6 @@ print("sent")
         assert_eq!(exit_fail, 7);
     }
 
-    /// A Docker daemon with one container that has one file, which `writable` lets a caller replace.
-    #[derive(Clone, Default)]
-    struct FakeArchive {
-        file: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
-        writable: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl FakeArchive {
-        fn with(content: &str) -> Self {
-            let archive = Self::default();
-            *archive.file.lock().unwrap() = Some(content.as_bytes().to_vec());
-            archive.writable.store(true, std::sync::atomic::Ordering::SeqCst);
-            archive
-        }
-
-        fn text(&self) -> String {
-            String::from_utf8(self.file.lock().unwrap().clone().unwrap_or_default()).unwrap()
-        }
-
-        async fn docker(&self) -> Docker {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let router = axum::Router::new().fallback(Self::answer).with_state(self.clone());
-            tokio::spawn(async move { axum::serve(listener, router).await });
-            Docker::connect_with_http(&url, 5, bollard::API_DEFAULT_VERSION).unwrap()
-        }
-
-        async fn answer(
-            axum::extract::State(archive): axum::extract::State<Self>,
-            request: axum::extract::Request,
-        ) -> axum::response::Response {
-            use axum::response::IntoResponse;
-            let (parts, body) = request.into_parts();
-            assert!(parts.uri.path().ends_with("/archive"), "{}", parts.uri);
-            if parts.method == "GET" {
-                let file = archive.file.lock().unwrap().clone();
-                return match file {
-                    Some(content) => tar_single_file("f", &content).unwrap().into_response(),
-                    None => (axum::http::StatusCode::NOT_FOUND, r#"{"message":"no such file"}"#).into_response(),
-                };
-            }
-            if !archive.writable.load(std::sync::atomic::Ordering::SeqCst) {
-                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, r#"{"message":"stopped"}"#).into_response();
-            }
-            let tar = axum::body::to_bytes(body, 1 << 20).await.unwrap();
-            let mut content = Vec::new();
-            let mut opened = tar::Archive::new(tar.as_ref());
-            let mut entry = opened.entries().unwrap().next().unwrap().unwrap();
-            std::io::Read::read_to_end(&mut entry, &mut content).unwrap();
-            *archive.file.lock().unwrap() = Some(content);
-            axum::http::StatusCode::OK.into_response()
-        }
-    }
-
     const LOGIN: &str = r#"{"claudeAiOauth":{"accessToken":"real-token","expiresAt":1900000000000}}"#;
 
     #[tokio::test]
@@ -8120,19 +8231,24 @@ print("sent")
                 .unwrap()
                 .map(|held| held.access_token().to_string())
         };
-        let archive = FakeArchive::with(LOGIN);
-        let docker = archive.docker().await;
+        let residue = || crate::claude_residue::load(agents.path(), "scout").unwrap();
+        let fake = FakeDocker::default();
+        fake.add_container("c", "id-1", "image-1", Some(LOGIN));
+        let docker = fake.client().await;
         let seal = || seal_claude_credential(&docker, agents.path(), "scout", "c");
 
-        archive.writable.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(seal().await.is_err());
-        assert_eq!((held().as_deref(), archive.text().as_str()), (Some("real-token"), LOGIN), "both hold it");
+        fake.set_writable(false);
+        assert!(matches!(seal().await.unwrap(), Seal::StillInside(_)));
+        assert_eq!((held().as_deref(), fake.file("c").as_deref()), (Some("real-token"), Some(LOGIN)), "both hold it");
+        assert_eq!(residue().unwrap().container, "id-1", "the record stands before the credential leaves");
 
-        archive.writable.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(seal().await.unwrap(), "the next run finishes the move");
+        fake.set_writable(true);
+        assert!(matches!(seal().await.unwrap(), Seal::Removed), "the next run finishes the move");
         assert_eq!(held().as_deref(), Some("real-token"));
-        assert!(archive.text().contains("held-by-gateway") && !archive.text().contains("real-token"));
-        assert!(!seal().await.unwrap(), "a sealed container stays as it is");
+        let file = fake.file("c").unwrap();
+        assert!(file.contains("held-by-gateway") && !file.contains("real-token"));
+        assert!(matches!(seal().await.unwrap(), Seal::Unchanged), "a sealed container stays as it is");
+        assert!(residue().unwrap().images.contains("image-1"));
     }
 
     #[tokio::test]
@@ -8140,18 +8256,52 @@ print("sent")
         let dir = tempfile::tempdir().unwrap();
         let not_a_dir = dir.path().join("agents");
         std::fs::write(&not_a_dir, "").unwrap();
-        let archive = FakeArchive::with(LOGIN);
-        assert!(seal_claude_credential(&archive.docker().await, &not_a_dir, "scout", "c").await.is_err());
-        assert_eq!(archive.text(), LOGIN);
+        let fake = FakeDocker::default();
+        fake.add_container("c", "id-1", "image-1", Some(LOGIN));
+        let sealed = seal_claude_credential(&fake.client().await, &not_a_dir, "scout", "c").await;
+        assert!(!matches!(sealed, Ok(Seal::Removed | Seal::Unchanged)));
+        assert_eq!(fake.file("c").as_deref(), Some(LOGIN));
+    }
+
+    #[tokio::test]
+    async fn only_the_images_that_hold_a_credential_go_and_one_in_use_stays_on_record() {
+        let agents = tempfile::tempdir().unwrap();
+        let cname = container_name("scout");
+        let fake = FakeDocker::default();
+        for (image, file) in [("old", Some(LOGIN)), ("shared", Some(LOGIN)), ("base", None)] {
+            fake.add_image(image, file);
+        }
+        fake.add_container(&cname, "id-1", "old", None);
+        fake.add_container("other", "id-2", "shared", None);
+        let docker = fake.client().await;
+        let images = ["old", "shared", "base", "gone"].map(String::from);
+        crate::claude_residue::add(agents.path(), "scout", "id-1", images).unwrap();
+        let clean = || remove_credential_images(&docker, agents.path(), "scout");
+        let left = || crate::claude_residue::load(agents.path(), "scout").unwrap().map(|residue| residue.images);
+
+        assert!(container_awaits_rebuild(&docker, agents.path(), "scout").await.unwrap());
+        clean().await.unwrap();
+        assert_eq!(left().unwrap().len(), 4, "nothing goes while the agent still runs on it");
+
+        fake.add_container(&cname, "id-3", "base", None);
+        assert!(!container_awaits_rebuild(&docker, agents.path(), "scout").await.unwrap());
+        assert!(clean().await.is_err(), "another container uses one");
+        assert_eq!(left().unwrap().into_iter().collect::<Vec<_>>(), ["shared"]);
+        assert_eq!(fake.images(), ["base", "shared"]);
+
+        fake.remove_container("other");
+        clean().await.unwrap();
+        assert_eq!((left(), fake.images()), (None, vec!["base".to_string()]));
     }
 
     #[tokio::test]
     async fn a_small_file_reads_as_text_none_or_empty() {
-        let archive = FakeArchive::with(LOGIN);
-        let docker = archive.docker().await;
+        let fake = FakeDocker::default();
+        fake.add_container("c", "id-1", "image-1", Some(LOGIN));
+        let docker = fake.client().await;
         assert_eq!(read_small_file(&docker, "c", "/f", 4096).await.unwrap().as_deref(), Some(LOGIN));
         assert_eq!(read_small_file(&docker, "c", "/f", 100).await.unwrap().as_deref(), Some(""));
-        *archive.file.lock().unwrap() = None;
+        fake.add_container("c", "id-1", "image-1", None);
         assert_eq!(read_small_file(&docker, "c", "/f", 4096).await.unwrap(), None);
     }
 }

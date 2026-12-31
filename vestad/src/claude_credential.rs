@@ -24,6 +24,12 @@ pub(crate) const CONTAINER_CREDENTIAL_FILE: &str = ".credentials.json";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CredentialError(String);
 
+impl CredentialError {
+    pub(crate) fn new(text: String) -> Self {
+        Self(text)
+    }
+}
+
 impl std::fmt::Display for CredentialError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -128,10 +134,8 @@ fn credential_path(agents_dir: &Path, agent: &str) -> PathBuf {
 
 pub(crate) fn load(agents_dir: &Path, agent: &str) -> Result<Option<ClaudeCredential>, CredentialError> {
     let path = credential_path(agents_dir, agent);
-    let blob = match std::fs::read_to_string(&path) {
-        Ok(blob) => blob,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(CredentialError(format!("failed to read {}: {err}", path.display()))),
+    let Some(blob) = read_host_file(&path)? else {
+        return Ok(None);
     };
     match read_contents(&blob) {
         Contents::Real(credential) => Ok(Some(credential)),
@@ -139,20 +143,35 @@ pub(crate) fn load(agents_dir: &Path, agent: &str) -> Result<Option<ClaudeCreden
     }
 }
 
-/// Make `credential` the one the gateway holds for `agent`, or hold none. The file is owner-only
-/// before it has content, and it is on the disk when this returns: the caller deletes the other copy.
+/// Make `credential` the one the gateway holds for `agent`, or hold none.
 pub(crate) fn store(
     agents_dir: &Path,
     agent: &str,
     credential: Option<&ClaudeCredential>,
 ) -> Result<(), CredentialError> {
     let path = credential_path(agents_dir, agent);
+    match credential {
+        Some(credential) => write_host_file(&path, &credential.blob),
+        None => remove_host_file(&path),
+    }
+}
+
+/// The text of one of the gateway's own files about an agent, `None` when there is none.
+pub(crate) fn read_host_file(path: &Path) -> Result<Option<String>, CredentialError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CredentialError(format!("failed to read {}: {err}", path.display()))),
+    }
+}
+
+/// Replace such a file. It is owner-only before it has content, and it is on the disk when this
+/// returns, since the caller then changes the container.
+pub(crate) fn write_host_file(path: &Path, text: &str) -> Result<(), CredentialError> {
     let failed = |err: std::io::Error| CredentialError(format!("failed to write {}: {err}", path.display()));
-    let Some(credential) = credential else {
-        return remove_file(&path).map_err(failed);
-    };
-    std::fs::create_dir_all(agents_dir).map_err(failed)?;
-    let tmp = credential_path(agents_dir, agent).with_extension("json.tmp");
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    let tmp = path.with_extension("json.tmp");
     remove_file(&tmp).map_err(failed)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -160,10 +179,14 @@ pub(crate) fn store(
         .mode(OWNER_ONLY_FILE_MODE)
         .open(&tmp)
         .map_err(failed)?;
-    file.write_all(credential.blob.as_bytes()).map_err(failed)?;
+    file.write_all(text.as_bytes()).map_err(failed)?;
     file.sync_all().map_err(failed)?;
-    std::fs::rename(&tmp, &path).map_err(failed)?;
-    sync_dir(agents_dir).map_err(failed)
+    std::fs::rename(&tmp, path).map_err(failed)?;
+    sync_dir(dir).map_err(failed)
+}
+
+pub(crate) fn remove_host_file(path: &Path) -> Result<(), CredentialError> {
+    remove_file(path).map_err(|err| CredentialError(format!("failed to delete {}: {err}", path.display())))
 }
 
 fn remove_file(path: &Path) -> std::io::Result<()> {
@@ -223,6 +246,11 @@ pub(crate) enum SealPlan {
     /// Write the placeholder of the credential the host already holds. `removes_credential` says
     /// whether the file held a real one.
     Replace { placeholder: String, removes_credential: bool },
+}
+
+/// Whether a container's credentials file holds a real credential.
+pub(crate) fn is_real(in_container: &str) -> bool {
+    matches!(read_contents(in_container), Contents::Real(_))
 }
 
 /// `in_container` is the credentials file, `None` when there is none. The host's credential wins

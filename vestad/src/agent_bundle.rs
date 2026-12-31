@@ -524,7 +524,7 @@ async fn import_legacy(docker: &Docker, request: ImportRequest<'_>) -> Result<Im
         },
     )
     .await?;
-    crate::docker::seal_new_container(docker, request.env_config, &name, &[], &image).await?;
+    crate::docker::seal_new_container(docker, request.env_config, &name, &[]).await?;
 
     crate::docker::handoff_boot_reason(docker, &name, &cname, &crate::lifecycle::BACKUP_IMPORT).await;
     if !crate::docker::start_container(docker, &cname).await {
@@ -624,7 +624,7 @@ async fn finish_bundle_import(
         },
     )
     .await?;
-    crate::docker::seal_new_container(docker, request.env_config, name, &[], image).await?;
+    crate::docker::seal_new_container(docker, request.env_config, name, &[]).await?;
 
     crate::docker::handoff_boot_reason(docker, name, cname, &crate::lifecycle::BACKUP_IMPORT).await;
     if manifest.user_desired == crate::settings::UserDesired::Running && !crate::docker::start_container(docker, cname).await {

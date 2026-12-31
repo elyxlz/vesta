@@ -16,9 +16,11 @@ mod backup;
 mod channel;
 mod claude_credential;
 mod claude_errors;
+mod claude_guard;
 mod claude_relay;
 #[cfg(test)]
 mod claude_relay_tests;
+mod claude_residue;
 mod device_registry;
 mod docker;
 mod egress;
@@ -26,6 +28,8 @@ mod egress_net;
 mod guest_access;
 #[cfg(test)]
 mod guest_access_tests;
+#[cfg(test)]
+mod fake_docker;
 mod guest_mode;
 mod guest_net;
 mod host_settings_cli;
