@@ -2403,16 +2403,28 @@ fn started_after(later: Option<&str>, earlier: Option<&str>) -> bool {
     matches!((parse(later), parse(earlier)), (Some(later), Some(earlier)) if later > earlier)
 }
 
+/// False for a container between its create and its first start, which its creator owns.
+fn has_started(info: &bollard::models::ContainerInspectResponse) -> bool {
+    info.state
+        .as_ref()
+        .and_then(|state| state.started_at.as_deref())
+        .is_some_and(|stamp| !stamp.is_empty() && stamp != NEVER_STARTED_AT)
+}
+
 /// True when `cname`'s sidecar restarted on its own after the agent last started (a crash that
 /// Docker's `on-failure` recovered): the restart gave the sidecar a fresh namespace and left the
 /// agent joined to the old, empty one. A stopped sidecar is started first, so a merely-stopped one
 /// doesn't read as drifted. A stopped guest sidecar is drift by itself: starting it means stopping
 /// the agent, which only `restart_into_sidecar` does.
-pub(crate) async fn egress_repair_needed(docker: &Docker, cname: &str) -> bool {
+/// A down agent needs it only as a guest that `should_run`: a restart of Docker leaves its sidecar
+/// down. One that ran on this sidecar and then went down does not, so a crash stays a crash.
+pub(crate) async fn egress_repair_needed(docker: &Docker, cname: &str, should_run: bool) -> bool {
     let Ok(info) = docker.inspect_container(cname, None).await else {
         return false;
     };
-    if info.state.as_ref().and_then(|s| s.running) != Some(true) {
+    let running = info.state.as_ref().and_then(|s| s.running) == Some(true);
+    let left_down = should_run && isolated_from_host(&info) && has_started(&info);
+    if !running && !left_down {
         return false;
     }
     let Some(sidecar_id) = network_holder_of(&info) else {
@@ -2441,7 +2453,7 @@ pub(crate) async fn egress_repair_needed(docker: &Docker, cname: &str) -> bool {
 
 /// Restart the agent so it rejoins its sidecar's fresh network namespace.
 pub(crate) async fn restart_into_sidecar(docker: &Docker, agent_name: &str, cname: &str) {
-    tracing::info!(agent = %agent_name, "egress sidecar restarted; restarting the agent to rejoin its network");
+    tracing::info!(agent = %agent_name, "the agent is not on its sidecar's live network; restarting it there");
     let reason = &crate::lifecycle::CONTAINER_UPDATE;
     handoff_shutdown_reason(docker, agent_name, cname, reason).await;
     handoff_boot_reason(docker, agent_name, cname, reason).await;
@@ -5939,6 +5951,30 @@ for name, way in ways.items():
     print(name)
 "#;
 
+    /// Sends a datagram to each `host,port` argument, from the agent's own address and from
+    /// one that belongs to someone else. A refused send is the filter's answer.
+    const DATAGRAM_PROBE: &str = r#"
+import socket, sys
+IP_FREEBIND = 15
+for target in sys.argv[2:]:
+    host, port = target.rsplit(",", 1)
+    for source in (None, sys.argv[1]):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            if source:
+                s.setsockopt(socket.IPPROTO_IP, IP_FREEBIND, 1)
+                s.bind((source, 0))
+            try: s.sendto(b"x", (host, int(port)))
+            except OSError: pass
+print("sent")
+"#;
+
+    fn send_datagrams(agent: &NetworkedAgent, source: &str, targets: &[String]) {
+        let mut command = vec!["/root/agent/.venv/bin/python3", "-c", DATAGRAM_PROBE, source];
+        command.extend(targets.iter().map(String::as_str));
+        let sent = docker_exec(&agent.cname, &command);
+        assert_eq!(sent.stdout.trim(), "sent", "the datagram probe ran");
+    }
+
     /// Everything a guest agent must not reach, each target with a listener behind it.
     async fn assert_only_the_gateway_port_and_the_internet(
         guest: &NetworkedAgent,
@@ -5983,15 +6019,34 @@ for name, way in ways.items():
         let ordinary_name = format!("guestnet-b-{pid}");
         let ordinary = NetworkedAgent::start(&docker, &ordinary_name, false, gateway_port).await;
 
-        let mut refused: Vec<String> = host_ipv4_addresses()
+        // The bridges of other networks come and go with the tests that run beside this one.
+        let mut refused: Vec<String> = nix::ifaddrs::getifaddrs()
             .expect("host addresses")
-            .into_iter()
+            .filter(|interface| !interface.interface_name.starts_with("br-"))
+            .filter_map(|interface| Some(interface.address?.as_sockaddr_in()?.ip()))
             .filter(|address| !address.is_loopback())
             .map(|address| address.to_string())
             .collect();
+        let neighbor = resolve_network_gateway(&docker, &ordinary.network).await.expect("gateway");
+        refused.push(neighbor.to_string());
         for host in &refused {
             assert!(ordinary.reaches(host, other_port), "control: {host} answers an ordinary agent");
         }
+        let datagrams = std::net::UdpSocket::bind(("0.0.0.0", 0)).expect("bind udp");
+        datagrams.set_read_timeout(Some(std::time::Duration::from_secs(3))).expect("timeout");
+        let udp_port = datagrams.local_addr().expect("addr").port();
+        let targets: Vec<String> = refused.iter().map(|host| format!("{host},{udp_port}")).collect();
+        send_datagrams(&ordinary, &bridge.to_string(), &targets);
+        let mut byte = [0; 1];
+        for _ in &targets {
+            datagrams.recv_from(&mut byte).expect("control: an ordinary agent's datagram arrives");
+        }
+        while datagrams.recv_from(&mut byte).is_ok() {}
+        send_datagrams(&guest, &ordinary.address(&docker, &ordinary_name).await.to_string(), &targets);
+        assert!(datagrams.recv_from(&mut byte).is_err(), "no datagram of a guest reaches the host");
+        let lookup = format!("getent hosts {}", ordinary.cname);
+        assert!(!docker_exec(&guest.cname, &["sh", "-c", &lookup]).success, "no name of another agent");
+
         refused.push(ordinary.address(&docker, &ordinary_name).await.to_string());
         refused.push(format!("{v6_prefix}:1"));
         refused.push(format!("::ffff:{bridge}"));
@@ -6033,11 +6088,11 @@ for name, way in ways.items():
         let gateway_port = vestad.local_addr().expect("addr").port();
         let other_port = other.local_addr().expect("addr").port();
         let guest = NetworkedAgent::start(&docker, &agent, true, gateway_port).await;
-        assert!(!egress_repair_needed(&docker, &guest.cname).await, "healthy");
+        assert!(!egress_repair_needed(&docker, &guest.cname, true).await, "healthy");
 
         docker_cleanup(&["kill", &guest.sidecar]);
         assert!(!guest.reaches(&bridge.to_string(), gateway_port), "no network at all");
-        assert!(egress_repair_needed(&docker, &guest.cname).await);
+        assert!(egress_repair_needed(&docker, &guest.cname, true).await);
         assert_ne!(
             container_status(&docker, &guest.sidecar).await,
             ContainerStatus::Running,
@@ -6053,7 +6108,30 @@ for name, way in ways.items():
         assert!(start_container(&docker, &guest.cname).await);
         assert!(guest.reaches(AGENT_BOX_HOST, gateway_port));
         assert!(!guest.reaches(&bridge.to_string(), other_port));
-        assert!(!egress_repair_needed(&docker, &guest.cname).await, "repaired");
+        assert!(!egress_repair_needed(&docker, &guest.cname, true).await, "repaired");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn a_guest_agent_that_went_down_with_its_sidecar_comes_back_only_when_it_should_run() {
+        let docker = test_docker();
+        let agent = format!("guestnet-o-{}", std::process::id());
+        let guest = NetworkedAgent::start(&docker, &agent, true, 7001).await;
+
+        // A restart of the Docker daemon leaves both down.
+        docker_cleanup(&["kill", &guest.sidecar, &guest.cname]);
+        assert!(!egress_repair_needed(&docker, &guest.cname, false).await, "the user stopped it");
+        assert!(egress_repair_needed(&docker, &guest.cname, true).await);
+
+        restart_into_sidecar(&docker, &agent, &guest.cname).await;
+        assert_eq!(container_status(&docker, &guest.cname).await, ContainerStatus::Running);
+        assert!(!egress_repair_needed(&docker, &guest.cname, true).await, "repaired");
+
+        docker_cleanup(&["kill", &guest.cname]);
+        assert!(
+            !egress_repair_needed(&docker, &guest.cname, true).await,
+            "an agent that went down alone stays down"
+        );
     }
 
     #[tokio::test]
@@ -6182,7 +6260,7 @@ for name, way in ways.items():
         // The agent was never started, so it fails the same `running != Some(true)` check a
         // user's stop racing the repair relies on: this must be false despite the sidecar drift.
         assert!(
-            !egress_repair_needed(&docker, &cname).await,
+            !egress_repair_needed(&docker, &cname, true).await,
             "a not-running agent must never be reported as needing the repair restart"
         );
     }

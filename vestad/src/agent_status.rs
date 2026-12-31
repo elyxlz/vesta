@@ -473,7 +473,7 @@ impl AgentStatusCache {
         operated: &HashSet<String>,
         gateway_operation_running: bool,
     ) -> Vec<(String, docker::AgentStatus)> {
-        if !self.observing.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.is_observing() {
             return Vec::new();
         }
         let mut stable = self
@@ -510,7 +510,7 @@ impl AgentStatusCache {
         operated: &HashSet<String>,
         gateway_operation_running: bool,
     ) -> Vec<(String, docker::RateLimitedWindow)> {
-        if !self.observing.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.is_observing() {
             return Vec::new();
         }
         let mut seen = self
@@ -543,6 +543,10 @@ impl AgentStatusCache {
             }
         }
         binding
+    }
+
+    fn is_observing(&self) -> bool {
+        self.observing.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn begin_observing(&self) {
@@ -798,7 +802,22 @@ fn tappable_agents(agents: &[ListEntry]) -> HashMap<String, u16> {
         .collect()
 }
 
-/// Repairs the sidecar-crash namespace drift of each agent with a sidecar. Lives in the poll,
+/// True when a guest agent found down belongs up. Never during vestad's own boot or shutdown,
+/// which start and stop every agent themselves.
+async fn guest_agent_should_run(state: &SharedState, cache: &AgentStatusCache, name: &str) -> bool {
+    state.env_config.guest_mode
+        && cache.is_observing()
+        && state
+            .settings
+            .read()
+            .await
+            .agents
+            .get(name)
+            .is_none_or(|agent| agent.user_desired == crate::settings::UserDesired::Running)
+}
+
+/// Repairs the sidecar-crash namespace drift of each agent with a sidecar, and starts a guest agent
+/// that a restart of Docker left down. Lives in the poll,
 /// never a read path: the tap has no heartbeat for a sidecar-only restart, and a GET must never restart a
 /// container. The operation is registered before the repair is spawned, so the next poll's
 /// `cache.operation` check is the single-flight guard against restarting an agent twice.
@@ -819,7 +838,8 @@ async fn repair_egress_drift(
             continue;
         }
         let cname = docker::container_name(&entry.name);
-        if !docker::egress_repair_needed(docker, &cname).await {
+        let should_run = guest_agent_should_run(state, cache, &entry.name).await;
+        if !docker::egress_repair_needed(docker, &cname, should_run).await {
             continue;
         }
         let operation = PublishedOperation::new(
@@ -836,7 +856,8 @@ async fn repair_egress_drift(
             // A user stop racing this repair must win: take the agent's write lock and
             // re-decide under it, so a stop that lands first is never undone by a restart.
             let _guard = agent_write_guard(&state, &agent_name).await;
-            if !docker::egress_repair_needed(&docker, &cname).await {
+            let should_run = guest_agent_should_run(&state, &cache, &agent_name).await;
+            if !docker::egress_repair_needed(&docker, &cname, should_run).await {
                 return;
             }
             docker::restart_into_sidecar(&docker, &agent_name, &cname).await;

@@ -268,6 +268,9 @@ fn provider_answer() -> Value {
 
 async fn fake_docker(request: Request) -> Response {
     let path = request.uri().path().to_string();
+    if request.method() == Method::GET && path.contains("/images/vesta-egress") {
+        return Json(json!({"Id": "sha256:egress"})).into_response();
+    }
     if request.method() != Method::GET || !path.ends_with(&format!("/containers/{}/json", docker::container_name(AGENT))) {
         return (StatusCode::NOT_FOUND, Json(json!({"message": "no such object at /srv/docker"}))).into_response();
     }
@@ -503,6 +506,55 @@ async fn no_spelling_of_a_closed_path_reaches_the_agent() {
     let (status, _) = rig.send("POST", &format!("/agents/{AGENT}/history"), GUEST_KEY, json!({})).await;
     assert_eq!(status, 403, "only a read of the history is open");
     assert_eq!(rig.take_seen().len(), 2);
+}
+
+/// The check of a new proxy dials it from the host, so whoever reaches the check can make the host
+/// connect to an address of their choice.
+#[tokio::test]
+async fn only_the_operator_makes_the_host_dial_a_proxy() {
+    let host = nix::ifaddrs::getifaddrs()
+        .expect("host addresses")
+        .filter_map(|interface| Some(interface.address?.as_sockaddr_in()?.ip()))
+        .find(|address| !address.is_loopback())
+        .expect("an address outside loopback");
+    let target = std::net::TcpListener::bind((host, 0)).expect("bind");
+    target.set_nonblocking(true).expect("nonblocking");
+    let port = target.local_addr().expect("address").port();
+    let body = json!({ "url": format!("socks5://u:p@{host}:{port}") });
+
+    for guest_mode in [true, false] {
+        let rig = rig(guest_mode).await;
+        let path = format!("/agents/{AGENT}/proxy");
+        let session = jwt::create_token(GUEST_KEY, "access", 60);
+        for key in [GUEST_KEY, session.as_str(), AGENT_TOKEN] {
+            for method in ["GET", "PUT", "DELETE", "POST"] {
+                for spelling in [path.clone(), format!("{path}/"), path.replace("proxy", "%70roxy")] {
+                    let bearer = rig.send(method, &spelling, key, body.clone()).await.0;
+                    let request = rig.http.request(
+                        method.parse().expect("method"),
+                        format!("http://127.0.0.1:{}{spelling}", rig.port),
+                    );
+                    let token = answer(request.header("x-agent-token", key).json(&body)).await.0;
+                    for status in [bearer, token] {
+                        assert!((400..500).contains(&status), "{method} {spelling}: {status}");
+                    }
+                }
+            }
+        }
+        assert!(target.accept().is_err(), "guest mode {guest_mode}: the host dialed the proxy");
+
+        let operator = rig.send("PUT", &path, OPERATOR_KEY, body.clone());
+        let dialed = async {
+            while target.accept().is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(RECV_TIMEOUT, async {
+            tokio::join!(operator, dialed);
+        })
+        .await
+        .expect("control: the operator's request reaches the check");
+    }
 }
 
 #[tokio::test]

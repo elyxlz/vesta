@@ -14,6 +14,9 @@ use vesta_tests::{docker_cmd, exec_in_container, find_vestad, unique_agent, uniq
 /// Budget for the boot reconcile to recreate the container: a snapshot of a whole agent image.
 const RECREATE_TIMEOUT: Duration = Duration::from_mins(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const RECOVERY_TIMEOUT: Duration = Duration::from_mins(1);
+/// Three passes of vestad's status poll, enough for it to act on what it sees.
+const STATUS_POLLS: Duration = Duration::from_secs(9);
 const GRANT_PATH: &str = "/mnt/granted";
 
 fn running_container_id(container: &str) -> Option<String> {
@@ -127,6 +130,24 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
     ] {
         assert_eq!(status_and_body(&client, &path, guest).0, expected, "{path}");
     }
+
+    let sidecar = network_mode(&container).trim_start_matches("container:").to_string();
+    let is_running = |id: &str| docker_cmd(&["inspect", "-f", "{{.State.Running}}", id]).expect("state") == "true";
+    // What a restart of the Docker daemon alone leaves behind: both down, and vestad still up.
+    docker_cmd(&["kill", &sidecar, &container]).expect("kill both");
+    let deadline = Instant::now() + RECOVERY_TIMEOUT;
+    while running_container_id(&container).is_none() {
+        assert!(Instant::now() < deadline, "vestad starts the agent again");
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    assert!(is_running(&sidecar));
+    assert!(!reaches_host_port(&container, host_port), "the filter is back before the agent");
+
+    client.stop_agent(&agent).expect("stop agent");
+    docker_cmd(&["kill", &sidecar]).expect("kill the sidecar");
+    std::thread::sleep(STATUS_POLLS);
+    assert_eq!((is_running(&container), is_running(&sidecar)), (false, false), "a stopped agent stays stopped");
+    client.start_agent(&agent).expect("start agent");
 
     let guest_id = running_container_id(&container).expect("agent runs");
     server.shutdown();
