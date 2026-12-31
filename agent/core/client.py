@@ -705,13 +705,14 @@ def build_client_options(config: cfg.VestaConfig, state: vm.State) -> ClaudeAgen
             raise FileNotFoundError(f"guest_mode.md not found in {config.core_prompts_dir}")
         system_prompt = f"{guest_prompt.strip()}\n\n{system_prompt}"
 
-    # Constitution: a user-authored charter set from vestad and bind-mounted read-only,
-    # so the agent cannot edit it. Prepend it ahead of MEMORY.md when non-empty.
+    # Constitution: a charter set from vestad and bind-mounted read-only, so the agent cannot
+    # edit it. In guest mode only the operator of the gateway can write it. Prepend it ahead of MEMORY.md when non-empty.
     constitution_path = get_constitution_path(config)
     if constitution_path.exists():
         constitution = constitution_path.read_text().strip()
         if constitution:
-            header = "# Constitution\n\nThe following was set by your user and is immutable. You cannot edit it.\n\n"
+            author = "the operator of this gateway" if config.guest_mode else "your user"
+            header = f"# Constitution\n\nThe following was set by {author} and is immutable. You cannot edit it.\n\n"
             system_prompt = f"{header}{constitution}\n\n{system_prompt}"
 
     # Personality voice: the shared rules + the active preset live in the personality skill

@@ -52,6 +52,7 @@ def test_prompt_sits_between_the_constitution_and_memory(guest_env, config, stat
     prompt = build_client_options(config, state).system_prompt
     assert isinstance(prompt, str)
     assert prompt.index("Always tell the truth.") < prompt.index(_GUEST_PROMPT) < prompt.index("my memory body")
+    assert "set by the operator of this gateway and is immutable" in prompt
 
 
 def test_prompt_is_absent_without_the_env_line(config, state):
