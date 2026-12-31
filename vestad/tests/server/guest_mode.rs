@@ -212,6 +212,15 @@ fn guest_mode_keeps_the_claude_credential_out_of_the_container() {
     assert!(in_container(&container).contains("held-by-gateway"));
     assert_out_of_the_container(&container, "first-fake-token");
 
+    // The report is truthful during the clean-up, and the clean-up ends by itself.
+    let on_host = format!("\n{agent}: the claude token is on the host\n");
+    let deadline = Instant::now() + RECREATE_TIMEOUT;
+    let cli = GuestModeCli::new(home.path());
+    while !cli.stdout_as(&user, "show").contains(&on_host) {
+        assert!(Instant::now() < deadline, "the token is not only on the host after {RECREATE_TIMEOUT:?}");
+        std::thread::sleep(POLL_INTERVAL);
+    }
+
     // A new sign-in, then a backup from before the mode: the host's credential wins.
     client.sign_in_claude(&agent, &claude_credentials("second-fake-token"), "opus").expect("sign in");
     client.restore_backup(&agent, &backup.id).expect("restore");
@@ -244,6 +253,11 @@ const TRACE_FILES: [&str; 5] = [
 ];
 const TUNNEL_CONFIG: &str = r#"{"tunnel_id":"t","tunnel_token":"t","hostname":"calm-otter.example.com"}"#;
 
+fn succeeded(action: &str, output: Output) -> String {
+    assert!(output.status.success(), "{action}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).expect("utf-8")
+}
+
 impl GuestModeCli {
     fn new(home: &Path) -> Self {
         let bin = tempfile::tempdir().expect("bin");
@@ -275,9 +289,12 @@ impl GuestModeCli {
 
     /// Stdout of a run that must succeed.
     fn stdout(&self, action: &str) -> String {
-        let output = self.run(action);
-        assert!(output.status.success(), "{action}: {}", String::from_utf8_lossy(&output.stderr));
-        String::from_utf8(output.stdout).expect("utf-8")
+        succeeded(action, self.run(action))
+    }
+
+    /// The same for a gateway that runs its agents as `user`.
+    fn stdout_as(&self, user: &str, action: &str) -> String {
+        succeeded(action, self.command(action).env("USER", user).output().expect("run vestad"))
     }
 
     fn config_dir(&self) -> PathBuf {
@@ -345,6 +362,17 @@ fn guest_mode_off_ends_the_guest_and_a_new_on_makes_another_link() {
     let link = cli.run("link");
     assert_eq!((link.status.success(), link.stdout.len()), (false, 0));
     assert_ne!(cli.stdout("on"), first);
+}
+
+#[test]
+fn the_report_names_each_agent_and_never_guesses_without_docker() {
+    let home = tempfile::tempdir().expect("home");
+    let cli = GuestModeCli::new(home.path());
+    std::fs::create_dir_all(cli.config_dir().join("agents")).expect("agents");
+    cli.write("agents/scout.env", "");
+    let no_docker = format!("unix://{}", home.path().join("no-docker.sock").display());
+    cli.write("settings.json", &serde_json::json!({"guest_mode": true, "docker_socket": no_docker}).to_string());
+    assert_eq!(cli.stdout("show"), "guest mode is on\nscout: unknown; docker or a file of the agent is unreadable\n");
 }
 
 #[test]

@@ -3,10 +3,13 @@
 //! container, image, or container log of an agent holds the credential.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+use bollard::Docker;
+
 use crate::agent_status::PublishedOperation;
-use crate::claude_residue;
+use crate::claude_residue::{self, TokenPlace};
 use crate::docker::{self, AgentOperation, ContainerStatus, Seal};
 use crate::state::{agent_write_guard, SharedState};
 
@@ -102,6 +105,25 @@ async fn wants_running(state: &SharedState, name: &str) -> bool {
     settings.agents.get(name).is_none_or(|agent| agent.user_desired == crate::settings::UserDesired::Running)
 }
 
+/// Where the credential of each agent is now. It changes nothing. With no Docker, the place is
+/// unknown.
+pub(crate) async fn token_places(docker: Option<&Docker>, agents_dir: &Path) -> Vec<(String, TokenPlace)> {
+    let mut places = Vec::new();
+    for name in claude_residue::agent_names(agents_dir) {
+        let in_container = match docker {
+            Some(docker) => docker::container_holds_credential(docker, &docker::container_name(&name)).await.ok(),
+            None => None,
+        };
+        let place = claude_residue::token_place(
+            in_container,
+            claude_residue::load(agents_dir, &name).ok().map(|residue| residue.is_some()),
+            crate::claude_credential::load(agents_dir, &name).ok().map(|held| held.is_some()),
+        );
+        places.push((name, place));
+    }
+    places
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,14 +147,23 @@ mod tests {
         async fn check(&self) {
             check(&self.state, AGENT, &mut HashMap::new()).await;
         }
+
+        async fn place(&self) -> TokenPlace {
+            let places = token_places(Some(&self.state.docker), &self.state.env_config.agents_dir).await;
+            assert_eq!(places.len(), 1);
+            assert_eq!(places[0].0, AGENT);
+            places[0].1
+        }
     }
 
     #[tokio::test]
     async fn an_agent_that_keeps_its_token_stops_and_starts_again_when_the_move_works() {
         let (rig, fake, cname) = guarded().await;
         fake.set_writable(false);
+        assert_eq!(rig.place().await, TokenPlace::Container);
         rig.check().await;
         assert!(!fake.is_running(&cname));
+        assert_eq!(rig.place().await, TokenPlace::Container);
         rig.check().await;
         assert!(!fake.is_running(&cname), "it stays stopped");
 
@@ -140,13 +171,14 @@ mod tests {
         rig.check().await;
         assert!(fake.is_running(&cname));
         // The fake daemon does not tell its free disk space, so no rebuild ran.
+        assert_eq!(rig.place().await, TokenPlace::OldImage);
         assert_eq!(fake.images(), ["old"]);
 
         // The container of a later rebuild.
         fake.add_image("new", None);
         fake.add_container(&cname, "id-2", "new", fake.file(&cname).as_deref());
         rig.check().await;
-        assert_eq!(fake.images(), ["new"]);
+        assert_eq!((rig.place().await, fake.images()), (TokenPlace::Host, vec!["new".to_string()]));
     }
 
     #[tokio::test]
@@ -160,6 +192,17 @@ mod tests {
         rig.state.settings.write().await.agents.insert(AGENT.to_string(), stopped);
         rig.check().await;
         assert!(!fake.is_running(&cname));
+        assert_eq!(rig.place().await, TokenPlace::OldImage);
+    }
+
+    #[tokio::test]
+    async fn a_container_that_cannot_be_checked_is_unknown_and_keeps_running() {
+        let (rig, fake, cname) = guarded().await;
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("address");
+        let no_docker = Docker::connect_with_http(&format!("http://{dead}"), 5, bollard::API_DEFAULT_VERSION).expect("client");
+        let places = token_places(Some(&no_docker), &rig.state.env_config.agents_dir).await;
+        assert_eq!(places, [(AGENT.to_string(), TokenPlace::Unknown)]);
+        assert!(fake.is_running(&cname));
     }
 
     #[test]

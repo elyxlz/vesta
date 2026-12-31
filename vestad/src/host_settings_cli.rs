@@ -154,14 +154,28 @@ pub fn run_docker_socket(action: HostSettingAction, agents_dir: &Path) -> Result
     Ok(format!("vestad talks to docker at {target}"))
 }
 
-/// The one stdout line of the command, if it has one: `on` before the first start has a link for
-/// nobody yet.
+/// Whether the mode is on, then a line for each agent that says where its Claude token is.
+fn guest_mode_report(is_on: bool, agents_dir: &Path) -> Result<String, String> {
+    if !is_on {
+        return Ok("guest mode is off".into());
+    }
+    let docker = crate::docker::connect()
+        .inspect_err(|e| eprintln!("{e}"))
+        .ok();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to start the runtime: {e}"))?;
+    let places = runtime.block_on(crate::claude_guard::token_places(docker.as_ref(), agents_dir));
+    let lines = places.iter().map(|(name, place)| format!("\n{name}: {place}"));
+    Ok(std::iter::once("guest mode is on".to_string()).chain(lines).collect())
+}
+
+/// The stdout of the command, if it has one: `on` before the first start has a link for nobody yet.
 pub fn run_guest_mode(action: GuestModeAction, config_dir: &Path) -> Result<Option<String>, String> {
     let is_on = guest_mode::enabled();
     match action {
-        GuestModeAction::Show => {
-            Ok(Some(format!("guest mode is {}", if is_on { "on" } else { "off" })))
-        }
+        GuestModeAction::Show => guest_mode_report(is_on, &config_dir.join("agents")).map(Some),
         GuestModeAction::On => {
             // On with no guest key is a run that never finished, so it does every step again.
             if !is_on || guest_mode::guest_key(config_dir).is_none() {

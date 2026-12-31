@@ -65,6 +65,39 @@ pub(crate) fn agent_names(agents_dir: &Path) -> BTreeSet<String> {
     names
 }
 
+/// Where the Claude credential of an agent is, the worst place first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenPlace {
+    Container,
+    Unknown,
+    OldImage,
+    Host,
+    Nowhere,
+}
+
+/// Each fact is `None` when it could not be read.
+pub(crate) fn token_place(in_container: Option<bool>, residue: Option<bool>, on_host: Option<bool>) -> TokenPlace {
+    match (in_container, residue, on_host) {
+        (Some(true), ..) => TokenPlace::Container,
+        (Some(false), Some(true), _) => TokenPlace::OldImage,
+        (Some(false), Some(false), Some(true)) => TokenPlace::Host,
+        (Some(false), Some(false), Some(false)) => TokenPlace::Nowhere,
+        _ => TokenPlace::Unknown,
+    }
+}
+
+impl std::fmt::Display for TokenPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Container => "the claude token is still in the container",
+            Self::Unknown => "unknown; docker or a file of the agent is unreadable",
+            Self::OldImage => "the claude token is still in an old image or container log",
+            Self::Host => "the claude token is on the host",
+            Self::Nowhere => "no claude token",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +127,23 @@ mod tests {
         add(dir.path(), "gone", "c", images(&["a"])).expect("add");
         assert_eq!(agent_names(dir.path()).into_iter().collect::<Vec<_>>(), ["gone", "scout"]);
         assert!(agent_names(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn the_place_is_the_worst_one_and_never_guessed() {
+        let (yes, no) = (Some(true), Some(false));
+        for (in_container, residue, on_host, place) in [
+            (yes, yes, yes, TokenPlace::Container),
+            (yes, None, None, TokenPlace::Container),
+            (no, yes, yes, TokenPlace::OldImage),
+            (no, yes, None, TokenPlace::OldImage),
+            (no, no, yes, TokenPlace::Host),
+            (no, no, no, TokenPlace::Nowhere),
+            (None, yes, yes, TokenPlace::Unknown),
+            (no, None, yes, TokenPlace::Unknown),
+            (no, no, None, TokenPlace::Unknown),
+        ] {
+            assert_eq!(token_place(in_container, residue, on_host), place);
+        }
     }
 }
