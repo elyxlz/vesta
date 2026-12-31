@@ -35,6 +35,18 @@ pub(crate) struct GatewayInfo {
     /// watermark above, clients derive "anything unseen?" without fetching the feed.
     #[serde(default)]
     pub last_user_notification_at: Option<u64>,
+    /// Who this connection acts as. Defaulted so a tree written by an older gateway still parses.
+    #[serde(default)]
+    pub access: GatewayAccess,
+}
+
+/// The role of a `/sync` connection: the operator manages the gateway, a guest uses its agents.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GatewayAccess {
+    #[default]
+    Operator,
+    Guest,
 }
 
 /// The kinds of gateway operation there are. An enum rather than a bare string so a third kind
@@ -289,6 +301,7 @@ pub(crate) fn protocol_fixtures() -> serde_json::Value {
         }),
         user_notifications_seen_at: 1_700_000_000,
         last_user_notification_at: Some(1_700_000_400),
+        access: GatewayAccess::Operator,
     };
     let mut services = BTreeMap::new();
     services.insert("dashboard".to_string(), ServiceInfo { port: 8080, rev: 3, public: false });
@@ -374,6 +387,7 @@ mod tests {
             operation: None,
             user_notifications_seen_at: 0,
             last_user_notification_at: None,
+            access: GatewayAccess::Operator,
         }
     }
 
@@ -451,6 +465,21 @@ mod tests {
         object.remove("operation");
         let parsed: GatewayInfo = serde_json::from_value(older).expect("parse a gateway without the field");
         assert_eq!(parsed.operation, None);
+    }
+
+    #[test]
+    fn gateway_access_names_each_role_and_defaults_to_operator() {
+        let value = serde_json::to_value(sample_gateway()).expect("serialize");
+        assert_eq!(value["access"], serde_json::json!("operator"));
+
+        let guest = GatewayInfo { access: GatewayAccess::Guest, ..sample_gateway() };
+        let guest_value = serde_json::to_value(guest).expect("serialize");
+        assert_eq!(guest_value["access"], serde_json::json!("guest"));
+
+        let mut older = value;
+        older.as_object_mut().expect("gateway object").remove("access");
+        let parsed: GatewayInfo = serde_json::from_value(older).expect("parse a gateway without the field");
+        assert_eq!(parsed.access, GatewayAccess::Operator);
     }
 
     #[test]

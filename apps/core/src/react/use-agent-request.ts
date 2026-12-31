@@ -6,7 +6,7 @@ import {
   type AgentRequestState,
   type AgentVisualSource,
 } from "../agent-request/agent-request";
-import type { AgentActivityState } from "../protocol/tree";
+import type { AgentActivityState, GatewayAccess } from "../protocol/tree";
 import type { Controller } from "../controller/controller";
 import type { OrbVisualState } from "../agent-status/agent-status";
 
@@ -46,12 +46,14 @@ export function useAgentVisualStatus(
   controller: Controller | null,
   agent: (AgentVisualSource & { name: string }) | null,
   activityState: AgentActivityState,
+  access?: GatewayAccess,
 ): AgentVisualStatusView {
   const state = useAgentRequest(controller, agent?.name ?? null);
   const { label, orbState } = agentVisualStatus(
     agent,
     state.request,
     activityState,
+    access,
   );
   return { label, orbState, request: state.request, error: state.error };
 }

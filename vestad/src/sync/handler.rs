@@ -20,7 +20,7 @@ use crate::user_context::UserPresence;
 use super::hub::UserNotification;
 use super::presence::PRESENCE_NOTIFY_DELAY;
 use super::protocol::{
-    AgentInfo, AgentNode, ClientFrame, Frame, GatewayInfo, GatewayLan, GatewayScope,
+    AgentInfo, AgentNode, ClientFrame, Frame, GatewayAccess, GatewayInfo, GatewayLan, GatewayScope,
     NotificationsBranch, RateLimitedInfo, ServiceInfo, Tree,
 };
 use super::MIN_SUPPORTED_CLIENT_VERSION;
@@ -566,6 +566,7 @@ async fn build_gateway_info(state: &SharedState) -> GatewayInfo {
         operation,
         user_notifications_seen_at,
         last_user_notification_at,
+        access: GatewayAccess::Operator,
     }
 }
 

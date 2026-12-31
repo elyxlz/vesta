@@ -2,6 +2,7 @@ import type {
   AgentActivityState,
   AgentOperation,
   AgentStatus,
+  GatewayInfo,
   RateLimitedInfo,
 } from "../protocol/tree";
 
@@ -145,6 +146,26 @@ export function agentStatusLabel(
     case "not_found":
       return "unavailable";
   }
+}
+
+export function isGuestGateway(gateway: GatewayInfo | null): boolean {
+  return gateway?.access === "guest";
+}
+
+// What a guest reads in the chat while the agent cannot take messages, or null when it can or when
+// the status already says enough. A guest cannot sign the agent in, so the words name no such step.
+export function guestChatLine(
+  agent: string,
+  status: AgentStatus,
+  rateLimited: RateLimitedInfo | null,
+): string | null {
+  if (agentNeedsUser(status)) {
+    return `${agent} cannot answer right now. Contact the person who gave you your link.`;
+  }
+  if (status !== "alive" || rateLimited === null) return null;
+  return rateLimited.resetsAt !== null
+    ? `${agent} is paused, back ${formatResetTime(rateLimited.resetsAt)}.`
+    : `${agent} is paused.`;
 }
 
 export function agentOperationLabel(operation: AgentOperation): string {
