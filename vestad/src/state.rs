@@ -34,6 +34,9 @@ pub(crate) struct RefreshFamily {
     /// registration and slid forward on every successful rotation, so an active
     /// client never expires and an idle one re-auths after the TTL.
     pub(crate) exp: u64,
+    /// Whether the guest key started it.
+    #[serde(default)]
+    pub(crate) guest: bool,
 }
 
 /// Drop expired families (lazy GC on every access; n = active logins, tiny).

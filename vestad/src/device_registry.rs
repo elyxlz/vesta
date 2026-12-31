@@ -21,6 +21,9 @@ use crate::types::{ClientKind, MobilePlatform};
 
 type InstallationId = String;
 
+/// The most devices the gateway remembers; past it, the one unseen for longest goes.
+const DEVICES_MAX: usize = 1000;
+
 const STORE_FILE: &str = "devices.json";
 const LEGACY_PUSH_FILE: &str = "mobile-devices.json";
 
@@ -227,6 +230,7 @@ impl DeviceRegistry {
             record.descriptor = descriptor;
         }
         record.last_seen = now;
+        Self::drop_excess(&mut state, id);
         self.republish(&state);
         self.dirty.notify_one();
         first_sighting
@@ -299,6 +303,7 @@ impl DeviceRegistry {
             record.last_seen = push.registered_at;
         }
         record.push = Some(push);
+        Self::drop_excess(&mut state, id);
         self.republish(&state);
         self.dirty.notify_one();
     }
@@ -343,6 +348,20 @@ impl DeviceRegistry {
             .filter_map(|record| record.push.clone())
             .filter(|push| push.event_types.iter().any(|subscribed| subscribed == event_type))
             .collect()
+    }
+
+    /// Make room for `added`: a device with no open connection goes before a connected one.
+    fn drop_excess(state: &mut RegistryState, added: &str) {
+        while state.devices.len() > DEVICES_MAX {
+            let oldest = state
+                .devices
+                .iter()
+                .filter(|(id, _)| id.as_str() != added)
+                .min_by_key(|(id, record)| (state.live_counts.contains_key(*id), record.last_seen))
+                .map(|(id, _)| id.clone());
+            let Some(oldest) = oldest else { return };
+            state.devices.remove(&oldest);
+        }
     }
 
     fn drop_push(state: &mut RegistryState, id: &str) {
@@ -612,6 +631,22 @@ mod tests {
         let region_only = DevicePlace { city: None, region: Some("Kanto".into()), country: Some("Japan".into()) };
         assert_eq!(region_only.macro_label().as_deref(), Some("Kanto, Japan"));
         assert_eq!(DevicePlace::default().macro_label(), None);
+    }
+
+    #[test]
+    fn a_full_registry_forgets_the_device_unseen_for_longest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = DeviceRegistry::load(dir.path());
+        let connect = |id: &str, now| registry.mark_connected(id, ClientKind::Web, None, now);
+        connect("open", 0);
+        for index in 1..=DEVICES_MAX as u64 {
+            connect(&format!("d{index}"), index);
+            registry.mark_disconnected(&format!("d{index}"), index);
+        }
+        let ids: Vec<String> = registry.snapshot().into_iter().map(|device| device.id).collect();
+        assert_eq!(ids.len(), DEVICES_MAX);
+        assert!(ids.contains(&"open".to_string()) && ids.contains(&"d2".to_string()));
+        assert!(!ids.contains(&"d1".to_string()));
     }
 
     #[test]

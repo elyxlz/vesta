@@ -353,6 +353,9 @@ pub(crate) fn verify_token(token: &str, api_key: &str) -> bool {
 
 // --- Session endpoints ---
 
+/// The most logins one role keeps; each app install holds one.
+const SESSIONS_PER_ROLE_MAX: usize = 1000;
+
 #[derive(Deserialize)]
 pub struct SessionRequest {
     api_key: String,
@@ -377,8 +380,17 @@ fn rand_id() -> String {
 
 /// Start a new family; returns `(jti, fam)` to mint the first refresh token with.
 /// Pure (no I/O/lock) so it's unit-testable; the async wrapper locks + persists.
-fn register_family(map: &mut HashMap<String, RefreshFamily>, now: u64) -> (String, String) {
+///
+/// Past the limit the role's least recently used family goes, so no guest can end a session of the
+/// operator.
+fn register_family(map: &mut HashMap<String, RefreshFamily>, now: u64, role: Role) -> (String, String) {
     prune_expired(map, now);
+    let guest = role == Role::Guest;
+    let same_role = map.iter().filter(|(_, family)| family.guest == guest);
+    if same_role.clone().count() >= SESSIONS_PER_ROLE_MAX {
+        let oldest = same_role.min_by_key(|(_, family)| family.exp).map(|(id, _)| id.clone());
+        oldest.and_then(|id| map.remove(&id));
+    }
     let (jti, fam) = (rand_id(), rand_id());
     map.insert(
         fam.clone(),
@@ -386,6 +398,7 @@ fn register_family(map: &mut HashMap<String, RefreshFamily>, now: u64) -> (Strin
             live: jti.clone(),
             prev: None,
             exp: now + jwt::REFRESH_TOKEN_TTL,
+            guest,
         },
     );
     (jti, fam)
@@ -426,10 +439,10 @@ fn rotate(
 }
 
 /// Lock + register a new family, then persist. Returns `(jti, fam)`.
-async fn register_refresh_family(state: &SharedState) -> (String, String) {
+async fn register_refresh_family(state: &SharedState, role: Role) -> (String, String) {
     let now = crate::time_utils::now_epoch_secs();
     let mut map = state.refresh_live.lock().await;
-    let res = register_family(&mut map, now);
+    let res = register_family(&mut map, now, role);
     persist_refresh_live(&state.env_config.config_dir, &map).await;
     res
 }
@@ -541,7 +554,7 @@ pub async fn create_session_handler(
     check_session_origin(&state, role, &headers, &uri)?;
 
     tracing::info!("client connected (new session)");
-    let (jti, fam) = register_refresh_family(&state).await;
+    let (jti, fam) = register_refresh_family(&state, role).await;
     Ok(Json(session_response(key, &jti, &fam)))
 }
 
@@ -561,7 +574,7 @@ pub async fn exchange_session_handler(
     };
     check_session_origin(&state, credential.role, &headers, &uri)?;
     tracing::info!("issued a rotating refresh token (hosted exchange)");
-    let (jti, fam) = register_refresh_family(&state).await;
+    let (jti, fam) = register_refresh_family(&state, credential.role).await;
     Ok(Json(session_response(credential.key, &jti, &fam)))
 }
 
@@ -651,9 +664,22 @@ mod refresh_rotation_tests {
     }
 
     #[test]
+    fn a_role_at_its_limit_loses_its_oldest_login_and_never_one_of_the_other() {
+        let mut map = HashMap::new();
+        let (_, operator) = register_family(&mut map, NOW, Role::Operator);
+        let (_, first) = register_family(&mut map, NOW + 1, Role::Guest);
+        let (_, second) = register_family(&mut map, NOW + 2, Role::Guest);
+        for _ in 0..SESSIONS_PER_ROLE_MAX - 1 {
+            register_family(&mut map, NOW + 3, Role::Guest);
+        }
+        assert_eq!(map.len(), SESSIONS_PER_ROLE_MAX + 1);
+        assert!(map.contains_key(&operator) && map.contains_key(&second) && !map.contains_key(&first));
+    }
+
+    #[test]
     fn happy_path_chains_indefinitely() {
         let mut map = HashMap::new();
-        let (mut jti, fam) = register_family(&mut map, NOW);
+        let (mut jti, fam) = register_family(&mut map, NOW, Role::Operator);
         for _ in 0..5 {
             let (next, f) =
                 rotate(&mut map, &refresh_claims(&jti, &fam), NOW).expect("live rotates");
@@ -668,7 +694,7 @@ mod refresh_rotation_tests {
     #[test]
     fn retry_of_the_prev_token_is_idempotent_grace() {
         let mut map = HashMap::new();
-        let (jti0, fam) = register_family(&mut map, NOW);
+        let (jti0, fam) = register_family(&mut map, NOW, Role::Operator);
         let (jti1, _) = rotate(&mut map, &refresh_claims(&jti0, &fam), NOW).expect("0->1");
         // A retry presenting the just-superseded jti0 returns the CURRENT live (jti1)
         // WITHOUT advancing or revoking — a dropped-response retry isn't a logout.
@@ -682,7 +708,7 @@ mod refresh_rotation_tests {
     #[test]
     fn reuse_of_a_two_step_old_token_revokes_the_family() {
         let mut map = HashMap::new();
-        let (jti0, fam) = register_family(&mut map, NOW);
+        let (jti0, fam) = register_family(&mut map, NOW, Role::Operator);
         let (jti1, _) = rotate(&mut map, &refresh_claims(&jti0, &fam), NOW).expect("0->1");
         let (jti2, _) = rotate(&mut map, &refresh_claims(&jti1, &fam), NOW).expect("1->2");
         // jti0 is now two steps back (neither live=jti2 nor prev=jti1) → reuse → revoke.
@@ -715,7 +741,7 @@ mod refresh_rotation_tests {
     #[test]
     fn rotation_slides_the_family_expiry() {
         let mut map = HashMap::new();
-        let (jti0, fam) = register_family(&mut map, NOW);
+        let (jti0, fam) = register_family(&mut map, NOW, Role::Operator);
         // Rotate just before the original expiry...
         let almost_expired = NOW + jwt::REFRESH_TOKEN_TTL - 1;
         let (jti1, _) =
@@ -729,7 +755,7 @@ mod refresh_rotation_tests {
     #[test]
     fn retry_grace_slides_the_family_expiry() {
         let mut map = HashMap::new();
-        let (jti0, fam) = register_family(&mut map, NOW);
+        let (jti0, fam) = register_family(&mut map, NOW, Role::Operator);
         let _ = rotate(&mut map, &refresh_claims(&jti0, &fam), NOW).expect("0->1");
         // A grace retry of jti0 just before expiry re-mints the live token, whose
         // own exp is now + TTL — the family must slide to outlive it.
@@ -743,7 +769,7 @@ mod refresh_rotation_tests {
     #[test]
     fn expired_family_is_pruned_and_rejected() {
         let mut map = HashMap::new();
-        let (jti, fam) = register_family(&mut map, NOW);
+        let (jti, fam) = register_family(&mut map, NOW, Role::Operator);
         let later = NOW + jwt::REFRESH_TOKEN_TTL + 1; // past the family exp
         assert!(rotate(&mut map, &refresh_claims(&jti, &fam), later).is_none());
         assert!(map.is_empty()); // pruned
@@ -752,8 +778,8 @@ mod refresh_rotation_tests {
     #[test]
     fn two_families_are_independent() {
         let mut map = HashMap::new();
-        let (a0, fam_a) = register_family(&mut map, NOW);
-        let (b0, fam_b) = register_family(&mut map, NOW);
+        let (a0, fam_a) = register_family(&mut map, NOW, Role::Operator);
+        let (b0, fam_b) = register_family(&mut map, NOW, Role::Operator);
         let (a1, _) = rotate(&mut map, &refresh_claims(&a0, &fam_a), NOW).unwrap();
         let _ = rotate(&mut map, &refresh_claims(&a1, &fam_a), NOW).unwrap();
         // Reuse a two-steps-old A token → revokes family A only.
