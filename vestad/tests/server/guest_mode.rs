@@ -204,7 +204,7 @@ fn guest_mode_keeps_the_claude_credential_out_of_the_container() {
     assert!(in_container(&container).contains("first-fake-token"));
     assert_eq!(held(&agent), None);
     let name_account = concat!(
-        "echo '{\"oauthAccount\":{\"emailAddress\":\"someone@example.com\"},\"mcpServers\":{\"notes\":{\"command\":\"true\"}}}' > /root/.claude.json",
+        "echo '{\"oauthAccount\":{\"emailAddress\":\"fake-claude-account@example.com\"},\"mcpServers\":{\"notes\":{\"command\":\"true\"}}}' > /root/.claude.json",
         " && mkdir -p /root/.claude/backups && cp /root/.claude.json /root/.claude/backups/.claude.json.backup.1",
     );
     exec_in_container(&container, name_account).expect("what the CLI writes at a sign-in");
@@ -223,7 +223,7 @@ fn guest_mode_keeps_the_claude_credential_out_of_the_container() {
     assert_eq!(mode & 0o777, 0o600);
     assert!(in_container(&container).contains("held-by-gateway"));
     assert_out_of_the_container(&container, "first-fake-token");
-    assert_out_of_the_container(&container, "someone@example.com");
+    assert_out_of_the_container(&container, "fake-claude-account@example.com");
     exec_in_container(&container, "grep -q '\"notes\"' /root/.claude.json").expect("the agent's own setting stays");
 
     // The relay answers through the one port that the agent's filter leaves open.
@@ -248,7 +248,7 @@ fn guest_mode_keeps_the_claude_credential_out_of_the_container() {
     assert!(in_container(&container).contains("held-by-gateway"));
     assert_out_of_the_container(&container, "first-fake-token");
     assert_out_of_the_container(&container, "second-fake-token");
-    assert_out_of_the_container(&container, "someone@example.com");
+    assert_out_of_the_container(&container, "fake-claude-account@example.com");
 
     let renamed = client.rename_agent(&agent, &unique_agent("moved")).expect("rename");
     assert_eq!(held(&agent), None);
