@@ -122,3 +122,10 @@ If `ageGate` is true and you are logged in but haven't opted into NSFW content, 
 - **Old Reddit (`old.reddit.com`) is a separate DOM** — no `shreddit-*` elements, no `faceplate-*`. If your login session was established on new Reddit, `old.reddit.com` will still honor the cookie.
 - **For NSFW or quarantined subs**, the browser path requires your account to have opted in. The JSON API requires OAuth with appropriate scope.
 - **`[slot="text-body"] .md .md`** — Reddit occasionally double-wraps; the selector `[slot="text-body"] .md` is the outer one and is what you want. Using `[slot="text-body"]` alone works too, but may include meta text.
+
+## Searching Reddit (finding threads about a topic)
+
+- A plain HTTP fetch of `reddit.com/search.json` can come back as a non-JSON block page from a container IP, and web-search tools may refuse the reddit.com domain outright, so neither is a reliable way to find threads.
+- `old.reddit.com/search?q=...` can render zero `.search-result-link` rows in a headless session even when matches exist.
+- The new-UI search page renders reliably in a browser session: `https://www.reddit.com/search/?q=<terms>` for posts and `&type=comments` for comment hits (often where product opinions live). Read `document.body.innerText`; each hit shows subreddit, title or comment text, and votes/comments.
+- Brand names that collide with common words (a product called "Snugs" vs the verb "snugs") bury real hits: add the product category to the query (`snugs custom earplugs sleep`) and check the comments tab.
