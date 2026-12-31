@@ -2083,6 +2083,25 @@ async fn resume_interrupted_rebuilds(
     unresumed
 }
 
+fn outdated_snapshots_path(agents_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    agents_dir.join(format!("{name}.snapshots-outdated-until"))
+}
+
+/// Record that no rebuild snapshot taken until now is the agent's present state. A restore calls it
+/// before it removes the container, since the agent's last snapshot can be weeks old.
+pub(crate) fn outdate_snapshots(agents_dir: &std::path::Path, name: &str) -> Result<(), DockerError> {
+    let now = crate::time_utils::now_epoch_secs().to_string();
+    crate::claude_credential::write_host_file(&outdated_snapshots_path(agents_dir, name), &now)
+        .map_err(|e| DockerError::Failed(e.to_string()))
+}
+
+fn snapshots_outdated_until(agents_dir: &std::path::Path, name: &str) -> Result<u64, DockerError> {
+    let stored = crate::claude_credential::read_host_file(&outdated_snapshots_path(agents_dir, name))
+        .map_err(|e| DockerError::Failed(e.to_string()))?;
+    let Some(stored) = stored else { return Ok(0) };
+    stored.parse().map_err(|_| DockerError::Failed("the time of its last restore is unreadable; restore a backup".into()))
+}
+
 /// Make the container again of an agent whose rebuild removed the old one and then failed.
 pub(crate) async fn resume_rebuild(
     docker: &Docker,
@@ -2090,7 +2109,9 @@ pub(crate) async fn resume_rebuild(
     name: &str,
     user_mounts: &[crate::mounts::HostMount],
 ) -> Result<(), DockerError> {
-    let snapshots = rebuild_snapshots_by_agent(docker).await.remove(name).unwrap_or_default();
+    let mut snapshots = rebuild_snapshots_by_agent(docker).await.remove(name).unwrap_or_default();
+    let outdated_until = snapshots_outdated_until(&env_config.agents_dir, name)?;
+    snapshots.retain(|(taken_at, _)| *taken_at > outdated_until);
     let Some((_, newest)) = snapshots.last() else {
         return Err(DockerError::Failed("it has no container, and no image of its own to make one from; restore a backup".into()));
     };
@@ -4149,19 +4170,30 @@ pub async fn destroy_agent(
 ) -> Result<(), DockerError> {
     validate_name(name)?;
     let cname = container_name(name);
-    if guard_alive(container_status(docker, &cname).await, name)? == ContainerStatus::Running {
-        handoff_shutdown_reason(docker, name, &cname, &crate::lifecycle::DESTROY).await;
-        stop_container_with_timeout(docker, &cname, CONTAINER_STOP_TIMEOUT_SECS)
-            .await
-            .ok();
+    if find_container(docker, name).await?.is_some() {
+        if guard_alive(container_status(docker, &cname).await, name)? == ContainerStatus::Running {
+            handoff_shutdown_reason(docker, name, &cname, &crate::lifecycle::DESTROY).await;
+            stop_container_with_timeout(docker, &cname, CONTAINER_STOP_TIMEOUT_SECS)
+                .await
+                .ok();
+        }
+        remove_container_force(docker, &cname).await?;
+    } else if env_file_names(agents_dir).iter().any(|known| known == name) {
+        // A rebuild or a restore that failed halfway left the agent without a container.
+        let snapshots = rebuild_snapshots_by_agent(docker).await.remove(name).unwrap_or_default();
+        remove_snapshots(docker, snapshots.iter().map(|(_, tag)| tag.as_str())).await;
+    } else {
+        return Err(DockerError::NotFound(format!("agent '{name}' not found")));
     }
-    remove_container_force(docker, &cname).await?;
     remove_sidecar(docker, agents_dir, name).await;
     crate::egress::delete_proxy(agents_dir, name);
     if let Err(e) = crate::claude_credential::store(agents_dir, name, &crate::claude_credential::Held::Nothing) {
         tracing::error!(agent = %name, error = %e, "failed to delete the claude credential");
     }
     remove_agent_network(docker, name).await;
+    if let Err(e) = crate::claude_credential::remove_host_file(&outdated_snapshots_path(agents_dir, name)) {
+        tracing::warn!(agent = %name, error = %e, "a record of the agent stays");
+    }
     delete_agent_env_file(agents_dir, name);
     delete_constitution_file(agents_dir, name);
     Ok(())

@@ -295,12 +295,13 @@ fn import_from_file(
         ))
         .map_err(|e| format!("import failed: {e}"))?;
 
-    let mut settings = settings::load_settings();
-    let entry = settings.agents.entry(outcome.name.clone()).or_default();
-    if let Some(manifest) = &outcome.manifest {
-        entry.user_desired = manifest.user_desired;
+    let wish = outcome.manifest.as_ref().map_or_default(|manifest| manifest.user_desired);
+    // A running gateway owns the settings, and its next save drops what another process wrote.
+    if !provision::tell_gateway_wish(config, &outcome.name, wish)? {
+        let mut settings = settings::load_settings();
+        settings.agents.entry(outcome.name.clone()).or_default().user_desired = wish;
+        settings::save_settings(&settings);
     }
-    settings::save_settings(&settings);
     Ok(Some(outcome))
 }
 

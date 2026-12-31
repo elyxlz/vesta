@@ -18,6 +18,7 @@ struct Container {
     id: String,
     image: String,
     running: bool,
+    created: Option<String>,
     file: Option<String>,
     /// The CLI's own file, which can name an account.
     account: Option<String>,
@@ -65,7 +66,7 @@ impl FakeDocker {
     /// A container that does not run, in the place of one with the same name.
     pub(crate) fn add_container(&self, name: &str, id: &str, image: &str, file: Option<&str>) {
         let container =
-            Container { id: id.into(), image: image.into(), running: false, file: file.map(str::to_string), account: None, config: None };
+            Container { id: id.into(), image: image.into(), running: false, created: None, file: file.map(str::to_string), account: None, config: None };
         self.machine().containers.insert(name.into(), container);
     }
 
@@ -83,6 +84,11 @@ impl FakeDocker {
 
     pub(crate) fn set_running(&self, name: &str, running: bool) {
         self.machine().containers.get_mut(name).expect("a container").running = running;
+    }
+
+    pub(crate) fn set_created_now(&self, name: &str) {
+        let now = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).expect("a time");
+        self.machine().containers.get_mut(name).expect("a container").created = Some(now);
     }
 
     pub(crate) fn is_running(&self, name: &str) -> bool {
@@ -150,7 +156,7 @@ impl FakeDocker {
                 let Some(file) = machine.images.get(&image).cloned() else {
                     return refused(StatusCode::NOT_FOUND, "no such image");
                 };
-                machine.containers.insert(name.into(), Container { id: name.into(), image, running: false, file, account: None, config: None });
+                machine.containers.insert(name.into(), Container { id: name.into(), image, running: false, created: None, file, account: None, config: None });
                 (StatusCode::CREATED, Json(json!({"Id": name, "Warnings": []}))).into_response()
             }
             (&Method::DELETE, ["images", image]) => {
@@ -178,6 +184,7 @@ impl FakeDocker {
                     ["json"] => Json(json!({
                         "Id": container.id,
                         "Image": container.image,
+                        "Created": container.created,
                         "State": {"Status": if container.running { "running" } else { "exited" }, "Running": container.running},
                     }))
                     .into_response(),

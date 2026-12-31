@@ -122,7 +122,8 @@ async fn converge(state: &SharedState, name: &str, before: Option<&str>, last_re
     let user_mounts = state.settings.read().await.agent_mounts(name);
     let wanted = wants_running(state, name).await;
     let found = match docker::find_container(docker, name).await.map_err(|err| err.to_string())? {
-        Some(found) if found.in_the_making => return Ok(()),
+        // One with a reason is the boot's own: it was made, and its start failed.
+        Some(found) if found.in_the_making && before.is_none() => return Ok(()),
         Some(found) => Some(found),
         // No env file: a deleted agent, of which only an old image can be left.
         None if !docker::env_file_names(agents_dir).iter().any(|known| known == name) => None,
@@ -209,13 +210,11 @@ async fn rebuild_if_due(
     rebuilt.map_err(|err| Some(format!("its rebuild failed: {err}")))
 }
 
-/// An import runs in another process and writes the wish of its agent to the file alone.
 async fn wants_running(state: &SharedState, name: &str) -> bool {
-    let known = state.settings.read().await.agents.get(name).map(|agent| agent.user_desired);
-    known.unwrap_or_else(|| stored_wish(crate::settings::read_settings().as_ref(), name)) == UserDesired::Running
+    stored_wish(Some(&*state.settings.read().await), name) == UserDesired::Running
 }
 
-/// Whether the user wants an agent to run, from the settings file.
+/// Whether the user wants an agent to run. One that no setting names runs.
 pub(crate) fn stored_wish(settings: Option<&Settings>, name: &str) -> UserDesired {
     settings.and_then(|settings| settings.agents.get(name)).map_or(UserDesired::Running, |agent| agent.user_desired)
 }
@@ -332,6 +331,49 @@ mod tests {
         fake.refuse_starts(false);
         rig.check_again(&mut unfinished).await;
         assert!(fake.is_running(&cname));
+    }
+
+    #[tokio::test]
+    async fn a_new_container_whose_first_start_failed_is_not_forgotten() {
+        let (rig, fake, cname) = guarded().await;
+        fake.set_running(&cname, false);
+        fake.set_created_now(&cname);
+        rig.check().await;
+        assert!(!fake.is_running(&cname), "what makes it starts it");
+        rig.check_again(&mut Unfinished::from([(AGENT.to_string(), "the start failed".to_string())])).await;
+        assert!(fake.is_running(&cname));
+    }
+
+    #[tokio::test]
+    async fn an_image_from_before_a_restore_never_comes_back() {
+        let fake = FakeDocker::default();
+        let cname = docker::container_name(AGENT);
+        fake.add_image(&format!("vesta-rebuild-{}:{AGENT}_1785000000", crate::paths::current_user()), None);
+        let client = fake.client().await;
+        let rig = rig_with(false, |state| state.docker = client).await;
+        docker::outdate_snapshots(&rig.state.env_config.agents_dir, AGENT).expect("a restore begins");
+        let mut unfinished = Unfinished::from([(AGENT.to_string(), "the restore failed".to_string())]);
+        rig.check_again(&mut unfinished).await;
+        assert!(unfinished[AGENT].contains("restore a backup"), "{unfinished:?}");
+
+        let later = crate::time_utils::now_epoch_secs() + 10;
+        fake.add_image(&format!("vesta-rebuild-{}:{AGENT}_{later}", crate::paths::current_user()), None);
+        rig.check_again(&mut unfinished).await;
+        assert!(fake.is_running(&cname), "a rebuild after the restore is finished as before");
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_no_container_can_be_deleted() {
+        let fake = FakeDocker::default();
+        fake.add_image(&format!("vesta-rebuild-{}:{AGENT}_1785000000", crate::paths::current_user()), None);
+        let client = fake.client().await;
+        let rig = rig_with(true, |state| state.docker = client).await;
+        let agents_dir = &rig.state.env_config.agents_dir;
+        docker::outdate_snapshots(agents_dir, AGENT).expect("a restore begins");
+        docker::destroy_agent(&rig.state.docker, AGENT, agents_dir).await.expect("delete");
+        assert_eq!((fake.images().len(), std::fs::read_dir(agents_dir).expect("dir").count()), (0, 0));
+        let again = docker::destroy_agent(&rig.state.docker, AGENT, agents_dir).await;
+        assert!(matches!(again, Err(docker::DockerError::NotFound(_))));
     }
 
     #[tokio::test]

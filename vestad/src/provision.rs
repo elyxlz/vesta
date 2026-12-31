@@ -2,6 +2,7 @@
 //! signed-in agent, printing the connect link. The config is parsed and validated into a `Plan`
 //! before anything changes.
 
+use crate::settings::UserDesired;
 use serde::Deserialize;
 
 const CLAUDE_DEFAULT_MODEL: &str = "opus-latest";
@@ -455,6 +456,23 @@ fn gateway_answers(config: &std::path::Path, timeout_secs: u64) -> Result<bool, 
     )))
 }
 
+/// Give the running gateway the wish of an agent that this process imported. Returns whether a
+/// gateway runs. It takes an agent it has no wish for as one that runs.
+pub fn tell_gateway_wish(config: &std::path::Path, name: &str, wish: UserDesired) -> Result<bool, String> {
+    if !gateway_answers(config, GATEWAY_PROBE_TIMEOUT_SECS)? {
+        return Ok(false);
+    }
+    if wish == UserDesired::Stopped {
+        let failed = |e: String| format!("'{name}' is imported, but the gateway does not know that it stays stopped: {e}");
+        let api_key = crate::read_api_key(config).ok_or_else(|| failed("no api key".into()))?;
+        let port = crate::read_port_file(config).and_then(|port| port.checked_add(1)).ok_or_else(|| failed("no port".into()))?;
+        HttpGatewayApi::new(format!("http://127.0.0.1:{port}"), api_key)?
+            .expect_success(reqwest::Method::POST, &format!("/agents/{name}/stop"), None, REQUEST_TIMEOUT_SECS)
+            .map_err(failed)?;
+    }
+    Ok(true)
+}
+
 /// Settle the tunnel and start the gateway service, unless a gateway already answers (then its
 /// tunnel is left as it is). Then create the agent and return the connect link.
 pub fn run(config_path: &std::path::Path) -> Result<String, String> {
@@ -508,6 +526,31 @@ mod tests {
     use super::*;
 
     const PRIVATE: u32 = 0o600;
+
+    #[test]
+    fn a_running_gateway_hears_that_an_imported_agent_stays_stopped() {
+        use std::io::{Read, Write};
+        let config = tempfile::tempdir().expect("tempdir");
+        assert_eq!(tell_gateway_wish(config.path(), "scout", UserDesired::Stopped), Ok(false));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        std::fs::write(config.path().join("port"), (port - 1).to_string()).expect("port");
+        std::fs::write(config.path().join("api-key"), "key").expect("key");
+        let gateway = std::thread::spawn(move || {
+            let mut first_lines = Vec::new();
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.expect("a request");
+                let mut bytes = [0; 4096];
+                let read = stream.read(&mut bytes).expect("read");
+                first_lines.push(String::from_utf8_lossy(&bytes[..read]).lines().next().expect("a line").to_string());
+                stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").expect("answer");
+            }
+            first_lines
+        });
+        assert_eq!(tell_gateway_wish(config.path(), "scout", UserDesired::Stopped), Ok(true));
+        assert_eq!(gateway.join().expect("the gateway"), ["GET /health HTTP/1.1", "POST /agents/scout/stop HTTP/1.1"]);
+    }
 
     fn claude(extra: &str) -> String {
         format!(

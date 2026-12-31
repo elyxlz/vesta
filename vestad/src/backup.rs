@@ -241,7 +241,11 @@ pub async fn restore_backup(
         // Confirm it's actually gone (don't swallow): docker rm can return before the name frees,
         // and a create colliding on the name would delete the env file while the old container
         // still exists. The pre-restore safety backup is already taken, so restart and bail.
-        if let Err(e) = ensure_container_removed(docker, &cname).await {
+        let removed = match crate::docker::outdate_snapshots(&env_config.agents_dir, name) {
+            Ok(()) => ensure_container_removed(docker, &cname).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed {
             if status == ContainerStatus::Running {
                 handoff_boot_reason(docker, name, &cname, &crate::lifecycle::RESTORE_ABORTED).await;
                 if let Err(e) = start_container(docker, &cname).await {
