@@ -28,7 +28,9 @@ pub enum GuestModeAction {
     On,
     /// Print the guest's link
     Link,
-    /// Go back to a gateway its own user operates; the guest's link stops working
+    /// Make a new guest link; the old link, its sessions, and every service key stop working
+    NewLink,
+    /// Go back to a gateway its own user operates; the guest's link stops working and host folder grants are dropped
     Off,
 }
 
@@ -193,22 +195,34 @@ pub fn run_guest_mode(action: GuestModeAction, config_dir: &Path) -> Result<Opti
             }
             Ok(link)
         }
-        GuestModeAction::Link => {
+        GuestModeAction::Link | GuestModeAction::NewLink => {
             if !is_on {
                 return Err("guest mode is off, so there is no guest link".into());
             }
+            if action == GuestModeAction::NewLink {
+                apply_with_vestad_stopped(|_| guest_mode::renew_guest_key(config_dir))?;
+                eprintln!("the old guest link, its sessions, and every service key stopped working.");
+            }
             guest_link(config_dir)?.map(Some).ok_or_else(|| {
-                "the gateway has no public url; start it with a tunnel or --expose-lan first".into()
+                "the gateway has no public url; start it with a tunnel or --expose-lan first, then run `vestad guest-mode link`".into()
             })
         }
         GuestModeAction::Off => {
             // A guest key left by a run that stopped halfway is cleared too.
             if is_on || guest_mode::guest_key(config_dir).is_some() {
-                apply_with_vestad_stopped(|settings| {
+                let mut dropped = Vec::new();
+                let ended = apply_with_vestad_stopped(|settings| {
                     guest_mode::prepare_off(config_dir)?;
-                    settings.guest_mode = false;
+                    dropped = settings.end_guest_mode();
                     Ok(())
-                })?;
+                });
+                if !dropped.is_empty() {
+                    eprintln!(
+                        "these host folder grants ended, because the guest controlled the agents; give a folder again only to an agent you trust:\n  {}",
+                        dropped.join("\n  ")
+                    );
+                }
+                ended?;
             }
             Ok(Some("guest mode is off".into()))
         }
@@ -223,12 +237,16 @@ fn refuse_paired_gateway(config_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The connect link with the guest's key, `None` while the gateway has no public url.
+/// The connect link with the guest's key, `None` while the gateway has no public url. It warns of a
+/// link on the LAN: its certificate is self-signed, which the mobile app refuses.
 fn guest_link(config_dir: &Path) -> Result<Option<String>, String> {
     let key = guest_mode::guest_key(config_dir)
         .ok_or("the guest key is missing; run `vestad guest-mode on` to make a new one")?;
     let tunnel_url = crate::tunnel::get_tunnel_config(config_dir).map(|tunnel| tunnel.url());
     let lan_url = crate::status::Status::load(config_dir).and_then(|status| status.lan_url);
+    if tunnel_url.is_none() && lan_url.is_some() {
+        eprintln!("warning: this link works only on your local network, and the mobile app refuses it; run `vestad connect`, then `vestad guest-mode link`, for one that works everywhere.");
+    }
     Ok(crate::docker::vestad_public_url(tunnel_url.as_deref(), lan_url.as_deref())
         .map(|base_url| crate::status::connect_link(base_url, &key)))
 }

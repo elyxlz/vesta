@@ -139,11 +139,28 @@ pub(crate) fn prepare_on(config_dir: &Path) -> Result<(), String> {
 }
 
 /// The file steps of turning the mode off, before the caller stores the setting. The guest key
-/// goes first, so a run that stops halfway leaves the guest with no access. The service keys go
-/// too: a guest can make one that never expires.
+/// goes first, so a run that stops halfway leaves the guest with no access.
 pub(crate) fn prepare_off(config_dir: &Path) -> Result<(), String> {
     remove_file(&config_dir.join(GUEST_KEY_FILE))?;
-    remove_file(&crate::service_keys::store_file(config_dir))
+    forget_guest(config_dir)
+}
+
+/// End everything the guest's old link opened, and give them a new key.
+pub(crate) fn renew_guest_key(config_dir: &Path) -> Result<(), String> {
+    write_new_key(&config_dir.join(GUEST_KEY_FILE))?;
+    forget_guest(config_dir)
+}
+
+/// What stays open after the guest's key ends: the service keys, since a guest can make one that
+/// never expires, and the devices, since each phone on the list still receives the messages.
+fn forget_guest(config_dir: &Path) -> Result<(), String> {
+    let stores = crate::device_registry::store_files(config_dir)
+        .into_iter()
+        .chain([crate::service_keys::store_file(config_dir)]);
+    for path in stores {
+        remove_file(&path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -222,15 +239,25 @@ mod tests {
     }
 
     #[test]
-    fn turning_off_ends_the_guest_and_the_service_keys_and_keeps_the_rest() {
+    fn turning_off_ends_the_guest_with_their_service_keys_and_devices_and_keeps_the_rest() {
         let dir = gateway_with_history();
         std::fs::write(dir.path().join("guest-key"), "guest").expect("write key");
         for _ in 0..2 {
             prepare_off(dir.path()).expect("off");
             assert_eq!(guest_key(dir.path()), None);
             assert_eq!(api_key(dir.path()).as_deref(), Some("old-key"));
-            assert_eq!(remaining_traces(dir.path()), &TRACE_FILES[..4]);
+            assert_eq!(remaining_traces(dir.path()), &TRACE_FILES[2..4]);
         }
+    }
+
+    #[test]
+    fn a_new_guest_key_ends_what_the_old_one_opened_and_leaves_the_operator_alone() {
+        let dir = gateway_with_history();
+        std::fs::write(dir.path().join("guest-key"), "guest").expect("write key");
+        renew_guest_key(dir.path()).expect("renew");
+        assert_eq!(guest_key(dir.path()).expect("guest key").len(), 64);
+        assert_eq!(api_key(dir.path()).as_deref(), Some("old-key"));
+        assert_eq!(remaining_traces(dir.path()), &TRACE_FILES[2..4]);
     }
 
     #[test]

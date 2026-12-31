@@ -96,10 +96,10 @@ Both are stored in `settings.json` in the config dir. `show` prints the value in
 Turn guest mode on when you run a gateway on your machine for someone else:
 
 ```bash
-vestad guest-mode on     # prints the guest's connect link; `link` prints it again, `off` goes back, `show` prints the state
+vestad guest-mode on     # prints the guest's connect link; `link` prints it again, `new-link` replaces it, `off` goes back, `show` prints the state
 ```
 
-It restarts the service, ends every earlier link and session, and gives the guest a link with fewer rights than your own key. It also isolates the gateway's agents and clients from the host: every host folder grant is suspended and new ones are refused, agents read a neutral host name and no DNS search domain, agents reach the internet and their own gateway but no other port on the host, no other agent, and nothing on your local network or tailnet, FUSE mounts inside an agent stop working, and the gateway logs are readable on the host only. The gateway keeps each agent's Claude token on the host and adds it to the agent's requests; sign in with a token from `claude setup-token`. No client and no agent can change it.
+It restarts the service, ends every earlier link and session, and gives the guest a link with fewer rights than your own key. It also isolates the gateway's agents and clients from the host: every host folder grant is suspended and new ones are refused, agents read a neutral host name and no DNS search domain, agents reach the internet and their own gateway but no other port on the host, no other agent, and nothing on your local network or tailnet, FUSE mounts inside an agent stop working, and the gateway logs are readable on the host only. The gateway keeps each agent's Claude token on the host and adds it to the agent's requests; sign in with a token from `claude setup-token`. No client and no agent can change it. `off` ends the suspended host folder grants and names them, because the guest controlled the agents; give each folder again if you want it.
 
 ### 2. Client
 

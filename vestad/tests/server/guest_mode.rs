@@ -256,6 +256,7 @@ const TRACE_FILES: [&str; 5] = [
     "user-notifications-seen",
     "service-keys.json",
 ];
+const LAN_STATUS: &str = r#"{"version":"0","user":"u","port":7860,"dev_mode":false,"expose_lan":true,"lan_url":"https://192.168.1.9:7860","tunnel":"Disabled","pid":1}"#;
 const TUNNEL_CONFIG: &str = r#"{"tunnel_id":"t","tunnel_token":"t","hostname":"calm-otter.example.com"}"#;
 
 fn succeeded(action: &str, output: Output) -> String {
@@ -367,6 +368,62 @@ fn guest_mode_off_ends_the_guest_and_a_new_on_makes_another_link() {
     let link = cli.run("link");
     assert_eq!((link.status.success(), link.stdout.len()), (false, 0));
     assert_ne!(cli.stdout("on"), first);
+}
+
+#[test]
+fn a_new_link_ends_the_old_one_and_leaves_the_operator_alone() {
+    let home = tempfile::tempdir().expect("home");
+    let cli = GuestModeCli::new(home.path());
+    cli.write("tunnel.json", TUNNEL_CONFIG);
+    assert!(!cli.run("new-link").status.success(), "the mode is off");
+    assert_eq!(cli.file("guest-key"), None);
+
+    let first = cli.stdout("on");
+    let operator = cli.file("api-key");
+    cli.write("service-keys.json", "{}");
+    cli.write("devices.json", "{}");
+    let second = cli.stdout("new-link");
+    let guest = cli.file("guest-key").expect("guest key");
+    assert_eq!(second, format!("https://calm-otter.example.com/app#k={guest}\n"));
+    assert_ne!(second, first);
+    assert_eq!(cli.stdout("link"), second);
+    assert_eq!(cli.file("api-key"), operator);
+    assert_eq!((cli.file("service-keys.json"), cli.file("devices.json")), (None, None));
+    assert!(cli.stored_mode());
+}
+
+#[test]
+fn guest_mode_off_names_the_host_folders_it_takes_away() {
+    let home = tempfile::tempdir().expect("home");
+    let cli = GuestModeCli::new(home.path());
+    let settings = serde_json::json!({
+        "guest_mode": true,
+        "agents": {"scout": {"mounts": [{"host_path": "/mnt/photos", "container_path": "/mnt/photos"}]}},
+        "services": {"scout": {"page": {"port": 60_000, "public": true}}},
+    });
+    cli.write("settings.json", &settings.to_string());
+    let off = cli.run("off");
+    assert!(off.status.success());
+    assert!(String::from_utf8_lossy(&off.stderr).contains("scout: /mnt/photos"));
+    let stored: serde_json::Value =
+        serde_json::from_str(&cli.file("settings.json").expect("settings")).expect("json");
+    assert_eq!(stored["agents"]["scout"]["mounts"], serde_json::json!([]));
+    assert_eq!(stored["services"], serde_json::json!({}));
+}
+
+#[test]
+fn a_link_on_the_lan_comes_with_a_warning() {
+    let home = tempfile::tempdir().expect("home");
+    let cli = GuestModeCli::new(home.path());
+    cli.write("status.json", LAN_STATUS);
+    let on = cli.run("on");
+    assert!(String::from_utf8_lossy(&on.stdout).starts_with("https://192.168.1.9:7860/app#k="));
+    assert!(String::from_utf8_lossy(&on.stderr).contains("the mobile app refuses it"));
+
+    cli.write("tunnel.json", TUNNEL_CONFIG);
+    let link = cli.run("link");
+    assert!(link.status.success());
+    assert!(!String::from_utf8_lossy(&link.stderr).contains("the mobile app refuses it"));
 }
 
 #[test]
