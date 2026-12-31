@@ -18,6 +18,7 @@ mod device_registry;
 mod docker;
 mod egress;
 mod egress_net;
+mod guest_mode;
 mod host_settings_cli;
 mod jwt;
 mod lifecycle;
@@ -132,6 +133,11 @@ enum Command {
     DockerSocket {
         #[command(subcommand)]
         action: host_settings_cli::HostSettingAction,
+    },
+    /// Show or change guest mode, for a gateway you run on your machine for someone else
+    GuestMode {
+        #[command(subcommand)]
+        action: host_settings_cli::GuestModeAction,
     },
     /// Export an agent to a portable bundle file (credentials are stripped)
     Export {
@@ -251,6 +257,7 @@ fn import_from_file(
         vestad_port: read_port_file(config).unwrap_or(0),
         vestad_tunnel: tunnel::get_tunnel_config(config).map(|tc| tc.url()),
         vestad_lan_url: Status::load(config).and_then(|s| s.lan_url),
+        guest_mode: guest_mode::enabled(),
     };
     let code_dir =
         agent_code::ensure_agent_code(config).map_err(|e| format!("failed to populate agent code: {e}"))?;
@@ -643,6 +650,7 @@ fn run_server_foreground(port: Option<u16>, no_tunnel: bool, expose_lan: bool, f
                 port,
                 tunnel_url.as_deref(),
                 lan_url.as_deref(),
+                guest_mode::enabled(),
             );
             let user = std::env::var("USER")
                 .or_else(|_| std::env::var("LOGNAME"))
@@ -1109,6 +1117,11 @@ fn main() {
                 Err(message) => die(message),
             }
         }
+
+        Command::GuestMode { action } => match host_settings_cli::run_guest_mode(action) {
+            Ok(line) => println!("{line}"),
+            Err(message) => die(message),
+        },
 
         Command::Update => {
             let outcome = update::update_from_cli(channel::Channel::effective())

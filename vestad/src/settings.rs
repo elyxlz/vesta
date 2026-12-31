@@ -59,6 +59,10 @@ pub(crate) struct Settings {
     /// unset is the system socket. Set via `vestad docker-socket`.
     #[serde(default)]
     pub(crate) docker_socket: Option<String>,
+    /// Whether the operator runs this gateway for someone else (see `guest_mode.rs`). Set via
+    /// `vestad guest-mode`; no route writes it.
+    #[serde(default)]
+    pub(crate) guest_mode: bool,
 }
 
 // Manual `Default` (not derived) so a fresh install with no settings.json gets
@@ -75,6 +79,7 @@ impl Default for Settings {
             expose_lan: false,
             push_notifications: HashMap::new(),
             docker_socket: None,
+            guest_mode: false,
         }
     }
 }
@@ -106,8 +111,11 @@ pub(crate) struct AgentSettings {
 impl Settings {
     /// The agent's host-folder grants, or an empty list if the agent has none recorded.
     /// One reader so every mount-consuming path (restart, rebuild, rename, restore, list,
-    /// reconcile) sees grants the same way.
+    /// reconcile) sees grants the same way. Guest mode suspends every recorded grant.
     pub(crate) fn agent_mounts(&self, name: &str) -> Vec<crate::mounts::HostMount> {
+        if self.guest_mode {
+            return Vec::new();
+        }
         self.agents.get(name).map_or_default(|s| s.mounts.clone())
     }
 }
@@ -301,6 +309,22 @@ pub(crate) fn set_expose_lan(expose: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_mode_suspends_recorded_grants_and_off_brings_them_back() {
+        let stored = r#"{"agents":{"bot":{"mounts":[{"host_path":"/mnt/a","container_path":"/mnt/a"}]}}}"#;
+        let mut settings: Settings = serde_json::from_str(stored).unwrap();
+        assert_eq!(settings.agent_mounts("bot").len(), 1);
+
+        settings.guest_mode = true;
+        assert!(settings.agent_mounts("bot").is_empty());
+
+        let saved = serde_json::to_string(&settings).unwrap();
+        let mut reloaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert!(reloaded.guest_mode);
+        reloaded.guest_mode = false;
+        assert_eq!(reloaded.agent_mounts("bot").len(), 1);
+    }
 
     #[test]
     fn a_corrupt_settings_file_is_refused_and_left_as_it_is() {

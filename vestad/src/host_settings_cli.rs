@@ -1,4 +1,5 @@
-//! `vestad backup-dir` and `vestad docker-socket`: the two host-layout settings in settings.json.
+//! `vestad backup-dir`, `vestad docker-socket`, and `vestad guest-mode`: the settings in
+//! settings.json that only the operator writes, from the host.
 //! A change writes the setting while no vestad runs, so one daemon run never sees two values and
 //! never saves its old copy of the settings over the new one.
 
@@ -15,6 +16,16 @@ pub enum HostSettingAction {
     },
     /// Go back to the default
     Reset,
+}
+
+#[derive(clap::Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestModeAction {
+    /// Print whether guest mode is on
+    Show,
+    /// Isolate this gateway's agents and clients from the host
+    On,
+    /// Go back to a gateway its own user operates
+    Off,
 }
 
 /// Whether moving the repo root from `current` to `target` can go ahead. Repos already in
@@ -130,6 +141,19 @@ pub fn run_docker_socket(action: HostSettingAction, agents_dir: &Path) -> Result
         apply_with_vestad_stopped(|settings| settings.docker_socket = stored)?;
     }
     Ok(format!("vestad talks to docker at {target}"))
+}
+
+pub fn run_guest_mode(action: GuestModeAction) -> Result<String, String> {
+    let current = crate::guest_mode::enabled();
+    let target = match action {
+        GuestModeAction::Show => current,
+        GuestModeAction::On => true,
+        GuestModeAction::Off => false,
+    };
+    if target != current {
+        apply_with_vestad_stopped(|settings| settings.guest_mode = target)?;
+    }
+    Ok(format!("guest mode is {}", if target { "on" } else { "off" }))
 }
 
 #[cfg(test)]

@@ -91,6 +91,16 @@ vestad backup-dir set /mnt/disk2/vesta-backups            # keep backups on anot
 
 Both are stored in `settings.json` in the config dir. `show` prints the value in effect and `reset` goes back to the default. Later changes restart the service. `docker-socket` refuses while agents exist, and `backup-dir` refuses while backups remain at the old location and prints the command that moves them.
 
+#### Optional: guest mode
+
+Turn guest mode on when you run a gateway on your machine for someone else:
+
+```bash
+vestad guest-mode on     # `off` goes back, `show` prints the state
+```
+
+It restarts the service and isolates the gateway's agents and clients from the host: every host folder grant is suspended and new ones are refused, agents read a neutral host name and no DNS search domain, and the gateway logs are readable on the host only. No client and no agent can change it.
+
 ### 2. Client
 
 Copy the connect link from the server output, then reach your agent one of three ways:

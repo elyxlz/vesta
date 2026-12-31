@@ -1166,6 +1166,7 @@ pub struct AgentEnvConfig {
     /// LAN (`--expose-lan`) and an IP was resolvable; a LAN URL written without that
     /// bind would be unreachable.
     pub vestad_lan_url: Option<String>,
+    pub guest_mode: bool,
 }
 
 /// The user-facing base URL of the gateway, one value for scripts: the tunnel when one
@@ -1240,7 +1241,7 @@ pub fn write_agent_env_file(
          export BOX_HOST={AGENT_BOX_HOST}\n\
          export VESTAD_HOSTNAME={}\n",
         env_config.vestad_port,
-        crate::tunnel::gethostname(),
+        crate::guest_mode::agent_hostname(env_config.guest_mode),
     );
     let mut append_optional = |key: &str, value: Option<&str>| {
         if let Some(v) = value {
@@ -1353,8 +1354,9 @@ pub fn update_all_agent_env_files(
     vestad_port: u16,
     vestad_tunnel: Option<&str>,
     vestad_lan_url: Option<&str>,
+    guest_mode: bool,
 ) {
-    let hostname = crate::tunnel::gethostname();
+    let hostname = crate::guest_mode::agent_hostname(guest_mode);
     for name in env_file_names(agents_dir) {
         let path = agents_dir.join(format!("{name}.env"));
         let Ok(content) = std::fs::read_to_string(&path) else {
@@ -1515,7 +1517,13 @@ pub async fn stop_container_with_timeout(
 /// Start a container, first starting the container whose network namespace it joins: Docker
 /// refuses to start a joined container while that one is down (after a host reboot, both are).
 pub async fn start_container(docker: &Docker, cname: &str) -> bool {
-    if let Ok(info) = docker.inspect_container(cname, None).await {
+    let inspected = docker.inspect_container(cname, None).await;
+    // A container keeps its binds until it is recreated, and a full disk defers the recreate.
+    if crate::guest_mode::enabled() && !inspected.as_ref().is_ok_and(holds_no_host_folder) {
+        tracing::error!(container = %cname, "not starting: guest mode is on and the container may still hold a host folder; free disk space and restart vestad to recreate it");
+        return false;
+    }
+    if let Ok(info) = inspected {
         if let Some(holder) = network_holder_of(&info) {
             if let Err(e) = start_if_stopped(docker, &holder).await {
                 tracing::warn!(container = %cname, error = %e, "failed to start the network holder");
@@ -2021,15 +2029,15 @@ async fn import_image_tar(tar: Vec<u8>, tag: &str) -> Result<(), DockerError> {
     finish_import_output(&output)
 }
 
-/// The id of `agent_name`'s sidecar when it exists on the pinned image. A sidecar on another
-/// image (a pin bump) counts as absent, so its agent is rebuilt onto a fresh one.
-async fn current_sidecar_id(docker: &Docker, agent_name: &str) -> Option<String> {
+/// The id of `agent_name`'s sidecar when it exists on the pinned image with the current DNS search.
+/// A sidecar on another image (a pin bump) counts as absent, so its agent is rebuilt onto a fresh one.
+async fn current_sidecar_id(docker: &Docker, agent_name: &str, guest_mode: bool) -> Option<String> {
     let info = docker
         .inspect_container(&crate::egress::sidecar_name(agent_name), None)
         .await
         .ok()?;
     let image = info.config.as_ref()?.image.as_deref()?;
-    if image != crate::egress_net::image_tag() {
+    if image != crate::egress_net::image_tag() || dns_search_drifted(&info, guest_mode) {
         return None;
     }
     info.id
@@ -2043,15 +2051,15 @@ async fn current_sidecar_id(docker: &Docker, agent_name: &str) -> Option<String>
 /// the fresh ones coming up; `None` means no running agent rides on this sidecar right now.
 async fn ensure_sidecar(
     docker: &Docker,
-    agents_dir: &std::path::Path,
+    env_config: &AgentEnvConfig,
     agent_name: &str,
     proxy: &crate::egress::ProxyUrl,
     running_agent: Option<&str>,
 ) -> Result<String, DockerError> {
     let image = ensure_egress_image(docker).await?;
     let config =
-        crate::egress::write_config(agents_dir, agent_name, proxy).map_err(egress_failed)?;
-    if let Some(id) = current_sidecar_id(docker, agent_name).await {
+        crate::egress::write_config(&env_config.agents_dir, agent_name, proxy).map_err(egress_failed)?;
+    if let Some(id) = current_sidecar_id(docker, agent_name, env_config.guest_mode).await {
         let running = container_status(docker, &id).await == ContainerStatus::Running;
         if running && config.changed {
             let reason = &crate::lifecycle::CONTAINER_UPDATE;
@@ -2096,6 +2104,7 @@ async fn ensure_sidecar(
         network_mode: Some(network),
         extra_hosts: Some(vec![host_docker_internal_mapping()]),
         dns: Some(vec![crate::egress::SIDECAR_DNS.to_string()]),
+        dns_search: crate::guest_mode::dns_search(env_config.guest_mode),
         cap_add: Some(vec!["NET_ADMIN".to_string()]),
         devices: Some(vec![bollard::models::DeviceMapping {
             path_on_host: Some(TUN_DEVICE.to_string()),
@@ -2165,10 +2174,15 @@ enum Egress {
 /// with `Direct`, its current sidecar's namespace (or the missing-sidecar sentinel) with `Proxied`.
 /// The one owner of that decision, shared by `expected_network_mode` (reconcile, from the stored
 /// proxy) and `apply_egress_change` (an in-flight change, before it is stored).
-async fn network_mode_for(docker: &Docker, agent_name: &str, egress: Egress) -> String {
+async fn network_mode_for(
+    docker: &Docker,
+    agent_name: &str,
+    egress: Egress,
+    guest_mode: bool,
+) -> String {
     match egress {
         Egress::Direct => agent_network_name(agent_name),
-        Egress::Proxied => match current_sidecar_id(docker, agent_name).await {
+        Egress::Proxied => match current_sidecar_id(docker, agent_name, guest_mode).await {
             Some(id) => sidecar_network_mode(&id),
             None => SIDECAR_MISSING_NETWORK_MODE.to_string(),
         },
@@ -2179,15 +2193,15 @@ async fn network_mode_for(docker: &Docker, agent_name: &str, egress: Egress) -> 
 /// proxy, its current sidecar's namespace with one.
 pub(crate) async fn expected_network_mode(
     docker: &Docker,
-    agents_dir: &std::path::Path,
+    env_config: &AgentEnvConfig,
     agent_name: &str,
 ) -> String {
-    let egress = if crate::egress::proxy_configured(agents_dir, agent_name) {
+    let egress = if crate::egress::proxy_configured(&env_config.agents_dir, agent_name) {
         Egress::Proxied
     } else {
         Egress::Direct
     };
-    network_mode_for(docker, agent_name, egress).await
+    network_mode_for(docker, agent_name, egress, env_config.guest_mode).await
 }
 
 /// Install the egress image before a recreate removes anything, so a host that cannot download
@@ -2297,7 +2311,7 @@ pub async fn apply_egress_change(
         EgressChange::Set(_) => Egress::Proxied,
         EgressChange::Clear => Egress::Direct,
     };
-    let expected = network_mode_for(docker, name, egress).await;
+    let expected = network_mode_for(docker, name, egress, env_config.guest_mode).await;
     let needs_rebuild = actual != expected;
     if needs_rebuild && reconcile_blocked_by_disk(docker_storage_available_bytes(docker).await) {
         return Err(DockerError::Failed(format!(
@@ -2314,7 +2328,7 @@ pub async fn apply_egress_change(
         if let EgressChange::Set(proxy) = change {
             ensure_sidecar(
                 docker,
-                agents_dir,
+                env_config,
                 name,
                 proxy,
                 was_running.then_some(cname.as_str()),
@@ -2635,14 +2649,19 @@ pub async fn create_container(
     let network_name = ensure_agent_network(docker, agent_name).await?;
     let proxy =
         crate::egress::load_proxy(&env_config.agents_dir, agent_name).map_err(egress_failed)?;
-    let (network_mode, extra_hosts) = if let Some(proxy) = proxy {
+    // A container in a sidecar's namespace takes its hosts and DNS from the sidecar.
+    let (network_mode, extra_hosts, dns_search) = if let Some(proxy) = proxy {
         // No running agent container rides on this sidecar yet: it's being (re)created fresh.
         let sidecar_id =
-            ensure_sidecar(docker, &env_config.agents_dir, agent_name, &proxy, None).await?;
-        (sidecar_network_mode(&sidecar_id), None)
+            ensure_sidecar(docker, env_config, agent_name, &proxy, None).await?;
+        (sidecar_network_mode(&sidecar_id), None, None)
     } else {
         remove_sidecar(docker, &env_config.agents_dir, agent_name).await;
-        (network_name, Some(vec![host_docker_internal_mapping()]))
+        (
+            network_name,
+            Some(vec![host_docker_internal_mapping()]),
+            crate::guest_mode::dns_search(env_config.guest_mode),
+        )
     };
     let agent_token = generate_agent_token();
     let env_path = write_agent_env_file(env_config, agent_name, port, &agent_token)?;
@@ -2703,6 +2722,7 @@ pub async fn create_container(
         binds: Some(binds),
         network_mode: Some(network_mode),
         extra_hosts,
+        dns_search,
         // core.main launches detached skill daemons and is not an init system. Without Docker's
         // tiny init as PID 1, an exited daemon is reparented to core.main and remains a zombie
         // indefinitely because nothing reaps it.
@@ -3226,8 +3246,10 @@ pub async fn reconcile_containers(
             }
         };
         let desired_mounts = mounts_for(name);
-        let expected_network = expected_network_mode(docker, &env_config.agents_dir, name).await;
-        if !needs_rebuild(cname, &expected_network, &raw, &desired_mounts, gpu_ready) {
+        let expected_network = expected_network_mode(docker, env_config, name).await;
+        if !needs_rebuild(cname, &expected_network, &raw, &desired_mounts, gpu_ready)
+            && !agent_dns_search_drifted(&raw, env_config.guest_mode)
+        {
             tracing::info!(agent = %name, "config ok, no rebuild needed");
             continue;
         }
@@ -3302,7 +3324,12 @@ pub async fn reconcile_containers(
             .and_then(|r| r.state.as_ref())
             .and_then(|s| s.running)
             .unwrap_or(false);
-        if wants_running(name) {
+        let barred =
+            env_config.guest_mode && running && !raw.as_ref().is_some_and(holds_no_host_folder);
+        if barred {
+            tracing::error!(agent = %name, "stopping: guest mode is on and the container still holds a host folder; free disk space and restart vestad to recreate it");
+        }
+        if wants_running(name) && !barred {
             if !running {
                 tracing::info!(agent = %name, "starting (desired running)");
                 if !start_container(docker, cname).await {
@@ -3328,7 +3355,7 @@ pub async fn reconcile_containers(
                     .ok();
             }
         } else if running {
-            tracing::info!(agent = %name, "stopping (user-stopped)");
+            tracing::info!(agent = %name, barred, "stopping");
             handoff_shutdown_reason(docker, name, cname, &crate::lifecycle::DESIRED_STOP).await;
             stop_container_with_timeout(docker, cname, CONTAINER_STOP_TIMEOUT_SECS)
                 .await
@@ -3416,6 +3443,29 @@ fn actual_user_mounts(
             Some((source.to_string(), dest.to_string(), m.rw.unwrap_or(false)))
         })
         .collect()
+}
+
+fn holds_no_host_folder(info: &bollard::models::ContainerInspectResponse) -> bool {
+    actual_user_mounts(info).is_empty()
+}
+
+/// True when a container's DNS search differs from what guest mode asks for. Docker reports an
+/// unset one as absent or empty.
+fn dns_search_drifted(info: &bollard::models::ContainerInspectResponse, guest_mode: bool) -> bool {
+    let actual = info
+        .host_config
+        .as_ref()
+        .and_then(|h| h.dns_search.clone())
+        .filter(|domains| !domains.is_empty());
+    actual != crate::guest_mode::dns_search(guest_mode)
+}
+
+/// The same check for an agent, whose DNS is its own only while no sidecar holds its namespace.
+fn agent_dns_search_drifted(
+    info: &bollard::models::ContainerInspectResponse,
+    guest_mode: bool,
+) -> bool {
+    network_holder_of(info).is_none() && dns_search_drifted(info, guest_mode)
 }
 
 /// True when the container's actual user mounts differ (by source, dest, or rw) from desired.
@@ -4421,6 +4471,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
         let content = std::fs::read_to_string(&path).expect("read env file");
@@ -4448,6 +4499,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
         let content = std::fs::read_to_string(&path).expect("read env file");
@@ -4475,6 +4527,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: Some("https://192.168.1.10:4433".to_string()),
+            guest_mode: false,
         };
         let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
         let content = std::fs::read_to_string(&path).expect("read env file");
@@ -4505,7 +4558,7 @@ mod tests {
         )
         .expect("write legacy env file");
 
-        update_all_agent_env_files(dir.path(), 9443, None, Some("https://192.168.1.10:9443"));
+        update_all_agent_env_files(dir.path(), 9443, None, Some("https://192.168.1.10:9443"), false);
 
         let content = std::fs::read_to_string(&path).expect("read env file");
         assert!(
@@ -4521,6 +4574,50 @@ mod tests {
             content.contains("export VESTAD_PUBLIC_URL=https://192.168.1.10:9443"),
             "VESTAD_PUBLIC_URL added on convergence: {content}"
         );
+    }
+
+    #[test]
+    fn guest_mode_keeps_the_host_name_out_of_both_env_writers() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg = AgentEnvConfig {
+            config_dir: dir.path().to_path_buf(),
+            agents_dir: dir.path().to_path_buf(),
+            vestad_port: 1,
+            vestad_tunnel: None,
+            vestad_lan_url: None,
+            guest_mode: true,
+        };
+        let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
+        let fresh = std::fs::read_to_string(&path).expect("read env file");
+        assert!(fresh.contains("export VESTAD_HOSTNAME=vesta\n"), "{fresh}");
+
+        std::fs::write(&path, "export WS_PORT=2\nexport VESTAD_HOSTNAME=the-host\n").expect("write");
+        update_all_agent_env_files(dir.path(), 1, None, None, true);
+        let converged = std::fs::read_to_string(&path).expect("read env file");
+        assert!(converged.contains("export VESTAD_HOSTNAME=vesta\n"), "{converged}");
+        assert!(!converged.contains("the-host"), "{converged}");
+    }
+
+    #[test]
+    fn dns_search_drifts_when_guest_mode_changes_and_a_joined_agent_leaves_it_to_its_sidecar() {
+        let with = |dns_search: Option<Vec<String>>, network_mode: &str| {
+            let mut info = inspect_with_started_at(None);
+            info.host_config = Some(bollard::models::HostConfig {
+                dns_search,
+                network_mode: Some(network_mode.to_string()),
+                ..Default::default()
+            });
+            info
+        };
+        let host_copy = with(Some(vec![]), "net");
+        assert!(!agent_dns_search_drifted(&host_copy, false));
+        assert!(agent_dns_search_drifted(&host_copy, true));
+
+        let neutral = with(Some(vec![".".to_string()]), "net");
+        assert!(!agent_dns_search_drifted(&neutral, true));
+        assert!(agent_dns_search_drifted(&neutral, false));
+
+        assert!(!agent_dns_search_drifted(&with(None, "container:abc"), true));
     }
 
     #[test]
@@ -5228,6 +5325,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let _net_cleanup = TestNetwork {
             name: agent_network_name(&tc.name),
@@ -5285,6 +5383,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         }
     }
 
@@ -5644,14 +5743,14 @@ mod tests {
             .await
             .expect("inspect");
 
-        let expected = expected_network_mode(&docker, &env_config.agents_dir, &agent).await;
+        let expected = expected_network_mode(&docker, &env_config, &agent).await;
         assert!(
             !needs_rebuild(&cname, &expected, &info, &[], requests_gpu(&info)),
             "a correct proxied agent must not rebuild"
         );
 
         crate::egress::delete_proxy(&env_config.agents_dir, &agent);
-        let expected = expected_network_mode(&docker, &env_config.agents_dir, &agent).await;
+        let expected = expected_network_mode(&docker, &env_config, &agent).await;
         assert!(
             needs_rebuild(&cname, &expected, &info, &[], requests_gpu(&info)),
             "a cleared proxy must rebuild"
@@ -5661,7 +5760,7 @@ mod tests {
         remove_container_force(&docker, &sidecar)
             .await
             .expect("remove sidecar");
-        let expected = expected_network_mode(&docker, &env_config.agents_dir, &agent).await;
+        let expected = expected_network_mode(&docker, &env_config, &agent).await;
         assert!(
             needs_rebuild(&cname, &expected, &info, &[], requests_gpu(&info)),
             "a missing sidecar must rebuild"
@@ -5821,6 +5920,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let spec = ContainerSpec {
             cname: &cname,
@@ -5879,6 +5979,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         create_container(
             &docker,
@@ -5927,6 +6028,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let _net_cleanup = TestNetwork {
             name: agent_network_name(&tc.name),
@@ -6241,6 +6343,7 @@ mod tests {
             vestad_port: 4111,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         write_agent_env_file(&env_config, &agent, 45_999, "tok").expect("write env file");
 
@@ -6314,6 +6417,7 @@ mod tests {
             vestad_port: 4111,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
 
         create_test_container_with_binds_async(
@@ -6363,6 +6467,7 @@ mod tests {
             vestad_port: 4111,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
 
         create_test_container_with_binds_async(

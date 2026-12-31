@@ -198,10 +198,7 @@ where
 // --- Handlers ---
 
 async fn health() -> Json<serde_json::Value> {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "unknown".into());
-    Json(serde_json::json!({"ok": true, "user": user}))
+    Json(serde_json::json!({"ok": true}))
 }
 
 // Unauthenticated: lets apps/web tell a hosted (vesta.run) VM from a self-hosted
@@ -2708,6 +2705,8 @@ fn longrun_timeout_layer() -> tower_http::timeout::TimeoutLayer {
 }
 
 pub fn build_router(state: SharedState) -> Router {
+    let operator_only =
+        middleware::from_fn_with_state(state.clone(), crate::guest_mode::operator_only);
     let vestad_public = Router::new()
         .route("/health", get(health))
         .route("/info", get(info))
@@ -2780,9 +2779,12 @@ pub fn build_router(state: SharedState) -> Router {
             "/agents/{name}/settings/backup",
             axum::routing::delete(delete_agent_backup_settings_handler),
         )
-        .route("/agents/{name}/mounts", put(set_mounts_handler))
+        .route("/agents/{name}/mounts", put(set_mounts_handler).layer(operator_only.clone()))
         .route("/agents/{name}/proxy", get(get_proxy_handler))
-        .route("/host/folders", get(host_folder_suggestions_handler))
+        .route(
+            "/host/folders",
+            get(host_folder_suggestions_handler).layer(operator_only.clone()),
+        )
         .route(
             "/mobile/devices",
             put(mobile_app::register_device_handler).delete(mobile_app::delete_device_handler),
@@ -2948,7 +2950,7 @@ pub fn build_router(state: SharedState) -> Router {
     // Gateway logs: accepts either API key or any agent's token (agent self-diagnosis;
     // no agent name in the path, so the self-scoped middleware cannot apply here)
     let gateway_logs = Router::new()
-        .route("/gateway/logs", get(gateway_logs_handler))
+        .route("/gateway/logs", get(gateway_logs_handler).layer(operator_only))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware_api_or_any_agent_token,
@@ -3211,6 +3213,7 @@ pub async fn run_server(cfg: ServerConfig) {
         vestad_port: port,
         vestad_tunnel: tunnel_url.clone(),
         vestad_lan_url: lan_url.clone(),
+        guest_mode: crate::guest_mode::enabled(),
     };
     if let Err(e) = docker::validate_config_dir(&env_config) {
         tracing::error!(error = %e, "config directory validation failed — aborting startup");
