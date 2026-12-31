@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import type { ServiceKeyCache } from "../service-keys/service-keys";
+import { ApiError } from "../transport/http";
 
 interface ServiceKeyState {
   key: string | null;
@@ -8,7 +9,8 @@ interface ServiceKeyState {
 }
 
 // A mint fails when the gateway is briefly unreachable, so the hook keeps asking: nothing else
-// retries, and a panel with no key has nothing to show until one arrives.
+// retries, and a panel with no key has nothing to show until one arrives. A 403 is an answer, not
+// an outage: this client may not have the key, so the hook reports it and stops.
 export const MINT_RETRY_DELAY_MS = 5000;
 
 interface MintOutcome {
@@ -44,6 +46,7 @@ export function useServiceKey(
         .catch((reason: unknown) => {
           if (cancelled) return;
           setOutcome({ agent, service, key: null, error: reason });
+          if (reason instanceof ApiError && reason.status === 403) return;
           retry = setTimeout(attempt, MINT_RETRY_DELAY_MS);
         });
     };

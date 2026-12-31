@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 
+import { ApiError } from "../transport/http";
 import { MINT_RETRY_DELAY_MS, useServiceKey } from "./use-service-key";
 import type { ReactElement } from "react";
 import type { ServiceKeyCache } from "../service-keys/service-keys";
@@ -232,6 +233,29 @@ describe("useServiceKey", () => {
     }
     expect(requests).toHaveLength(4);
     expect(errorText()).toBe("refused 3");
+  });
+
+  it("asks once when the gateway refuses the key", async () => {
+    vi.useFakeTimers();
+    const { cache, requests, fail } = deferredCache();
+    render(<Probe cache={cache} agent="alpha" />);
+
+    fail("alpha", "dashboard", new ApiError(403, "the operator manages this"));
+    await flush();
+    await advance(MINT_RETRY_DELAY_MS * 3);
+    expect(requests).toHaveLength(1);
+    expect(errorText()).toBe("the operator manages this");
+  });
+
+  it.each([404, 429, 500, 503])("retries after a %i", async (status) => {
+    vi.useFakeTimers();
+    const { cache, requests, fail } = deferredCache();
+    render(<Probe cache={cache} agent="alpha" />);
+
+    fail("alpha", "dashboard", new ApiError(status, "not now"));
+    await flush();
+    await advance(MINT_RETRY_DELAY_MS);
+    expect(requests).toHaveLength(2);
   });
 
   it("cancels a pending retry when the component unmounts", async () => {
