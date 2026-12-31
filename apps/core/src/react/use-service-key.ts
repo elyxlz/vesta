@@ -6,6 +6,12 @@ import { ApiError } from "../transport/http";
 interface ServiceKeyState {
   key: string | null;
   error: unknown;
+  // The gateway answered that this client may not have the key.
+  isRefused: boolean;
+}
+
+function isRefusal(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 403;
 }
 
 // A mint fails when the gateway is briefly unreachable, so the hook keeps asking: nothing else
@@ -46,7 +52,7 @@ export function useServiceKey(
         .catch((reason: unknown) => {
           if (cancelled) return;
           setOutcome({ agent, service, key: null, error: reason });
-          if (reason instanceof ApiError && reason.status === 403) return;
+          if (isRefusal(reason)) return;
           retry = setTimeout(attempt, MINT_RETRY_DELAY_MS);
         });
     };
@@ -59,6 +65,7 @@ export function useServiceKey(
 
   const isRequestedPair =
     outcome !== null && outcome.agent === agent && outcome.service === service;
-  if (!isRequestedPair) return { key: null, error: null };
-  return { key: outcome.key, error: outcome.error };
+  if (!isRequestedPair) return { key: null, error: null, isRefused: false };
+  const { key, error } = outcome;
+  return { key, error, isRefused: isRefusal(error) };
 }

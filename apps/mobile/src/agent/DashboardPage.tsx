@@ -38,12 +38,11 @@ export default function DashboardPage() {
   // The dashboard is a private service, so the WebView authenticates with a minted service key
   // carried in the path: the document sends no header, and its relative asset requests inherit
   // neither a header nor a query string.
-  const { key: dashboardKey, error: keyError } = useServiceKey(
-    api.serviceKeys,
-    name,
-    "dashboard",
-    hasDashboard,
-  );
+  const {
+    key: dashboardKey,
+    error: keyError,
+    isRefused,
+  } = useServiceKey(api.serviceKeys, name, "dashboard", hasDashboard);
 
   const dashboardUrl =
     dashboard && connection && dashboardKey
@@ -135,7 +134,14 @@ export default function DashboardPage() {
           detail={`Ask ${name} to set up the dashboard and add some widgets.`}
         />
       ) : shownError ? (
-        <EmptyState title="Dashboard unavailable" detail={shownError} />
+        <EmptyState
+          title="Dashboard unavailable"
+          detail={
+            isRefused
+              ? "Your link to this gateway doesn't open this dashboard."
+              : shownError
+          }
+        />
       ) : (
         <View
           style={[

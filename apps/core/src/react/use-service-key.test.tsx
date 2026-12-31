@@ -20,7 +20,12 @@ function Probe({
   enabled?: boolean;
   onRender?: () => void;
 }): ReactElement {
-  const { key, error } = useServiceKey(cache, agent, service, enabled);
+  const { key, error, isRefused } = useServiceKey(
+    cache,
+    agent,
+    service,
+    enabled,
+  );
   onRender();
   return (
     <>
@@ -28,6 +33,7 @@ function Probe({
       <span data-testid="error">
         {error instanceof Error ? error.message : "none"}
       </span>
+      <span data-testid="refused">{String(isRefused)}</span>
     </>
   );
 }
@@ -245,6 +251,7 @@ describe("useServiceKey", () => {
     await advance(MINT_RETRY_DELAY_MS * 3);
     expect(requests).toHaveLength(1);
     expect(errorText()).toBe("the operator manages this");
+    expect(screen.getByTestId("refused").textContent).toBe("true");
   });
 
   it.each([404, 429, 500, 503])("retries after a %i", async (status) => {
@@ -254,6 +261,7 @@ describe("useServiceKey", () => {
 
     fail("alpha", "dashboard", new ApiError(status, "not now"));
     await flush();
+    expect(screen.getByTestId("refused").textContent).toBe("false");
     await advance(MINT_RETRY_DELAY_MS);
     expect(requests).toHaveLength(2);
   });
