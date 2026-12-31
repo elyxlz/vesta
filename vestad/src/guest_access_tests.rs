@@ -1090,33 +1090,35 @@ async fn a_redirect_reaches_the_caller_and_the_host_never_follows_it() {
 }
 
 #[tokio::test]
-async fn a_redirect_into_another_part_of_the_gateway_is_not_passed_on() {
+async fn a_redirect_of_a_service_stays_inside_it() {
     let rig = rig(false).await;
-    let base = format!("http://127.0.0.1:{}/agents/{AGENT}", rig.port);
-    let below = format!("/agents/{AGENT}/moved/next");
-    let elsewhere = format!("/agents/{AGENT}/stop");
-    for (location, expected) in [
-        (below.clone(), 307),
-        ("next?x=1".into(), 307),
-        (format!("{TUNNEL_URL}{below}"), 307),
-        ("https://elsewhere.example.com/auth/session".into(), 307),
-        (elsewhere.clone(), 502),
-        ("../stop".into(), 502),
-        ("%2e%2e/stop".into(), 502),
-        (format!("{TUNNEL_URL}{elsewhere}"), 502),
-        (format!("{LAN_URL}/auth/exchange"), 502),
-        (format!("//127.0.0.1:{}/auth/exchange", rig.port), 502),
-        ("https:/auth/exchange".into(), 502),
-        ("http:/auth/exchange".into(), 502),
-        ("/".into(), 502),
+    let (_, body) = rig.send("POST", &format!("/agents/{AGENT}/services/{SERVICE}/keys"), OPERATOR_KEY, json!({})).await;
+    let key = token(&body, "key");
+    let own = format!("/agents/{AGENT}/{SERVICE}");
+    let gateway = format!("http://127.0.0.1:{}", rig.port);
+    for (status, location, expected) in [
+        (302, "/login".to_string(), Some("/login")),
+        (307, "/login".into(), Some("/login")),
+        (308, "/login".into(), Some("/login")),
+        (307, "/auth/exchange".into(), Some("/auth/exchange")),
+        (307, format!("{gateway}/auth/exchange"), None),
+        (307, format!("{TUNNEL_URL}/agents/{AGENT}/stop"), None),
+        (307, format!("{LAN_URL}/auth/exchange"), None),
     ] {
-        register(&rig, "moved", redirecting_service(StatusCode::TEMPORARY_REDIRECT, location.clone()).await).await;
-        let request = client_that_follows_nothing().post(format!("{base}/moved/x")).bearer_auth(OPERATOR_KEY);
-        assert_eq!(answer(request).await.0, expected, "{location}");
+        let service = redirecting_service(StatusCode::from_u16(status).expect("status"), location.clone()).await;
+        register(&rig, SERVICE, service).await;
+        for (carrier, query) in [(format!("/k/{key}"), String::new()), (String::new(), format!("?token={OPERATOR_KEY}"))] {
+            let request = client_that_follows_nothing().post(format!("{gateway}{own}{carrier}/x{query}"));
+            let response = request.send().await.expect("an answer");
+            let sent = response.headers().get("location").map(|value| value.to_str().expect("text").to_string());
+            assert_eq!(sent, expected.map(|path| format!("{own}{carrier}{path}{query}")), "{status} {location}");
+            assert_eq!(response.status(), if expected.is_some() { status } else { 502 }, "{location}");
+        }
     }
-    register(&rig, "moved", redirecting_service(StatusCode::CREATED, elsewhere).await).await;
-    let created = client_that_follows_nothing().post(format!("{base}/moved/x")).bearer_auth(OPERATOR_KEY);
-    assert_eq!(answer(created).await.0, 201, "only a redirect moves the client");
+    register(&rig, SERVICE, redirecting_service(StatusCode::CREATED, "/items/1".into()).await).await;
+    let created = client_that_follows_nothing().post(format!("{gateway}{own}/x")).bearer_auth(OPERATOR_KEY);
+    let response = created.send().await.expect("an answer");
+    assert_eq!(response.headers()["location"], "/items/1", "only a redirect moves the client");
 }
 
 #[tokio::test]
