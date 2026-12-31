@@ -60,6 +60,12 @@ const ACCOUNT_HEADERS: [(&str, &str); 6] = [
     ("anthropic-ratelimit-unified-representative-claim", "five_hour"),
 ];
 
+const TOO_LONG: &str = "prompt is too long: 210000 tokens > 200000 maximum";
+
+fn api_error(kind: &str, message: &str) -> axum::Json<Value> {
+    axum::Json(json!({"type": "error", "error": {"type": kind, "message": message}, "request_id": "req-1"}))
+}
+
 /// The model in the body chooses the answer.
 async fn fake_claude(State(upstream): State<Upstream>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
@@ -98,8 +104,16 @@ async fn fake_claude(State(upstream): State<Upstream>, request: Request) -> Resp
             let start = std::future::ready(Ok(Bytes::from_static(b"data: {}\n\n")));
             Body::from_stream(futures_util::stream::once(start).chain(futures_util::stream::once(end))).into_response()
         }
-        "limited" => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")], "slow down").into_response(),
-        "expired" => (StatusCode::UNAUTHORIZED, "{\"type\":\"error\"}").into_response(),
+        "limited" => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")], api_error("rate_limit_error", "Acme is at its limit")).into_response(),
+        "expired" => (StatusCode::UNAUTHORIZED, api_error("authentication_error", "the token of Acme expired")).into_response(),
+        "too-long" => (StatusCode::BAD_REQUEST, api_error("invalid_request_error", TOO_LONG)).into_response(),
+        "broken" => (StatusCode::BAD_GATEWAY, [("content-type", "text/html")], "<html>Acme</html>").into_response(),
+        "failing" => {
+            let event = api_error("overloaded_error", "Acme is over its share").0.to_string();
+            let (first, second) = event.split_at(event.len() / 2);
+            let parts = ["event: ping\ndata: {}\n\nevent: error\ndata: ", first, second, "\n\n"].map(|part| Ok::<_, std::io::Error>(part.to_string()));
+            ([("content-type", "text/event-stream")], Body::from_stream(futures_util::stream::iter(parts))).into_response()
+        }
         "moved" => (StatusCode::FOUND, [("location", "https://example.com/")]).into_response(),
         _ => axum::Json(json!({"ok": true, "usage": {"input_tokens": 3, "output_tokens": 4}})).into_response(),
     };
@@ -304,11 +318,12 @@ async fn an_agent_with_no_held_token_gets_an_authentication_error() {
 }
 
 #[tokio::test]
-async fn an_expired_token_and_a_redirect_come_back_as_they_are() {
+async fn an_expired_token_and_a_redirect_keep_their_status() {
     let (rig, upstream) = relay_rig(true).await;
     rig.hold(REAL_TOKEN);
     let expired = rig.message("expired").await;
-    assert_eq!((expired.status().as_u16(), expired.text().await.expect("body")), (401, "{\"type\":\"error\"}".into()));
+    assert_eq!(expired.status(), 401);
+    assert_eq!(expired.json::<Value>().await.expect("json")["error"]["type"], "authentication_error");
     let direct = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("client");
     let moved = direct
         .post(format!("http://127.0.0.1:{}/agents/{AGENT}/anthropic/v1/messages", rig.port))
@@ -337,6 +352,31 @@ async fn a_rate_limit_says_which_and_until_when_and_nothing_about_the_account() 
         ("anthropic-ratelimit-unified-status", "rejected"),
         ("retry-after", "60"),
     ]);
+}
+
+#[tokio::test]
+async fn an_error_keeps_its_type_and_never_names_the_account() {
+    let (rig, _) = relay_rig(true).await;
+    rig.hold(REAL_TOKEN);
+    for (model, status, kind, message) in [
+        ("limited", 429, "rate_limit_error", "the claude api limits this account for now"),
+        ("expired", 401, "authentication_error", "the claude api refused the credential"),
+        ("too-long", 400, "invalid_request_error", TOO_LONG),
+        ("broken", 502, "api_error", "the claude api failed"),
+    ] {
+        let response = rig.message(model).await;
+        assert_eq!((response.status().as_u16(), &response.headers()["content-type"]), (status, &"application/json".parse().expect("value")));
+        assert_eq!(response.headers()["request-id"], "req-1");
+        let body: Value = response.json().await.expect("json");
+        assert_eq!(body, json!({"type": "error", "error": {"type": kind, "message": message}}));
+    }
+
+    let stream = rig.message("failing").await.text().await.expect("the stream");
+    let (before, event) = stream.split_once("event: error\ndata: ").expect("the error event");
+    assert_eq!(before, "event: ping\ndata: {}\n\n");
+    assert!(event.ends_with("\n\n"));
+    let event: Value = serde_json::from_str(event).expect("json");
+    assert_eq!(event["error"], json!({"type": "overloaded_error", "message": "Overloaded"}));
 }
 
 #[tokio::test]

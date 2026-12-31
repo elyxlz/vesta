@@ -15,6 +15,7 @@ mod auth;
 mod backup;
 mod channel;
 mod claude_credential;
+mod claude_errors;
 mod claude_relay;
 #[cfg(test)]
 mod claude_relay_tests;

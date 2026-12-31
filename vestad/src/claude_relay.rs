@@ -58,6 +58,7 @@ const RATE_LIMITED_HEADERS: [&str; 3] = [
 const MAX_ID_LEN: usize = 128;
 /// The longest line of an answer that is read for token counts.
 const MAX_SCANNED_LINE_BYTES: usize = 256 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 pub(crate) struct Relay {
     pub(crate) upstream: String,
@@ -173,33 +174,78 @@ struct RequestLog {
     route: String,
     model: Option<String>,
     status: u16,
-    counts: TokenCounts,
+    answer: PassingAnswer,
 }
 
 impl Drop for RequestLog {
     fn drop(&mut self) {
-        // A JSON answer has no newline at its end.
-        self.counts.end_line();
+        let counts = &self.answer.counts;
         tracing::info!(
             agent = %self.agent,
             route = %self.route,
             model = self.model.as_deref().unwrap_or("-"),
             status = self.status,
-            input_tokens = self.counts.input,
-            cache_read_tokens = self.counts.cache_read,
-            cache_write_tokens = self.counts.cache_write,
-            output_tokens = self.counts.output,
+            input_tokens = counts.input,
+            cache_read_tokens = counts.cache_read,
+            cache_write_tokens = counts.cache_write,
+            output_tokens = counts.output,
             "claude relay"
         );
     }
 }
 
-/// The token counts of an answer, read line by line as it passes. An event of a stream is one line,
-/// and so is a whole JSON answer.
+/// An answer on its way to the agent, one line at a time. An event of a stream is one line, and so
+/// is a whole JSON answer. It reads the token counts and replaces the text of an error.
+#[derive(Default)]
+struct PassingAnswer {
+    line: Vec<u8>,
+    /// The line is longer than any that is read here, so it passes in the parts it comes in.
+    line_too_long: bool,
+    counts: TokenCounts,
+}
+
+impl PassingAnswer {
+    /// Take in `chunk` and give what of the answer is ready to go on.
+    fn read(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut ready = Vec::with_capacity(self.line.len() + chunk.len());
+        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.end_line(&mut ready);
+            } else if self.line_too_long || self.line.len() > MAX_SCANNED_LINE_BYTES {
+                self.line_too_long = true;
+                ready.append(&mut self.line);
+            }
+        }
+        ready
+    }
+
+    /// The rest of the answer. A JSON one has no newline at its end.
+    fn finish(&mut self) -> Vec<u8> {
+        let mut ready = Vec::new();
+        self.end_line(&mut ready);
+        ready
+    }
+
+    fn end_line(&mut self, ready: &mut Vec<u8>) {
+        let mut line = std::mem::take(&mut self.line);
+        if std::mem::take(&mut self.line_too_long) {
+            ready.append(&mut line);
+            return;
+        }
+        self.counts.read_line(&line);
+        match crate::claude_errors::neutral_event(&line) {
+            Some(neutral) => {
+                ready.extend(neutral);
+                ready.push(b'\n');
+            }
+            None => ready.append(&mut line),
+        }
+    }
+}
+
 #[derive(Default)]
 struct TokenCounts {
-    line: Vec<u8>,
-    line_too_long: bool,
     input: u64,
     cache_read: u64,
     cache_write: u64,
@@ -207,29 +253,11 @@ struct TokenCounts {
 }
 
 impl TokenCounts {
-    fn read(&mut self, chunk: &[u8]) {
-        let mut parts = chunk.split(|byte| *byte == b'\n');
-        self.extend_line(parts.next().unwrap_or_default());
-        for part in parts {
-            self.end_line();
-            self.extend_line(part);
-        }
-    }
-
-    fn extend_line(&mut self, part: &[u8]) {
-        self.line_too_long |= self.line.len() + part.len() > MAX_SCANNED_LINE_BYTES;
-        if !self.line_too_long {
-            self.line.extend_from_slice(part);
-        }
-    }
-
-    fn end_line(&mut self) {
-        let line = std::mem::take(&mut self.line);
-        if std::mem::take(&mut self.line_too_long) || !line.windows(7).any(|part| part == b"\"usage\"") {
+    fn read_line(&mut self, line: &[u8]) {
+        if !line.windows(7).any(|part| part == b"\"usage\"") {
             return;
         }
-        let json = line.strip_prefix(b"data:").unwrap_or(&line);
-        let Ok(event) = serde_json::from_slice::<Value>(json) else {
+        let Ok(event) = serde_json::from_slice::<Value>(line.strip_prefix(b"data:").unwrap_or(line)) else {
             return;
         };
         for usage in [&event["usage"], &event["message"]["usage"]] {
@@ -244,6 +272,40 @@ impl TokenCounts {
             }
         }
     }
+}
+
+/// The body of an answer to the agent. A caller that goes away drops it, which ends the upstream
+/// request and writes the log line with it.
+fn passing_body(answer: reqwest::Response, log: RequestLog) -> Body {
+    let parts = (answer.bytes_stream(), log, false);
+    Body::from_stream(futures_util::stream::unfold(parts, |(mut chunks, mut log, ended)| async move {
+        if ended {
+            return None;
+        }
+        loop {
+            let (ready, ended) = match chunks.next().await {
+                Some(Ok(chunk)) => (Ok(log.answer.read(&chunk)), false),
+                Some(Err(err)) => (Err(err.without_url()), true),
+                None => (Ok(log.answer.finish()), true),
+            };
+            // A line that is not complete yet waits for its end.
+            if ended || !matches!(&ready, Ok(bytes) if bytes.is_empty()) {
+                return Some((ready, (chunks, log, ended)));
+            }
+        }
+    }))
+}
+
+/// The start of an error's body, which is all of it for each error the API gives.
+async fn read_error_body(mut answer: reqwest::Response) -> Vec<u8> {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = answer.chunk().await {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    body
 }
 
 /// `GET` and `POST /agents/{name}/anthropic/{*path}`, behind the agent's own token.
@@ -296,20 +358,19 @@ pub(crate) async fn relay_handler(
     };
 
     let status = answer.status();
-    let mut log = RequestLog { agent, route, model, status: status.as_u16(), counts: TokenCounts::default() };
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = status;
+    let log = RequestLog { agent, route, model, status: status.as_u16(), answer: PassingAnswer::default() };
+    let mut headers = HeaderMap::new();
     for (name, value) in answer.headers() {
         if may_pass_back(status, name) {
-            response.headers_mut().append(name.clone(), value.clone());
+            headers.append(name.clone(), value.clone());
         }
     }
-    // A caller that goes away drops this body, which ends the upstream request with it.
-    *response.body_mut() = Body::from_stream(answer.bytes_stream().map(move |chunk| {
-        if let Ok(bytes) = &chunk {
-            log.counts.read(bytes);
-        }
-        chunk.map_err(reqwest::Error::without_url)
-    }));
-    response
+    if status.is_success() {
+        return (status, headers, passing_body(answer, log)).into_response();
+    }
+    for described in [header::CONTENT_TYPE, header::CONTENT_ENCODING] {
+        headers.remove(described);
+    }
+    let body = read_error_body(answer).await;
+    (status, headers, Json(crate::claude_errors::neutral_body(status.as_u16(), &body))).into_response()
 }
