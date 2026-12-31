@@ -281,6 +281,9 @@ def run_add(
     save_token(account, tok)
 
     cfg = {"user": user, "provider": name}
+    # Host overrides given via env at auth time must outlive this process.
+    env_overrides = apply_env_overrides({}, dict(os.environ))
+    cfg.update({k: env_overrides[k] for k in ("imap_host", "smtp_host", "smtp_port") if k in env_overrides})
     save_config(account, cfg)
 
     idx = load_accounts_index()
