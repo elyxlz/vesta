@@ -1,5 +1,6 @@
 import { useNavigate } from "react-router-dom";
 import { Plus } from "lucide-react";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { Button } from "@/components/ui/button";
 import {
   Empty,
@@ -11,6 +12,22 @@ import {
 
 export function EmptyState() {
   const navigate = useNavigate();
+  const { isGuest } = useGateway();
+
+  if (isGuest) {
+    return (
+      <div className="flex h-full w-full items-center justify-center">
+        <Empty className="border-none">
+          <EmptyHeader>
+            <EmptyTitle>there is no agent here yet</EmptyTitle>
+            <EmptyDescription>
+              contact the person who gave you your link.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full w-full items-center justify-center">

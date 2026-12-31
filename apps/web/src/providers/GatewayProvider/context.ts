@@ -8,6 +8,9 @@ export interface GatewayContextValue {
   gatewayChannel: ReleaseChannel;
   gatewayAutoUpdate: boolean;
   gatewayPort: number;
+  /** The gateway's owner lets this user talk to the agents and not run the gateway. True until the
+   * first snapshot answers, so a control the user may not have never shows and then goes away. */
+  isGuest: boolean;
   versionChecked: boolean;
   updateAvailable: boolean;
   latestVersion: string | null;
@@ -37,6 +40,7 @@ export const disconnectedValue: GatewayContextValue = {
   gatewayChannel: "stable",
   gatewayAutoUpdate: true,
   gatewayPort: 0,
+  isGuest: false,
   versionChecked: true,
   updateAvailable: false,
   latestVersion: null,

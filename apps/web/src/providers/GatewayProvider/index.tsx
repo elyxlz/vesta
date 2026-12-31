@@ -5,6 +5,7 @@ import {
   devicesEqual,
   dismissGatewayUpdate as requestDismissUpdate,
   gatewayOperationsEqual,
+  isGuestGateway,
   rosterFromTree,
   rostersEqual,
   selectDevices,
@@ -36,6 +37,7 @@ import {
 const checkingValue: GatewayContextValue = {
   ...disconnectedValue,
   versionChecked: false,
+  isGuest: true,
 };
 
 function selectGateway(tree: Tree | null) {
@@ -50,6 +52,7 @@ function gatewayValues(gateway: ReturnType<typeof selectGateway>) {
       gatewayChannel: "stable" as const,
       gatewayAutoUpdate: true,
       gatewayPort: 0,
+      isGuest: true,
       updateAvailable: false,
       latestVersion: null,
       agentsFetched: false,
@@ -61,6 +64,7 @@ function gatewayValues(gateway: ReturnType<typeof selectGateway>) {
     gatewayChannel: gateway.channel,
     gatewayAutoUpdate: gateway.autoUpdate,
     gatewayPort: gateway.port,
+    isGuest: isGuestGateway(gateway),
     updateAvailable: gateway.updateAvailable,
     latestVersion: gateway.latestVersion,
     agentsFetched: true,
@@ -71,9 +75,17 @@ function gatewayValues(gateway: ReturnType<typeof selectGateway>) {
 }
 
 // Route compatibility screens inside the provider because their shared navbar reads gateway state.
-function routeContent(syncState: SyncState, children: ReactNode): ReactNode {
+// The gateway-behind screen offers the update to an operator alone, so it waits for the snapshot
+// that says who this user is, which follows the hello at once.
+function routeContent(
+  syncState: SyncState,
+  synced: boolean,
+  children: ReactNode,
+): ReactNode {
   if (syncState === "app_behind") return <AppBehindScreen />;
-  if (syncState === "gateway_behind") return <GatewayBehindScreen />;
+  if (syncState === "gateway_behind") {
+    return synced ? <GatewayBehindScreen /> : null;
+  }
   return children;
 }
 
@@ -171,7 +183,7 @@ function ConnectedGateway({
 
   return (
     <GatewayContext.Provider value={value}>
-      {routeContent(syncState, children)}
+      {routeContent(syncState, gateway !== null, children)}
     </GatewayContext.Provider>
   );
 }

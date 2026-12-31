@@ -7,7 +7,7 @@ import {
 import { useResource } from "@vesta/core/react";
 import { httpClient } from "@/api/client";
 
-export interface GatewaySetup {
+interface GatewaySetup {
   info: GatewayEndpointInfo;
   settings: GatewaySettings;
 }

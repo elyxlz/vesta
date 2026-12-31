@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { resolveProviderIdentity } from "@vesta/core";
 import { cn } from "@/lib/utils";
 import { useProvider } from "@/hooks/use-provider";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { useSelectedAgent } from "@/providers/SelectedAgentProvider/context";
 import { AgentIslandExpanded } from "./Expanded";
 import { AgentIslandCollapsed } from "./Collapsed";
@@ -27,6 +28,7 @@ const enterVariants = {
 
 export function AgentIsland() {
   const { name, error, statusLabel, orbState } = useSelectedAgent();
+  const { isGuest } = useGateway();
   const { provider, catalog } = useProvider(name);
   const providerIdentity = resolveProviderIdentity(provider, catalog);
 
@@ -56,6 +58,7 @@ export function AgentIsland() {
       statusLabel={statusLabel}
       error={error}
       providerIdentity={providerIdentity}
+      modelOnly={isGuest}
     />
   ) : (
     <AgentIslandCollapsed
@@ -63,6 +66,7 @@ export function AgentIsland() {
       orbState={orbState}
       statusLabel={statusLabel}
       error={error}
+      compact={isGuest}
     />
   );
 

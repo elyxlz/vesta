@@ -11,6 +11,7 @@ import {
   fakeAgentInfo,
   fakeAgentNode,
   fakeController,
+  fakeGatewayInfo,
   fakeTree,
 } from "@/test/fake-controller";
 import type { GatewayContextValue } from "./context";
@@ -113,6 +114,45 @@ describe("GatewayProvider", () => {
       gatewayVersion: "",
       agents: [],
     });
+  });
+
+  it.each([
+    { access: "guest" as const, isGuest: true },
+    { access: "operator" as const, isGuest: false },
+    { access: undefined, isGuest: false },
+  ])(
+    "reads the user as a guest only when the gateway says $access",
+    ({ access, isGuest }) => {
+      const gatewayInfo = fakeGatewayInfo({ access });
+      const { gateway } = mount(
+        fakeController(fakeTree({ gateway: gatewayInfo })),
+      );
+      expect(gateway().isGuest).toBe(isGuest);
+    },
+  );
+
+  // The restricted view comes first, so no operator control flashes at a guest.
+  it("holds the guest view until the first snapshot, then shows the operator's", () => {
+    const fake = fakeController(null, { syncState: "open" });
+    const { gateway } = mount(fake);
+    expect(gateway().isGuest).toBe(true);
+
+    act(() => {
+      fake.controller.replica.applySnapshot(fakeTree());
+    });
+    expect(gateway().isGuest).toBe(false);
+  });
+
+  it("holds the gateway-behind screen until the snapshot says who the user is", () => {
+    const fake = fakeController(null, { syncState: "gateway_behind" });
+    const { queryByTestId } = mount(fake);
+    expect(queryByTestId("gateway-behind")).toBeNull();
+    expect(queryByTestId("app-body")).toBeNull();
+
+    act(() => {
+      fake.controller.replica.applySnapshot(fakeTree());
+    });
+    expect(queryByTestId("gateway-behind")).not.toBeNull();
   });
 
   // A "restart to apply" flag clears once the agent is seen running a different boot, whoever

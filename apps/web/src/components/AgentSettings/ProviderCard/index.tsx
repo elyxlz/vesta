@@ -26,21 +26,15 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { providerMeta } from "@/components/ProviderPicker/providers";
 import type { ProviderKind, ProviderCatalog, ProviderInfo } from "@vesta/core";
 import { formatTokens } from "@/lib/format";
-import { errorMessage } from "@/lib/utils";
-import { useProvider } from "@/hooks/use-provider";
-import { useClaudeModels } from "@/hooks/use-claude-models";
-import { useSelectedAgent } from "@/providers/SelectedAgentProvider/context";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { useDialogs } from "@/stores/use-dialogs";
 import { useUsage } from "./use-usage";
-import { ModelDialog, ContextDialog, SignOutDialog } from "./dialogs";
+import { contextTokens } from "./context-tokens";
+import { ProviderDialogs, SignOutDialog } from "./dialogs";
+import { GuestModelCard } from "./guest-model-card";
+import { useProviderEditor } from "./use-provider-editor";
 import { UsageSection } from "./usage";
-import {
-  contextForModel,
-  fetchAgentClaudeModels,
-  setContextWindow,
-  setModel,
-  signOutProvider,
-} from "@vesta/core";
+import { signOutProvider } from "@vesta/core";
 import { httpClient } from "@/api/client";
 
 function LoadingCard() {
@@ -107,18 +101,13 @@ function ProviderIdentity({
 }) {
   const isClaude = kind === "claude";
   const { Logo } = providerMeta(kind);
-  const defaultContext = contextForModel(
-    catalog?.providers[kind],
-    provider.model ?? "",
-  )?.default;
+  const tokens = contextTokens(provider, catalog);
   const contextLabel =
-    provider.max_context_tokens != null
-      ? `${formatTokens(provider.max_context_tokens)} context`
+    tokens !== null
+      ? `${formatTokens(tokens)} context`
       : kind === "openrouter"
         ? "model context"
-        : defaultContext != null && defaultContext > 0
-          ? `${formatTokens(defaultContext)} context`
-          : "default context";
+        : "default context";
 
   return (
     <div className="flex items-center gap-3">
@@ -149,25 +138,18 @@ function ProviderIdentity({
   );
 }
 
+// A guest sees the model and the context window; the provider, its usage, and its account belong to
+// the gateway's owner.
 export function ProviderCard() {
-  const { name, agent } = useSelectedAgent();
+  const { isGuest } = useGateway();
+  return isGuest ? <GuestModelCard /> : <OperatorProviderCard />;
+}
+
+function OperatorProviderCard() {
   const openDialog = useDialogs((s) => s.setOpen);
-  // Revalidate on status change so a provider switch (which restarts the agent)
-  // is reflected here without a manual reload.
-  const { provider, catalog, refresh } = useProvider(name, agent.status);
-  // Context-window presets come from this agent's provider catalog. The context dialog needs the
-  // active provider's presets just like the setup wizard does.
-  const [modelOpen, setModelOpen] = useState(false);
-  const [contextOpen, setContextOpen] = useState(false);
+  const editor = useProviderEditor();
+  const { name, provider, catalog, applying, error, run } = editor;
   const [signOutOpen, setSignOutOpen] = useState(false);
-  const [applying, setApplying] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // The live Claude catalog for the change-model dialog, listed by the agent from its own
-  // stored credentials while the card shows Claude, so the dialog opens ready.
-  const claudeLiveModels = useClaudeModels(
-    provider?.kind === "claude" && name ? name : null,
-    (key) => fetchAgentClaudeModels(httpClient, key),
-  );
 
   const {
     usage,
@@ -193,34 +175,8 @@ export function ProviderCard() {
   // re-authenticate state (credential expired/rejected) instead of model/usage controls.
   const ready = provider.authed;
 
-  const runAction = async (action: () => Promise<void>, fallback: string) => {
-    if (!name) return;
-    setApplying(true);
-    setError(null);
-    try {
-      await action();
-      refresh();
-    } catch (e) {
-      setError(errorMessage(e, fallback));
-    } finally {
-      setApplying(false);
-    }
-  };
-
-  const applyModel = (model: string) =>
-    runAction(async () => {
-      await setModel(httpClient, name, model);
-      setModelOpen(false);
-    }, "failed to change model");
-
-  const applyContext = (tokens: number) =>
-    runAction(async () => {
-      await setContextWindow(httpClient, name, tokens);
-      setContextOpen(false);
-    }, "failed to change context window");
-
   const handleSignOut = () =>
-    runAction(async () => {
+    run(async () => {
       await signOutProvider(httpClient, name);
       setSignOutOpen(false);
     }, "failed to sign out");
@@ -273,7 +229,7 @@ export function ProviderCard() {
                 variant="outline"
                 size="sm"
                 className="flex-1"
-                onClick={() => setModelOpen(true)}
+                onClick={() => editor.setEditing("model")}
               >
                 change model
               </Button>
@@ -300,7 +256,7 @@ export function ProviderCard() {
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {ready && provider.kind !== "openrouter" && (
-                <DropdownMenuItem onClick={() => setContextOpen(true)}>
+                <DropdownMenuItem onClick={() => editor.setEditing("context")}>
                   <SlidersHorizontal className="size-4" />
                   change context
                 </DropdownMenuItem>
@@ -317,39 +273,13 @@ export function ProviderCard() {
         </div>
       </CardContent>
 
-      <ModelDialog
-        agentName={name}
-        open={modelOpen}
-        onClose={() => {
-          setModelOpen(false);
-          setError(null);
-        }}
-        applying={applying}
-        error={error}
-        provider={provider}
-        claudeLiveModels={claudeLiveModels}
-        catalog={catalog}
-        onSubmit={(model) => void applyModel(model)}
-      />
-
-      <ContextDialog
-        open={contextOpen}
-        onClose={() => {
-          setContextOpen(false);
-          setError(null);
-        }}
-        applying={applying}
-        error={error}
-        provider={provider}
-        catalog={catalog}
-        onSubmit={(tokens) => void applyContext(tokens)}
-      />
+      <ProviderDialogs editor={editor} provider={provider} />
 
       <SignOutDialog
         open={signOutOpen}
         onClose={() => {
           setSignOutOpen(false);
-          setError(null);
+          editor.clearError();
         }}
         applying={applying}
         error={error}

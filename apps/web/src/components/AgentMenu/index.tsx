@@ -51,7 +51,9 @@ export function AgentMenu() {
       if (isRunning) stop();
       else start();
     },
-    onLogs: () => goTo(`/agent/${encodeURIComponent(name)}/logs`),
+    onLogs: gateway.isGuest
+      ? undefined
+      : () => goTo(`/agent/${encodeURIComponent(name)}/logs`),
     onServices: () => setServicesOpen(true),
     onAppSettings: () => {
       void navigate("/settings");
@@ -59,10 +61,11 @@ export function AgentMenu() {
     onAgentSettings: () => goTo(`/agent/${encodeURIComponent(name)}/settings`),
     onSwitchGateway: () => openDialog("switchGateway", true),
     onRestart: () => void restart(),
-    onBackup: () => openDialog("backups", true),
-    onAuthenticate: gateway.reachable
-      ? () => openDialog("providerAuth", true)
-      : undefined,
+    onBackup: gateway.isGuest ? undefined : () => openDialog("backups", true),
+    onAuthenticate:
+      gateway.reachable && !gateway.isGuest
+        ? () => openDialog("providerAuth", true)
+        : undefined,
     isAuthenticated: !agentNeedsUser(agent.status),
     onDelete: () => openDialog("deleteAgent", true),
     // A narrow mouse window drops the navbar bell, so its history opens here.

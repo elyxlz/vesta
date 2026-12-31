@@ -38,6 +38,8 @@ interface ChatMessageAreaProps {
   historyLoaded: boolean;
   agentName: string;
   notAuthenticated: boolean;
+  // A line above the composer already says why the chat is silent, so the empty state adds none.
+  quiet: boolean;
   isTyping: boolean;
   isMobile: boolean;
   // A running conversation owns the viewport: the list is pinned to the latest message,
@@ -100,6 +102,7 @@ function ChatEmptyState({
   connected,
   historyLoaded,
   notAuthenticated,
+  quiet,
   agentName,
   bottomInset,
   isDesktop,
@@ -107,6 +110,7 @@ function ChatEmptyState({
   connected: boolean;
   historyLoaded: boolean;
   notAuthenticated: boolean;
+  quiet: boolean;
   agentName: string;
   bottomInset: number;
   isDesktop: boolean;
@@ -117,6 +121,7 @@ function ChatEmptyState({
     // sits exactly where a real last bubble does.
     return <ChatSkeleton bottomPad={bottomInset + 16} isDesktop={isDesktop} />;
   }
+  if (connected && quiet) return null;
   return (
     <div
       className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center"
@@ -226,6 +231,7 @@ export const ChatMessageArea = memo(function ChatMessageArea({
   historyLoaded,
   agentName,
   notAuthenticated,
+  quiet,
   isTyping,
   isMobile,
   scrollLocked,
@@ -308,6 +314,7 @@ export const ChatMessageArea = memo(function ChatMessageArea({
           connected={connected}
           historyLoaded={historyLoaded}
           notAuthenticated={notAuthenticated}
+          quiet={quiet}
           agentName={agentName}
           bottomInset={bottomInset}
           isDesktop={isDesktop}

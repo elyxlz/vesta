@@ -63,4 +63,15 @@ describe("GatewayBehindScreen", () => {
     mount({ gatewayOperation: null, updatedTo: "0.3.4" });
     expect(screen.getByTestId("update-progress")).toBeTruthy();
   });
+
+  it("tells a guest who to contact and offers no update", () => {
+    mount({ isGuest: true });
+    expect(screen.getByText("this gateway needs an update")).toBeTruthy();
+    expect(
+      screen.getByText("contact the person who gave you your link."),
+    ).toBeTruthy();
+    expect(screen.getAllByRole("button").map((button) => button.title)).toEqual(
+      ["disconnect"],
+    );
+  });
 });

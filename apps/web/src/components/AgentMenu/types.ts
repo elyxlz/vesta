@@ -4,13 +4,13 @@ export interface MenuState {
   showAliveActions: boolean | undefined;
   isBusy: boolean;
   onToggle: () => void;
-  onLogs: () => void;
+  onLogs?: () => void;
   onServices: () => void;
   onAppSettings: () => void;
   onAgentSettings: () => void;
   onSwitchGateway: () => void;
   onRestart: () => void;
-  onBackup: () => void;
+  onBackup?: () => void;
   onAuthenticate?: () => void;
   isAuthenticated?: boolean;
   onDelete: () => void;

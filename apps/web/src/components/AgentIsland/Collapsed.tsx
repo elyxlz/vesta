@@ -7,6 +7,8 @@ interface AgentIslandCollapsedProps {
   orbState: OrbVisualState;
   statusLabel: string;
   error: string;
+  /** Keep clear of the navbar buttons on a phone, where a guest's longer status would cover them. */
+  compact: boolean;
 }
 
 // Self-sized content view (no motion / no layoutId). The shell crossfades whole
@@ -16,10 +18,16 @@ export function AgentIslandCollapsed({
   orbState,
   statusLabel,
   error,
+  compact,
 }: AgentIslandCollapsedProps) {
   const showStatus = statusLabel && statusLabel !== "alive";
   return (
-    <div className="flex h-8 min-w-0 max-w-[min(100vw-2rem,280px)] items-center gap-1.5 px-5">
+    <div
+      className={cn(
+        "flex h-8 min-w-0 max-w-[min(100vw-2rem,280px)] items-center gap-1.5 px-5",
+        compact && "max-sm:max-w-[calc(100vw-13rem)] max-sm:px-3",
+      )}
+    >
       <div className="flex shrink-0 items-center justify-center">
         <Orb
           state={orbState}
@@ -29,13 +37,19 @@ export function AgentIslandCollapsed({
         />
       </div>
       <div className="relative -top-px flex min-w-0 flex-1 items-baseline gap-1.5">
-        <span className="min-w-0 truncate font-serif text-base font-medium leading-tight tracking-tight sm:text-lg">
+        <span
+          className={cn(
+            "min-w-0 truncate font-serif text-base font-medium leading-tight tracking-tight sm:text-lg",
+            compact && "max-w-24 shrink-0 sm:max-w-none",
+          )}
+        >
           {name}
         </span>
         {showStatus && (
           <span
             className={cn(
-              "shrink-0 whitespace-nowrap text-xs",
+              "whitespace-nowrap text-xs",
+              compact ? "min-w-0 truncate" : "shrink-0",
               error ? "text-destructive" : "text-muted-foreground",
             )}
           >

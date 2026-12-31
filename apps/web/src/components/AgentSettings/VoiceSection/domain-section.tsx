@@ -11,6 +11,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { useState } from "react";
 import { voiceUsageSummary, type VoiceDomain } from "@vesta/core";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { fetchVoiceUsage, type SettingDef, type VoiceUsage } from "@/lib/voice";
 import { CollapsibleChevronButton } from "./collapsible-chevron-button";
 import { DynamicSettings, OptionList } from "./setting-controls";
@@ -44,52 +45,86 @@ export function UsageCollapsible({
 
 // --- Domain section ---
 
+interface DomainBodyProps {
+  provider: string | null;
+  // The providers connected to this role. With two or more, the card offers the switch.
+  connected: string[];
+  onUseProvider: (provider: string) => void;
+  settings?: SettingDef[];
+  domain: VoiceDomain;
+  agentName: string | null;
+  onSettingChange: (settings: SettingDef[]) => void;
+  usageContent: React.ReactNode;
+}
+
+// What a role that is on shows below its header. The account behind a role belongs to the gateway's
+// owner, so a guest sees neither its usage nor the switch to another one.
+function DomainBody({
+  provider,
+  connected,
+  onUseProvider,
+  settings = [],
+  domain,
+  agentName,
+  onSettingChange,
+  usageContent,
+}: DomainBodyProps) {
+  const { isGuest } = useGateway();
+  const showSwitch = !isGuest && connected.length > 1;
+  const usage = isGuest ? null : usageContent;
+  if (!showSwitch && !usage && settings.length === 0) return null;
+  return (
+    <CardContent>
+      <Field orientation="vertical" className="gap-3">
+        {showSwitch && (
+          <OptionList
+            label="provider"
+            selected={provider}
+            options={connected.map((name) => ({ value: name, label: name }))}
+            onChange={onUseProvider}
+          />
+        )}
+        {usage}
+        {settings.length > 0 && (
+          <DynamicSettings
+            settings={settings}
+            section={domain}
+            agentName={agentName}
+            onSettingChange={onSettingChange}
+          />
+        )}
+      </Field>
+    </CardContent>
+  );
+}
+
 export function DomainSection({
   icon,
   title,
   description,
   configured,
-  provider,
-  connected,
-  onUseProvider,
   enabled,
   onToggleEnabled,
-  settings,
-  domain,
-  agentName,
-  onSettingChange,
-  usageContent,
-}: {
+  ...body
+}: DomainBodyProps & {
   icon: React.ReactNode;
   title: string;
   // What the role does, for a role that is not self-evident. A role with none shows a
   // warning while it is not configured.
   description?: string;
   configured: boolean;
-  provider: string | null;
-  // The providers connected to this role. With two or more, the card offers the switch.
-  connected: string[];
-  onUseProvider: (provider: string) => void;
   enabled: boolean;
   onToggleEnabled: (v: boolean) => void;
-  settings?: SettingDef[];
-  domain: VoiceDomain;
-  agentName: string | null;
-  onSettingChange: (settings: SettingDef[]) => void;
-  usageContent: React.ReactNode;
 }) {
-  const hasSettings = (settings?.length ?? 0) > 0;
-  const hasContent =
-    connected.length > 1 || Boolean(usageContent) || hasSettings;
   return (
     <Card size="sm">
       <CardHeader>
         <CardTitle>
           {icon}
           {title}
-          {provider && (
+          {body.provider && (
             <span className="text-sm text-muted-foreground font-normal">
-              {provider}
+              {body.provider}
             </span>
           )}
         </CardTitle>
@@ -110,32 +145,7 @@ export function DomainSection({
           />
         </CardAction>
       </CardHeader>
-      {configured && enabled && hasContent && (
-        <CardContent>
-          <Field orientation="vertical" className="gap-3">
-            {connected.length > 1 && (
-              <OptionList
-                label="provider"
-                selected={provider}
-                options={connected.map((name) => ({
-                  value: name,
-                  label: name,
-                }))}
-                onChange={onUseProvider}
-              />
-            )}
-            {usageContent}
-            {settings && hasSettings && (
-              <DynamicSettings
-                settings={settings}
-                section={domain}
-                agentName={agentName}
-                onSettingChange={onSettingChange}
-              />
-            )}
-          </Field>
-        </CardContent>
-      )}
+      {configured && enabled && <DomainBody {...body} />}
     </Card>
   );
 }

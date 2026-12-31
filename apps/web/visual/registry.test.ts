@@ -14,6 +14,7 @@ const GROUPS = [
   "App settings",
   "Connect",
   "Agent modals",
+  "Guest",
 ];
 
 describe("web visual registry", () => {

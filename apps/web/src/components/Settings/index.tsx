@@ -30,10 +30,7 @@ import { CredentialStorageCard } from "@/components/Settings/CredentialStorageCa
 import { GetAppsCard } from "@/components/GetApps";
 import { ConnectionControls } from "@/components/ConnectionControls";
 import { GatewayRestart } from "@/components/GatewayRestart";
-import {
-  useGatewaySetup,
-  type GatewaySetup,
-} from "@/components/Settings/use-gateway-setup";
+import { useGatewaySetup } from "@/components/Settings/use-gateway-setup";
 import { GatewayLogsViewer } from "@/components/GatewayLogsViewer";
 
 // The app-level settings surface, rendered as a page at /settings. App/client +
@@ -41,11 +38,11 @@ import { GatewayLogsViewer } from "@/components/GatewayLogsViewer";
 export function AppSettings() {
   const { theme, setTheme } = useTheme();
   const { disconnect } = useAuth();
-  const { reachable, gatewayVersion } = useGateway();
+  const { reachable, gatewayVersion, isGuest } = useGateway();
   const hostname = connectionHostname();
-  const gatewaySetup = useGatewaySetup();
   const openDialog = useDialogs((s) => s.setOpen);
   const [showLogs, setShowLogs] = useState(false);
+  const canOperate = reachable && !isGuest;
 
   return (
     <div className="mx-auto mt-4 grid w-full max-w-[48rem] grid-cols-1 gap-4 pb-6 md:auto-rows-min md:grid-cols-2">
@@ -65,7 +62,8 @@ export function AppSettings() {
 
       <StartupCard />
 
-      <GetAppsCard />
+      {/* The updates card is not there for a guest in a browser, so this one takes its place too. */}
+      <GetAppsCard className={isGuest ? "md:col-span-2" : undefined} />
 
       <Card size="sm" className="md:col-span-2">
         <CardContent>
@@ -82,17 +80,23 @@ export function AppSettings() {
             <div className="mt-2 flex flex-col gap-3">
               <div className="flex min-w-0 items-center gap-2 text-base leading-none">
                 <StatusPill showHostname={false} />
-                <span className="flex min-w-0 flex-1 items-baseline gap-1">
-                  <span className="shrink-0 text-muted-foreground">
-                    {reachable ? "connected to" : "can't reach"}
+                {isGuest ? (
+                  <span className="text-muted-foreground">
+                    {reachable ? "connected" : "can't reach the gateway"}
                   </span>
-                  <span className="min-w-0 truncate font-medium text-foreground">
-                    {hostname}
+                ) : (
+                  <span className="flex min-w-0 flex-1 items-baseline gap-1">
+                    <span className="shrink-0 text-muted-foreground">
+                      {reachable ? "connected to" : "can't reach"}
+                    </span>
+                    <span className="min-w-0 truncate font-medium text-foreground">
+                      {hostname}
+                    </span>
                   </span>
-                </span>
+                )}
               </div>
               <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end">
-                {reachable && (
+                {canOperate && (
                   <Button
                     variant="outline"
                     className="w-full shrink-0 whitespace-nowrap sm:w-auto"
@@ -102,7 +106,7 @@ export function AppSettings() {
                     view logs
                   </Button>
                 )}
-                {reachable && <GatewayRestart />}
+                {canOperate && <GatewayRestart />}
                 <Button
                   variant="outline"
                   className="w-full shrink-0 whitespace-nowrap sm:w-auto"
@@ -121,21 +125,29 @@ export function AppSettings() {
                 </Button>
               </div>
             </div>
-            <ConnectionControls />
-            {gatewaySetup && <GatewaySetupFields setup={gatewaySetup} />}
+            {!isGuest && (
+              <>
+                <ConnectionControls />
+                <GatewaySetupFields />
+              </>
+            )}
           </MenuSection>
         </CardContent>
       </Card>
 
       <DevicesCard />
 
-      <GatewayLogsViewer open={showLogs} onOpenChange={setShowLogs} />
+      {!isGuest && (
+        <GatewayLogsViewer open={showLogs} onOpenChange={setShowLogs} />
+      )}
     </div>
   );
 }
 
 // The read-only daemon setup rows (lan, tunnel) of the gateway card.
-function GatewaySetupFields({ setup }: { setup: GatewaySetup }) {
+function GatewaySetupFields() {
+  const setup = useGatewaySetup();
+  if (!setup) return null;
   return (
     <div className="mt-4 flex flex-col gap-3">
       <Field orientation="horizontal" className="items-center justify-between">

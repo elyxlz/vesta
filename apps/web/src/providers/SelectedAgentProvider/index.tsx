@@ -3,6 +3,7 @@ import { useAgentVisualStatus, useResource } from "@vesta/core/react";
 import { useRestartPending } from "@/stores/use-restart-pending";
 import type { AgentRequest, AgentRow } from "@vesta/core";
 import { errorMessage } from "@/lib/utils";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { useController } from "@/providers/ControllerProvider/context";
 import { SelectedAgentContext } from "./context";
 import type { SelectedAgentContextValue } from "./context";
@@ -27,11 +28,13 @@ export function SelectedAgentProvider({
 }) {
   const name = agent.name;
   const { requests } = useController();
+  const { isGuest } = useGateway();
   const clearRestartPending = useRestartPending((s) => s.clearPending);
   const { label, orbState, request, error } = useAgentVisualStatus(
     useController(),
     agent,
     agent.activityState,
+    isGuest ? "guest" : "operator",
   );
   // Long-running work started anywhere disables the actions here too, not just work this tab began.
   const isBusy = request !== "idle" || agent.operation !== null;
@@ -87,7 +90,7 @@ export function SelectedAgentProvider({
     data: backupList,
     error: backupsError,
     reload,
-  } = useResource(name, (key) => listBackups(httpClient, key));
+  } = useResource(isGuest ? null : name, (key) => listBackups(httpClient, key));
   const backups = backupList ?? [];
   const backupsFailed = backupsError !== null;
   const refreshBackups = useCallback(() => {

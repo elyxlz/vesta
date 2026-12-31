@@ -37,7 +37,7 @@ export function AgentNavbar({
   swipeProgress: MotionValue<number>;
 }) {
   const { connected } = useAuth();
-  const { reachable } = useGateway();
+  const { reachable, isGuest } = useGateway();
   const { name, agent, restart } = useSelectedAgent();
   const openDialog = useDialogs((s) => s.setOpen);
   const navigate = useNavigate();
@@ -108,7 +108,7 @@ export function AgentNavbar({
         trailing={
           connected ? (
             <AgentNavbarTrailing
-              reachable={reachable}
+              canSignIn={reachable && !isGuest}
               agentStatus={agent.status}
               isMobile={isMobile}
               restartPending={restartPending}
@@ -174,7 +174,7 @@ function AgentNavbarLeading({
 }
 
 function AgentNavbarTrailing({
-  reachable,
+  canSignIn,
   agentStatus,
   isMobile,
   restartPending,
@@ -184,7 +184,7 @@ function AgentNavbarTrailing({
   showChatButton,
   onExpandChat,
 }: {
-  reachable: boolean;
+  canSignIn: boolean;
   agentStatus: AgentStatus;
   isMobile: boolean;
   restartPending: boolean;
@@ -194,7 +194,7 @@ function AgentNavbarTrailing({
   showChatButton: boolean;
   onExpandChat: () => void;
 }) {
-  const needsAuth = agentNeedsUser(agentStatus) && reachable;
+  const needsAuth = agentNeedsUser(agentStatus) && canSignIn;
 
   return (
     <div className="flex items-center gap-2">
