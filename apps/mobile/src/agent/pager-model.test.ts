@@ -9,6 +9,7 @@ describe("agent pager", () => {
         showNotificationsPage: false,
         showLogsPage: false,
         access: "operator",
+        servesGuests: false,
       }),
     ).toEqual(["chat", "dashboard"]);
     expect(
@@ -17,6 +18,7 @@ describe("agent pager", () => {
         showNotificationsPage: true,
         showLogsPage: true,
         access: "operator",
+        servesGuests: false,
       }),
     ).toEqual(["chat", "notifications", "logs"]);
   });
@@ -28,6 +30,7 @@ describe("agent pager", () => {
         showNotificationsPage: false,
         showLogsPage: false,
         access: "operator",
+        servesGuests: false,
       }),
     ).toEqual(["chat"]);
   });
@@ -41,8 +44,21 @@ describe("agent pager", () => {
           showNotificationsPage: true,
           showLogsPage: true,
           access,
+          servesGuests: false,
         }),
       ).toEqual(["chat", "dashboard", "notifications"]);
     },
   );
+
+  it("leaves the dashboard out on a gateway set up for guests", () => {
+    expect(
+      getAgentPageKeys({
+        showDashboardPage: true,
+        showNotificationsPage: true,
+        showLogsPage: true,
+        access: "operator",
+        servesGuests: true,
+      }),
+    ).toEqual(["chat", "notifications", "logs"]);
+  });
 });

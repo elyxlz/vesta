@@ -2,7 +2,6 @@ import { useState } from "react";
 import { StyleSheet, View } from "react-native";
 import {
   dismissGatewayUpdate,
-  gatewayOperationLabel,
   triggerGatewayUpdate,
   type GatewayOperation,
 } from "@vesta/core";
@@ -16,25 +15,19 @@ import { usePreferences } from "@/preferences/PreferencesProvider";
 import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
 import { useGatewayOperation } from "./gateway-operation-context";
-import { operationCopy } from "./gateway-operation-model";
+import { landingCopy, operationCopy } from "./gateway-operation-model";
 
 // One sheet over the brand hero for everything the gateway does to itself: the update it needs,
 // the operation while it runs, and the moment it lands. The gate keeps it presented throughout.
 export function GatewayUpdateSheet() {
   const { operation, updatedTo, restarted } = useGatewayOperation();
+  const { access } = useRoster();
   if (operation !== null) return <OperationBody operation={operation} />;
   if (updatedTo !== null || restarted) {
     return (
-      <LandingBody
-        title={
-          updatedTo === null ? "Gateway restarted" : `Updated to v${updatedTo}`
-        }
-        detail={
-          updatedTo === null
-            ? "Everything is back and your agents are connected."
-            : "Your gateway is running the new version."
-        }
-      />
+      <AuthSheet gap={20}>
+        <SheetCopy {...landingCopy(updatedTo, access)} />
+      </AuthSheet>
     );
   }
   return <UpdateNeededBody />;
@@ -63,9 +56,10 @@ function SheetCopy({ title, detail }: { title: string; detail?: string }) {
 function OperationBody({ operation }: { operation: GatewayOperation }) {
   const { colors } = usePreferences();
   const { api } = useSession();
+  const { access } = useRoster();
   const [retrying, setRetrying] = useState(false);
   const failed = operation.phase === "failed";
-  const { title, detail } = operationCopy(operation);
+  const { title, detail, progress } = operationCopy(operation, access);
 
   // The flag covers only the request itself; once vestad answers, the operation's phase owns this
   // sheet. A granted retry that kept the flag would leave a second failure's retry stuck.
@@ -107,18 +101,10 @@ function OperationBody({ operation }: { operation: GatewayOperation }) {
         >
           <LoadingSpinner size="small" color={colors.interactive} />
           <Text style={[styles.statusText, { color: colors.tertiaryText }]}>
-            {gatewayOperationLabel(operation)}
+            {progress}
           </Text>
         </View>
       )}
-    </AuthSheet>
-  );
-}
-
-function LandingBody({ title, detail }: { title: string; detail: string }) {
-  return (
-    <AuthSheet gap={20}>
-      <SheetCopy title={title} detail={detail} />
     </AuthSheet>
   );
 }

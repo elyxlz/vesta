@@ -13,7 +13,7 @@ import {
 import { useProviderDraft } from "@/agent/settings/provider-draft";
 import { ProviderStepScreen } from "@/agent/settings/provider-steps";
 import { FormSectionSkeleton } from "@/components/ui/form-section-skeleton";
-import { OperatorOnly } from "@/session/operator-only";
+import { SignInOnly } from "@/session/operator-only";
 
 function ProviderSignIn() {
   const { name } = useAgent();
@@ -59,8 +59,8 @@ function ProviderSignIn() {
 
 export default function ProviderSignInScreen() {
   return (
-    <OperatorOnly>
+    <SignInOnly>
       <ProviderSignIn />
-    </OperatorOnly>
+    </SignInOnly>
   );
 }

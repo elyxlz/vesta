@@ -4,6 +4,7 @@ import {
   createBackup,
   deleteAgent,
   getProvider,
+  hostSignInLine,
   resolveProviderIdentity,
   restartAgent,
   startAgent,
@@ -34,6 +35,7 @@ import {
   FormSection,
   SwitchRow,
 } from "@/components/ui/Form";
+import { Text } from "@/components/ui/Typography";
 import { usePreferences } from "@/preferences/PreferencesProvider";
 import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
@@ -43,9 +45,10 @@ function AgentSettingsContent() {
   const queryClient = useQueryClient();
   const { api } = useSession();
   const { name, agent, activityState } = useAgent();
-  const { access } = useRoster();
+  const { access, servesGuests } = useRoster();
   const operator = access === "operator";
   const preferences = usePreferences();
+  const { colors } = preferences;
   const { showError } = useToast();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const stopped = agent?.status === "stopped";
@@ -132,6 +135,10 @@ function AgentSettingsContent() {
             >
               <ProviderPill identity={providerIdentity} />
             </Pressable>
+          ) : needsProvider && servesGuests ? (
+            <Text style={[styles.hostLine, { color: colors.secondaryText }]}>
+              {hostSignInLine(name)}
+            </Text>
           ) : needsProvider ? (
             <Button icon="flash-outline" onPress={() => open("provider")}>
               {provider?.kind === "none"
@@ -180,14 +187,16 @@ function AgentSettingsContent() {
         ) : null}
       </FormGroup>
       <FormSection title="Pages">
-        <SwitchRow
-          label="Dashboard"
-          detail="Tasks, reminders, and more."
-          value={preferences.showDashboardPage}
-          onValueChange={(value) =>
-            void preferences.update({ showDashboardPage: value })
-          }
-        />
+        {servesGuests ? null : (
+          <SwitchRow
+            label="Dashboard"
+            detail="Tasks, reminders, and more."
+            value={preferences.showDashboardPage}
+            onValueChange={(value) =>
+              void preferences.update({ showDashboardPage: value })
+            }
+          />
+        )}
         <SwitchRow
           label="Notifications"
           detail="Everything this agent was told."
@@ -224,10 +233,12 @@ function AgentSettingsContent() {
               label={sectionTitle("files")}
               onPress={() => open("files")}
             />
-            <FormRow
-              label={sectionTitle("host-access")}
-              onPress={() => open("host-access")}
-            />
+            {servesGuests ? null : (
+              <FormRow
+                label={sectionTitle("host-access")}
+                onPress={() => open("host-access")}
+              />
+            )}
           </FormSection>
           <FormSection
             title="Backups"
@@ -324,4 +335,5 @@ export default function AgentSettingsScreen() {
 const styles = StyleSheet.create({
   content: { gap: 24, paddingBottom: 80 },
   identityCard: { paddingVertical: 20 },
+  hostLine: { fontSize: 15, lineHeight: 21, textAlign: "center" },
 });

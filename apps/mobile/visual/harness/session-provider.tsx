@@ -21,6 +21,7 @@ import {
   SessionProvider as ProductionSessionProvider,
   useSession as useProductionSession,
 } from "../../src/session/SessionProvider";
+import { connectionKeyOf } from "../../src/session/session-model";
 import {
   WHATS_NEW_LAST_SEEN_KEY,
   visualAccess,
@@ -496,6 +497,7 @@ function fixtureFor(path: string): unknown {
 function createVisualApi(): ApiClient {
   const base = createApiClient({
     getConnection: () => visualConnection,
+    getConnectionKey: () => connectionKeyOf(visualConnection, 0),
     onConnectionChange: async () => undefined,
     onSessionExpired: async () => undefined,
   });
@@ -528,6 +530,8 @@ function FixtureProvider({ children }: { children: ReactNode }) {
     return {
       status: "connected",
       connection: visualConnection,
+      connectionKey: connectionKeyOf(visualConnection, 0),
+      sessionEnded: false,
       api,
       recentGateways: [],
       refreshAccessToken: async () => true,

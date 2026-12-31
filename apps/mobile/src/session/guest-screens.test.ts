@@ -5,6 +5,7 @@ import type { AgentRow, GatewayAccess } from "@vesta/core";
 import GatewayLogsScreen from "../../app/gateway-logs";
 import HomeScreen from "../../app/index";
 import NewAgentScreen from "../../app/new-agent";
+import ConnectActionsScreen from "../../app/(connect)/connect-actions";
 import AppSettingsScreen from "../../app/settings";
 import AgentDetailScreen from "../../app/agent/[name]/(settings)/details/[section]";
 import AgentFileScreen from "../../app/agent/[name]/(settings)/file";
@@ -14,11 +15,14 @@ import ProviderContextScreen from "../../app/agent/[name]/(settings)/provider/co
 import ProviderModelScreen from "../../app/agent/[name]/(settings)/provider/model";
 import ProviderSignInScreen from "../../app/agent/[name]/(settings)/provider/sign-in";
 import AgentSettingsScreen from "../../app/agent/[name]/(settings)/settings";
+import { SESSION_ENDED } from "../api/connection-link";
 import { AgentStatusBadge } from "../components/AgentStatus";
 import { GatewayUpdateSheet } from "../controller/gateway-update-sheet";
 
 const fixture = vi.hoisted(() => ({
   access: "guest" as GatewayAccess | undefined,
+  servesGuests: false,
+  sessionEnded: false,
   agents: [] as AgentRow[],
   params: {} as Record<string, string>,
   authed: true,
@@ -140,12 +144,14 @@ vi.mock("@/session/SessionProvider", () => ({
   useSession: () => ({
     api: {},
     status: "connected",
+    sessionEnded: fixture.sessionEnded,
     connection: { url: "https://gateway.example" },
   }),
 }));
 vi.mock("@/session/RosterProvider", () => ({
   useRoster: () => ({
     access: fixture.access,
+    servesGuests: fixture.servesGuests,
     agents: fixture.agents,
     agentsReady: true,
     reachable: true,
@@ -254,6 +260,8 @@ const read = (screen: ComponentType) =>
 
 beforeEach(() => {
   fixture.access = "guest";
+  fixture.servesGuests = false;
+  fixture.sessionEnded = false;
   fixture.agents = [];
   fixture.params = { name: "aria" };
   fixture.authed = true;
@@ -441,6 +449,70 @@ describe("model and context steps", () => {
       expect(read(screen)).toBe("[redirect to provider choice]");
     },
   );
+});
+
+describe("the operator of a gateway set up for guests", () => {
+  const LINE = "aria is not signed in. Sign-in is done on the host.";
+
+  beforeEach(() => {
+    fixture.access = "operator";
+    fixture.servesGuests = true;
+  });
+
+  it("gets no dashboard and no host folders in the settings", () => {
+    const text = read(AgentSettingsScreen);
+    expect(text).not.toContain("[Dashboard]");
+    expect(text).not.toContain("[Host access]");
+    expect(text).toContain("[Files]");
+    expect(text).toContain("[Manage backups]");
+  });
+
+  it("reads where sign-in is done in place of a sign-in button", () => {
+    fixture.authed = false;
+    const text = read(AgentSettingsScreen);
+    expect(text).toContain(LINE);
+    expect(text).not.toContain("Sign in again");
+  });
+
+  it("reads the same line in the provider section", () => {
+    fixture.authed = false;
+    fixture.params = { name: "aria", section: "provider" };
+    expect(read(AgentDetailScreen)).toBe(`Not available right now${LINE}`);
+  });
+
+  it("opens no host access section", () => {
+    fixture.params = { name: "aria", section: "host-access" };
+    expect(read(AgentDetailScreen)).toBe("");
+  });
+
+  it.each([
+    ["provider choice", ProviderChooseScreen],
+    ["provider sign-in", ProviderSignInScreen],
+  ])("opens nothing on %s", (_name, screen) => {
+    expect(read(screen)).toBe("");
+    expect(fixture.requested).toEqual([]);
+  });
+
+  it.each([
+    ["model", ProviderModelScreen],
+    ["context", ProviderContextScreen],
+  ])("never goes from the %s step to the provider choice", (_name, screen) => {
+    fixture.authed = false;
+    expect(read(screen)).toBe("");
+  });
+});
+
+describe("the connect screen", () => {
+  it("says nothing extra on a first visit", () => {
+    expect(read(ConnectActionsScreen)).toBe("[Connect to Vesta]");
+  });
+
+  it("says why the user is back when the gateway ended the session", () => {
+    fixture.sessionEnded = true;
+    expect(read(ConnectActionsScreen)).toBe(
+      `${SESSION_ENDED}[Connect to Vesta]`,
+    );
+  });
 });
 
 describe("the required gateway update", () => {

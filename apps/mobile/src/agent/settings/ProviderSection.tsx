@@ -3,6 +3,7 @@ import { StyleSheet, View } from "react-native";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   guestChatLine,
+  hostSignInLine,
   resolveProviderIdentity,
   signOutProvider,
 } from "@vesta/core";
@@ -28,12 +29,13 @@ import { useSession } from "@/session/SessionProvider";
 
 // An agent that needs a provider opens straight on the provider choice. A signed-in agent shows
 // what it runs on, and each row pushes the one step that changes it. A guest
-// gets the model and the context window alone.
+// gets the model and the context window alone. On a gateway set up for guests, sign-in is done on the
+// host, so its operator changes no provider here.
 export function ProviderSection() {
   const queryClient = useQueryClient();
   const { api } = useSession();
   const { name } = useAgent();
-  const { access } = useRoster();
+  const { access, servesGuests } = useRoster();
   const guest = access === "guest";
   const { showError } = useToast();
   const { resource, signedInKind } = useProviderResource();
@@ -70,11 +72,15 @@ export function ProviderSection() {
   }
 
   if (signedInKind === null) {
-    if (guest) {
+    if (guest || servesGuests) {
       return (
         <EmptyState
           title="Not available right now"
-          detail={guestChatLine(name, "not_authenticated", null)}
+          detail={
+            guest
+              ? guestChatLine(name, "not_authenticated", null)
+              : hostSignInLine(name)
+          }
         />
       );
     }
@@ -104,7 +110,7 @@ export function ProviderSection() {
             leading={<ProviderLogo kind={signedInKind} size={24} />}
             label="Provider"
             value={identity?.providerName ?? signedInKind}
-            onPress={() => openStep("choose")}
+            onPress={servesGuests ? undefined : () => openStep("choose")}
           />
         )}
         <FormRow

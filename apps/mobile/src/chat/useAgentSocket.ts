@@ -25,7 +25,6 @@ import {
 } from "@vesta/core/react";
 import { usePreferences } from "@/preferences/PreferencesProvider";
 import { useSession } from "@/session/SessionProvider";
-import { connectionKeyOf } from "@/session/session-model";
 import {
   agentActivitySnapshotsEqual,
   selectAgentActivitySnapshot,
@@ -64,8 +63,8 @@ export function useAgentSocket(
   controller: Controller | null,
 ) {
   const preferences = usePreferences();
-  const { connection } = useSession();
-  const key = agentHoldKey(name, connectionKeyOf(connection) ?? "");
+  const { connectionKey } = useSession();
+  const key = agentHoldKey(name, connectionKey ?? "");
   const naturalPacing = preferences.naturalChatPacingForAgent(name);
   // Read by the session at each pacing step, so a preference flip lands without a rebuild.
   const naturalPacingRef = useRef(naturalPacing);

@@ -23,3 +23,10 @@ export function OperatorOnly({ children }: { children: ReactNode }) {
   if (access === undefined) return <LoadingState />;
   return access === "operator" ? children : <RouteExit />;
 }
+
+// A step of the agent's sign-in. A gateway set up for guests refuses it to its operator too, since
+// sign-in is done on the host there.
+export function SignInOnly({ children }: { children: ReactNode }) {
+  const { servesGuests } = useRoster();
+  return <OperatorOnly>{servesGuests ? <RouteExit /> : children}</OperatorOnly>;
+}

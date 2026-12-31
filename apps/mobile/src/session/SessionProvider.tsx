@@ -26,7 +26,7 @@ import {
   saveRecentGateway,
 } from "@/storage/recent-gateways";
 import {
-  changesGateway,
+  createConnectionStore,
   rotatedStoredConnection,
 } from "@/session/session-model";
 
@@ -35,6 +35,10 @@ type SessionStatus = "booting" | "disconnected" | "connected";
 interface SessionValue {
   status: SessionStatus;
   connection: ConnectionConfig | null;
+  // What per-gateway state is keyed by; see `connectionKeyOf`.
+  connectionKey: string | null;
+  // The gateway refused this device's session, so the connect screen says why the user is there.
+  sessionEnded: boolean;
   api: ApiClient;
   recentGateways: RecentGateway[] | null;
   refreshAccessToken: () => Promise<boolean>;
@@ -46,73 +50,85 @@ interface SessionValue {
 
 const SessionContext = createContext<SessionValue | null>(null);
 
-interface CommitConnectionOptions {
-  connectKey?: string;
-  touchRecent?: boolean;
-}
-
-class ConnectionStore {
-  private connection: ConnectionConfig | null = null;
-
-  read(): ConnectionConfig | null {
-    return this.connection;
-  }
-
-  write(connection: ConnectionConfig | null): void {
-    this.connection = connection;
-  }
-}
-
 export function SessionProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<SessionStatus>("booting");
   const [connection, setConnection] = useState<ConnectionConfig | null>(null);
+  const [connectionKey, setConnectionKey] = useState<string | null>(null);
+  const [sessionEnded, setSessionEnded] = useState(false);
   const [recentGateways, setRecentGateways] = useState<RecentGateway[] | null>(
     null,
   );
-  const [connectionStore] = useState(() => new ConnectionStore());
+  const [connectionStore] = useState(createConnectionStore);
 
-  const commitConnection = useCallback(
-    async (
+  // Shows what the store holds now, so the connection and its key always move together.
+  const publish = useCallback(() => {
+    const current = connectionStore.read();
+    setConnection(current);
+    setConnectionKey(connectionStore.key());
+    setStatus(current ? "connected" : "disconnected");
+  }, [connectionStore]);
+
+  const rememberGateway = useCallback(
+    (
       next: ConnectionConfig,
-      options: CommitConnectionOptions = {},
-    ): Promise<void> => {
-      const current = connectionStore.read();
-      if (changesGateway(current, next)) {
-        queryClient.clear();
-      }
-      await writeConnection(next);
-      connectionStore.write(next);
-      setConnection(next);
-      setStatus("connected");
-      void saveRecentGateway(next, {
-        connectKey: options.connectKey,
-        touch: options.touchRecent ?? false,
-      })
+      options: { connectKey?: string; touch: boolean },
+    ) => {
+      void saveRecentGateway(next, options)
         .then(setRecentGateways)
         .catch((cause: unknown) =>
           console.warn("Could not save recent gateway:", cause),
         );
     },
-    [connectionStore, queryClient],
+    [],
+  );
+
+  const rotateConnection = useCallback(
+    async (next: ConnectionConfig): Promise<void> => {
+      await writeConnection(next);
+      connectionStore.write(next);
+      publish();
+      rememberGateway(next, { touch: false });
+    },
+    [connectionStore, publish, rememberGateway],
+  );
+
+  // A connect by the user drops every answer the last credential got, on the same gateway too.
+  const signIn = useCallback(
+    async (next: ConnectionConfig, connectKey?: string): Promise<void> => {
+      await writeConnection(next);
+      queryClient.clear();
+      connectionStore.signIn(next);
+      setSessionEnded(false);
+      publish();
+      rememberGateway(next, { connectKey, touch: true });
+    },
+    [connectionStore, publish, queryClient, rememberGateway],
   );
 
   const disconnect = useCallback(async (): Promise<void> => {
     queryClient.clear();
     connectionStore.write(null);
-    setConnection(null);
-    setStatus("disconnected");
+    setSessionEnded(false);
+    publish();
     await clearStoredConnection();
-  }, [connectionStore, queryClient]);
+  }, [connectionStore, publish, queryClient]);
+
+  const endSession = useCallback(async (): Promise<void> => {
+    const cleared = disconnect();
+    setSessionEnded(true);
+    await cleared;
+  }, [disconnect]);
 
   const api = useMemo(
     () =>
       createApiClient({
         getConnection: () => connectionStore.read(),
-        onConnectionChange: commitConnection,
-        onSessionExpired: disconnect,
+        getConnectionKey: () => connectionStore.key(),
+        onConnectionChange: rotateConnection,
+        onSessionExpired: endSession,
       }),
-    [commitConnection, connectionStore, disconnect],
+    [connectionStore, endSession, rotateConnection],
   );
 
   useEffect(() => {
@@ -128,8 +144,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (!active) return;
 
       connectionStore.write(stored);
-      setConnection(stored);
-      setStatus(stored ? "connected" : "disconnected");
+      publish();
 
       try {
         const recent = stored
@@ -146,7 +161,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  }, [connectionStore]);
+  }, [connectionStore, publish]);
 
   // The background device-context poll may refresh the session and write SecureStore while the app
   // is suspended; adopt those tokens on foreground so the next in-app refresh presents the live one.
@@ -158,24 +173,21 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       );
       if (!rotated) return;
       connectionStore.write(rotated);
-      setConnection(rotated);
+      publish();
     };
     const sub = AppState.addEventListener("change", (state) => {
       if (state === "active") void adopt();
     });
     return () => sub.remove();
-  }, [connectionStore]);
+  }, [connectionStore, publish]);
 
   const connectLink = useCallback(
     async (link: string): Promise<void> => {
       const parsed = parseConnectLink(link);
       if (!parsed.ok) throw new Error(parsed.message);
-      await commitConnection(await connectWithKey(parsed.url, parsed.key), {
-        connectKey: parsed.key,
-        touchRecent: true,
-      });
+      await signIn(await connectWithKey(parsed.url, parsed.key), parsed.key);
     },
-    [commitConnection],
+    [signIn],
   );
 
   const connectRecentGateway = useCallback(
@@ -194,12 +206,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       } else {
         next = await resumeGatewaySession(credential.connection);
       }
-      await commitConnection(next, {
-        connectKey: credential.connectKey,
-        touchRecent: true,
-      });
+      await signIn(next, credential.connectKey);
     },
-    [commitConnection],
+    [signIn],
   );
 
   const forgetRecentGateway = useCallback(async (id: string): Promise<void> => {
@@ -210,6 +219,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     () => ({
       status,
       connection,
+      connectionKey,
+      sessionEnded,
       api,
       recentGateways,
       refreshAccessToken: api.forceRefresh,
@@ -221,6 +232,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     [
       status,
       connection,
+      connectionKey,
+      sessionEnded,
       api,
       recentGateways,
       connectLink,

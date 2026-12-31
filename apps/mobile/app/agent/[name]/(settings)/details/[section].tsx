@@ -38,7 +38,7 @@ export default function AgentDetailScreen() {
   const { colors } = usePreferences();
   const section =
     typeof parameters.section === "string" ? parameters.section : "general";
-  const { access } = useRoster();
+  const { access, servesGuests } = useRoster();
   const found = findSection(section);
   // General was folded into Settings, and a guest has no page for an operator's section, so both
   // links end on Settings.
@@ -47,6 +47,7 @@ export default function AgentDetailScreen() {
   if (access === "guest" && (!found || !sectionOpenToGuest(found))) {
     return <RouteExit />;
   }
+  if (servesGuests && section === "host-access") return <RouteExit />;
   const title = sectionTitle(section, access);
   const Section = found ? SECTION_CONTENT[found.key] : null;
   return (

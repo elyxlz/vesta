@@ -14,7 +14,6 @@ import {
   useUpdateResolution,
 } from "@vesta/core/react";
 import { useSession } from "@/session/SessionProvider";
-import { connectionKeyOf } from "@/session/session-model";
 import { buildController } from "./build-controller";
 import { deviceIdentity } from "./device-identity";
 import { controllerGateAction, type GateInput } from "./controller-gate";
@@ -44,11 +43,11 @@ const selectGatewayVersion = (tree: Tree | null) => tree?.gateway.version ?? "";
 
 // Owns the single sync controller's lifetime. The pure gate (controller-gate) decides build
 // vs. close from (connected, foreground); AppState drives foreground. The build effect keys on
-// the gateway identity (connectionKeyOf), not the connection object: a token rotation preserves
-// the key and reauths in-band (the reauth poll below), only a gateway switch rebuilds.
+// the session's connection key, not the connection object: a token rotation preserves the key and
+// reauths in-band (the reauth poll below), only a connect by the user rebuilds.
 // Backgrounding closes the socket; returning to foreground builds a new epoch.
 function ConnectedController({ children }: { children: ReactNode }) {
-  const { connection, api } = useSession();
+  const { connectionKey, api } = useSession();
   const router = useRouter();
   const segments = useSegments();
   const [signal] = useState(createAppStateForegroundSignal);
@@ -56,7 +55,6 @@ function ConnectedController({ children }: { children: ReactNode }) {
   const [device, setDevice] = useState<
     { id: string; descriptor: string } | undefined
   >(undefined);
-  const connectionKey = connectionKeyOf(connection);
 
   // Resolve this device's identity once (the id lives in AsyncStorage). When it lands it enters the
   // build effect's deps, rebuilding the controller so /sync reports the device.

@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   agentHoldKey,
+  agentNeedsUser,
   TRIM_HISTORY_SETTLE_MS,
   conversationPhase,
   fetchVoiceStatus,
   guestChatLine,
+  hostSignInLine,
+  type AgentRow,
+  type GatewayAccess,
   type OrbMotion,
 } from "@vesta/core";
 import { StyleSheet, View, useWindowDimensions } from "react-native";
@@ -55,7 +59,6 @@ import { ChatTranscript } from "@/agent/chat/chat-transcript";
 import { ScrollToBottomButton } from "@/agent/chat/scroll-to-bottom-button";
 import { useTranscriptWordHaptics } from "@/agent/chat/use-transcript-word-haptics";
 import { agentHolds } from "@/holds/agent-holds";
-import { connectionKeyOf } from "@/session/session-model";
 
 const COMPOSER_SURFACE_PADDING = 8;
 // Space kept below the composer: above the home indicator while the keyboard
@@ -69,18 +72,32 @@ const COMPOSER_KEYBOARD_GAP = 10;
 const COMPOSER_INSET_CLOSED_FRACTION = 0.08;
 const COMPOSER_INSET_OPEN = 12;
 
+// Why the agent is silent, for a user who cannot fix it from this app: a guest, and the operator of
+// a gateway set up for guests, where sign-in is done on the host.
+function chatStatusLine(
+  { name, status, rateLimited }: AgentRow,
+  user: { access: GatewayAccess | undefined; servesGuests: boolean },
+): string | null {
+  if (user.access === "guest") {
+    return guestChatLine(name, status, rateLimited ?? null);
+  }
+  return user.servesGuests && agentNeedsUser(status)
+    ? hostSignInLine(name)
+    : null;
+}
+
 export default function ChatPage() {
   const insets = useSafeAreaInsets();
   const composerInsetClosed =
     useWindowDimensions().width * COMPOSER_INSET_CLOSED_FRACTION;
   const { agent, socket, name } = useAgent();
-  const { api, connection } = useSession();
-  const { access } = useRoster();
+  const { api, connectionKey } = useSession();
+  const { access, servesGuests } = useRoster();
   const { showError } = useToast();
   const { colors } = usePreferences();
   // The draft and armed reply live in a per-agent hold, so popping back to home (or switching
   // agents) never discards half-typed input; a successful send clears the cell via setInput("").
-  const holdKey = agentHoldKey(name, connectionKeyOf(connection) ?? "");
+  const holdKey = agentHoldKey(name, connectionKey ?? "");
   const [input, setInputState] = useState(
     () => agentHolds.composer.read(holdKey)?.draft ?? "",
   );
@@ -152,8 +169,8 @@ export default function ChatPage() {
     scrollOffset,
   );
   const rows = useMemo(
-    () => createInvertedChatRows(socket.events, socket.isTyping),
-    [socket.events, socket.isTyping],
+    () => createInvertedChatRows(socket.events, socket.isTyping, access),
+    [socket.events, socket.isTyping, access],
   );
 
   // Settled at the latest message: paged-in history far above the viewport (held for the whole
@@ -175,11 +192,9 @@ export default function ChatPage() {
     speechToText.data?.configured && speechToText.data.enabled,
   );
   const canSend = socket.connected && agent?.status === "alive";
-  // A guest reads why the agent is silent here, since the sign-in and the limit are not theirs.
-  const guestLine =
-    access === "guest" && agent
-      ? guestChatLine(name, agent.status, agent.rateLimited ?? null)
-      : null;
+  const statusLine = agent
+    ? chatStatusLine(agent, { access, servesGuests })
+    : null;
   const canSendRef = useRef(canSend);
   useEffect(() => {
     canSendRef.current = canSend;
@@ -382,7 +397,7 @@ export default function ChatPage() {
         rows={rows}
         agentName={name}
         canSpeak={speechEnabled}
-        welcome={guestLine === null}
+        welcome={statusLine === null}
         historyLoaded={socket.historyLoaded}
         loadingMore={socket.loadingMore}
         composerInset={composerInset}
@@ -446,15 +461,15 @@ export default function ChatPage() {
                   />
                 ) : (
                   <>
-                    {guestLine ? (
+                    {statusLine ? (
                       <Text
                         accessibilityLiveRegion="polite"
                         style={[
-                          styles.guestLine,
+                          styles.statusLine,
                           { color: colors.secondaryText },
                         ]}
                       >
-                        {guestLine}
+                        {statusLine}
                       </Text>
                     ) : null}
                     <ReplySlot
@@ -543,7 +558,7 @@ const styles = StyleSheet.create({
     borderRadius: CHAT_COMPOSER_CONTROL_HEIGHT / 2 + COMPOSER_SURFACE_PADDING,
     overflow: "hidden",
   },
-  guestLine: {
+  statusLine: {
     paddingHorizontal: 12,
     paddingTop: 6,
     paddingBottom: 10,

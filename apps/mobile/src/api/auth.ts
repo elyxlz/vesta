@@ -1,17 +1,30 @@
 import {
+  ConnectError,
   GATEWAY_CONNECT_TIMEOUT_MS,
   mintConnection,
   refreshConnection,
   type ConnectionConfig,
 } from "@vesta/core";
+import { LINK_REFUSED, SESSION_ENDED } from "./connection-link";
 
 // Exchange a connect key for a session (core owns the wire flow and its reachability budget,
 // GATEWAY_CONNECT_TIMEOUT_MS).
-export function connectWithKey(
+export async function connectWithKey(
   url: string,
   apiKey: string,
 ): Promise<ConnectionConfig> {
-  return mintConnection((input, init) => fetch(input, init), url, apiKey);
+  try {
+    return await mintConnection(
+      (input, init) => fetch(input, init),
+      url,
+      apiKey,
+    );
+  } catch (error) {
+    if (error instanceof ConnectError && error.reason === "invalid_key") {
+      throw new Error(LINK_REFUSED, { cause: error });
+    }
+    throw error;
+  }
 }
 
 export { GATEWAY_CONNECT_TIMEOUT_MS };
@@ -21,9 +34,7 @@ export { GATEWAY_CONNECT_TIMEOUT_MS };
 export async function resumeGatewaySession(
   connection: ConnectionConfig,
 ): Promise<ConnectionConfig> {
-  const expired = new Error(
-    "This saved gateway session has expired. Connect to it again.",
-  );
+  const expired = new Error(SESSION_ENDED);
   if (!connection.refreshToken) throw expired;
   const outcome = await refreshConnection(
     (input, init) => fetch(input, init),

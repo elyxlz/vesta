@@ -16,6 +16,9 @@ export { ApiError };
 
 interface ClientOptions {
   getConnection: () => ConnectionConfig | null;
+  // The identity the service keys are cached by, so a new link never gets a key of the last one.
+  // The gateway url when the caller has one connection for its whole life.
+  getConnectionKey?: () => string | null;
   onConnectionChange: (connection: ConnectionConfig) => Promise<void>;
   onSessionExpired: () => Promise<void>;
 }
@@ -86,7 +89,9 @@ export function createApiClient(options: ClientOptions): ApiClient {
     session,
     serviceKeys: createServiceKeyCache({
       http: session.http,
-      gateway: () => options.getConnection()?.url ?? null,
+      gateway:
+        options.getConnectionKey ??
+        (() => options.getConnection()?.url ?? null),
     }),
   };
 }

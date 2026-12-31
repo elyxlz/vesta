@@ -26,14 +26,15 @@ import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
 
 // Setup picks the model into the draft and moves on; `change` applies it to the signed-in agent.
-// A guest never sets a provider up, so every link here is a change.
+// A guest never sets a provider up, nor does the operator of a gateway set up for guests, so there
+// every link is a change.
 export default function ProviderModelScreen() {
   const { api } = useSession();
   const { name } = useAgent();
-  const { access } = useRoster();
-  const guest = access === "guest";
+  const { access, servesGuests } = useRoster();
+  const changeOnly = access === "guest" || servesGuests;
   const parameters = useLocalSearchParams<{ change?: string }>();
-  const change = guest || parameters.change === "1";
+  const change = changeOnly || parameters.change === "1";
   const { resource, signedInKind } = useProviderResource();
   const { draft, update } = useProviderDraft();
   const openStep = useOpenProviderStep();
@@ -56,7 +57,7 @@ export default function ProviderModelScreen() {
     staleTime: 60 * 60 * 1000,
   });
 
-  if (access === undefined || (guest && resource.isLoading)) {
+  if (access === undefined || (changeOnly && resource.isLoading)) {
     return (
       <ProviderStepScreen title="Model">
         <FormSectionSkeleton rows={4} label="Loading models" />
@@ -64,7 +65,7 @@ export default function ProviderModelScreen() {
     );
   }
   if (kind === null) {
-    return guest ? (
+    return changeOnly ? (
       <RouteExit />
     ) : (
       <Redirect

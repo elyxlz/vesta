@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { GatewayAccess, GatewayOperation, Tree } from "@vesta/core";
-import { operationCopy, selectShownOperation } from "./gateway-operation-model";
+import {
+  landingCopy,
+  operationCopy,
+  selectShownOperation,
+} from "./gateway-operation-model";
 
 const updating: GatewayOperation = {
   kind: "update",
@@ -56,13 +60,52 @@ describe("selectShownOperation", () => {
 });
 
 describe("operationCopy", () => {
-  it("names the version an update installs", () => {
-    expect(operationCopy(updating).title).toBe("Updating to v0.2.1");
+  const snapshotting: GatewayOperation = {
+    ...updating,
+    phase: "snapshotting",
+    agent: "nova",
+    done: 1,
+    total: 3,
+  };
+
+  it("names the version and the backup to the operator", () => {
+    const copy = operationCopy(snapshotting, "operator");
+    expect(copy.title).toBe("Updating to v0.2.1");
+    expect(copy.detail).toContain("backed up");
+    expect(copy.progress).toContain("nova");
   });
 
   it("titles an update whose version is not known", () => {
-    expect(operationCopy({ ...updating, targetVersion: null }).title).toBe(
-      "Updating gateway",
-    );
+    expect(
+      operationCopy({ ...updating, targetVersion: null }, "operator").title,
+    ).toBe("Updating gateway");
+  });
+
+  it.each(["guest", undefined] as const)(
+    "keeps versions, backups, and agent names from %s access",
+    (access) => {
+      expect(operationCopy(snapshotting, access)).toEqual({
+        title: "Updating gateway",
+        detail: "This can take a few minutes. Keep the app open.",
+        progress: "Updating",
+      });
+    },
+  );
+});
+
+describe("landingCopy", () => {
+  it("names the new version to the operator", () => {
+    expect(landingCopy("0.2.1", "operator").title).toBe("Updated to v0.2.1");
+  });
+
+  it("tells a guest that the update is over, with no version", () => {
+    expect(landingCopy("0.2.1", "guest")).toEqual({
+      title: "Gateway updated",
+      detail: "Everything is back and your agents are connected.",
+    });
+  });
+
+  it("tells both that a restart is over", () => {
+    expect(landingCopy(null, "guest")).toEqual(landingCopy(null, "operator"));
   });
 });

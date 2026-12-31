@@ -1,3 +1,11 @@
+const NOT_A_WHOLE_LINK =
+  "This link is not complete. Copy all of it and paste it again.";
+// Each text holds for a guest, who got the link from a person, and for the gateway's owner.
+export const LINK_REFUSED =
+  "This link no longer works. If someone gave it to you, ask them for a new one. If the gateway is yours, get a new link on the computer that runs it.";
+export const SESSION_ENDED =
+  "Your link no longer works on this device. If someone gave it to you, ask them for a new one. If the gateway is yours, connect with your link again.";
+
 export type ConnectLinkResult =
   { ok: true; url: string; key: string } | { ok: false; message: string };
 
@@ -39,15 +47,12 @@ export function parseConnectLink(input: string): ConnectLinkResult {
   try {
     parsed = new URL(trimmed);
   } catch {
-    return {
-      ok: false,
-      message: "Paste the complete connection link shown by vestad",
-    };
+    return { ok: false, message: NOT_A_WHOLE_LINK };
   }
 
   const key = new URLSearchParams(parsed.hash.slice(1)).get("k")?.trim();
   if (!key) {
-    return { ok: false, message: "This connection link has no key" };
+    return { ok: false, message: NOT_A_WHOLE_LINK };
   }
   if (parsed.protocol !== "https:") {
     return {

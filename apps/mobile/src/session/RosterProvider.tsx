@@ -20,10 +20,9 @@ import {
   rostersEqual,
   selectDevices,
 } from "@vesta/core";
-import { useReplica, useSyncState } from "@vesta/core/react";
+import { useReplica, useServesGuests, useSyncState } from "@vesta/core/react";
 import { ControllerContext } from "@/controller/context";
 import { useSession } from "@/session/SessionProvider";
-import { connectionKeyOf } from "@/session/session-model";
 import {
   emptyRosterHold,
   reconcileRosterHold,
@@ -44,6 +43,9 @@ interface RosterValue {
   updateAvailable: boolean;
   latestVersion: string | null;
   devices: DeviceInfo[];
+  // True for the operator of a gateway set up for guests, which refuses their sign-in flow, host
+  // folders, and dashboard.
+  servesGuests: boolean;
 }
 
 const RosterContext = createContext<RosterValue | null>(null);
@@ -114,10 +116,12 @@ function useRosterHold(): RosterHoldStore {
   return store;
 }
 
+type ServedRoster = Omit<RosterValue, "devices" | "servesGuests">;
+
 function servedRoster(
   hold: RosterHold,
   live: { reachable: boolean },
-): Omit<RosterValue, "devices"> {
+): ServedRoster {
   return {
     agents: hold.agents,
     agentsReady: hold.agentsReady,
@@ -141,7 +145,7 @@ function useServedRoster(
   connectionKey: string,
   fresh: RosterSnapshot | null,
   reachable: boolean,
-): Omit<RosterValue, "devices"> {
+): ServedRoster {
   const hold = useMemo(
     () => reconcileRosterHold(store.read(), connectionKey, fresh),
     [store, connectionKey, fresh],
@@ -156,9 +160,9 @@ function useServedRoster(
 // so backgrounding cannot unmount the navigation tree or replay native sheet presentation.
 export function RosterProvider({ children }: { children: ReactNode }) {
   const controller = use(ControllerContext);
-  const { connection } = useSession();
+  const session = useSession();
   const store = useRosterHold();
-  const connectionKey = connectionKeyOf(connection) ?? "";
+  const connectionKey = session.connectionKey ?? "";
   const replica = controller?.replica ?? null;
   const syncState = useSyncState(controller);
   const agents = useReplica(replica, rosterFromTree, rostersEqual);
@@ -179,7 +183,16 @@ export function RosterProvider({ children }: { children: ReactNode }) {
     fresh,
     syncState === "open",
   );
-  const contextValue = useMemo(() => ({ ...value, devices }), [value, devices]);
+  // Asked over the session, not the controller, which is gone while the app is in the background.
+  const servesGuests = useServesGuests(
+    session.api,
+    session.connectionKey,
+    value.access,
+  );
+  const contextValue = useMemo(
+    () => ({ ...value, devices, servesGuests }),
+    [value, devices, servesGuests],
+  );
 
   return (
     <RosterContext.Provider value={contextValue}>

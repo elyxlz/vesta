@@ -135,6 +135,7 @@ const fixture: RosterValue = {
   updateAvailable: hasGatewayUpdate,
   latestVersion: hasGatewayUpdate ? "0.2.1" : null,
   devices: fixtureDevices,
+  servesGuests: false,
 };
 const FixtureContext = createContext<RosterValue | null>(null);
 

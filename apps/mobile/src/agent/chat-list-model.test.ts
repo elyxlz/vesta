@@ -10,7 +10,7 @@ const events: ChatMessage[] = [
 
 describe("inverted chat rows", () => {
   it("puts the latest message at the native list origin", () => {
-    const rows = createInvertedChatRows(events, false);
+    const rows = createInvertedChatRows(events, false, "operator");
 
     expect(
       rows.map((row) => (row.kind === "event" ? row.event.type : row.kind)),
@@ -19,10 +19,11 @@ describe("inverted chat rows", () => {
   });
 
   it("appends older pages without moving the existing latest rows", () => {
-    const initialRows = createInvertedChatRows(events, false);
+    const initialRows = createInvertedChatRows(events, false, "operator");
     const paginatedRows = createInvertedChatRows(
       [{ type: "chat", text: "older", ts: "2026-07-15T09:59:59Z" }, ...events],
       false,
+      "operator",
     );
 
     expect(paginatedRows.slice(0, events.length).map((row) => row.key)).toEqual(
@@ -33,7 +34,7 @@ describe("inverted chat rows", () => {
   });
 
   it("places typing at the latest edge and joins consecutive agent bubbles", () => {
-    const rows = createInvertedChatRows(events, true);
+    const rows = createInvertedChatRows(events, true, "operator");
 
     expect(rows[0]).toMatchObject({
       kind: "typing",
@@ -53,6 +54,7 @@ describe("inverted chat rows", () => {
         { type: "chat", text: "later", ts: "2026-07-15T10:09:59Z" },
       ],
       false,
+      "operator",
     );
 
     expect(
@@ -93,6 +95,7 @@ describe("inverted chat rows", () => {
         { type: "user", text: "second", ts: "not-a-date" },
       ],
       false,
+      "operator",
     );
 
     expect(
@@ -113,6 +116,7 @@ describe("inverted chat rows", () => {
         { type: "chat", text: "new", ts: "2026-07-25T10:00:00Z" },
       ],
       false,
+      "operator",
     );
 
     expect(
@@ -143,6 +147,7 @@ describe("inverted chat rows", () => {
         { type: "chat", text: "day two", ts: "2026-07-15T10:00:00" },
       ],
       false,
+      "operator",
     );
 
     expect(rows.map((row) => row.key)).toEqual([
@@ -158,4 +163,31 @@ describe("inverted chat rows", () => {
     });
     expect(rows[2]).toMatchObject({ startsNewBubbleGroup: true });
   });
+
+  it.each([
+    ["operator", ["rate_limited", "user", "date"]],
+    ["guest", ["user", "date"]],
+    [undefined, ["user", "date"]],
+  ] as const)(
+    "shows an old usage limit to %s access as %j",
+    (access, kinds) => {
+      const rows = createInvertedChatRows(
+        [
+          { type: "user", text: "first", ts: "2026-07-15T10:00:00Z" },
+          {
+            type: "rate_limited",
+            text: "Usage limit reached",
+            window: null,
+            resets_at: null,
+            ts: "2026-07-15T10:00:01Z",
+          },
+        ],
+        false,
+        access,
+      );
+      expect(
+        rows.map((row) => (row.kind === "event" ? row.event.type : row.kind)),
+      ).toEqual(kinds);
+    },
+  );
 });

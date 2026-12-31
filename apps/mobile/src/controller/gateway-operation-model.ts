@@ -1,6 +1,8 @@
 import {
+  gatewayOperationLabel,
   isGuestGateway,
   selectGatewayOperation,
+  type GatewayAccess,
   type GatewayOperation,
   type Tree,
 } from "@vesta/core";
@@ -17,10 +19,28 @@ export function selectShownOperation(
   return operation;
 }
 
-export function operationCopy(operation: GatewayOperation): {
+export interface SheetText {
   title: string;
   detail: string;
-} {
+}
+
+// Versions, backups, and the names of agents are the operator's. Anyone else reads that the update
+// runs and that the app must stay open.
+export function operationCopy(
+  operation: GatewayOperation,
+  access: GatewayAccess | undefined,
+): SheetText & { progress: string } {
+  const progress =
+    access === "operator" || operation.kind === "restart"
+      ? gatewayOperationLabel(operation)
+      : "Updating";
+  return { ...operationText(operation, access), progress };
+}
+
+function operationText(
+  operation: GatewayOperation,
+  access: GatewayAccess | undefined,
+): SheetText {
   if (operation.phase === "failed") {
     return {
       title: "Update didn’t finish",
@@ -35,11 +55,34 @@ export function operationCopy(operation: GatewayOperation): {
       detail: "Your agents keep running. This takes a few seconds.",
     };
   }
+  if (access !== "operator") {
+    return {
+      title: "Updating gateway",
+      detail: "This can take a few minutes. Keep the app open.",
+    };
+  }
   return {
     title:
       operation.targetVersion === null
         ? "Updating gateway"
         : `Updating to v${operation.targetVersion}`,
     detail: "Each agent is backed up first, so this can take a few minutes.",
+  };
+}
+
+// What the sheet says for a moment once the operation is over. `updatedTo` is null after a restart.
+export function landingCopy(
+  updatedTo: string | null,
+  access: GatewayAccess | undefined,
+): SheetText {
+  if (updatedTo !== null && access === "operator") {
+    return {
+      title: `Updated to v${updatedTo}`,
+      detail: "Your gateway is running the new version.",
+    };
+  }
+  return {
+    title: updatedTo === null ? "Gateway restarted" : "Gateway updated",
+    detail: "Everything is back and your agents are connected.",
   };
 }

@@ -3,6 +3,7 @@ import {
   startsNewBubbleGroup,
   type ChatMessage,
   type ChatMessageSide,
+  type GatewayAccess,
 } from "@vesta/core";
 
 export interface EventChatRow {
@@ -38,13 +39,17 @@ function calendarDay(timestamp: string | undefined): string | null {
   ].join("-");
 }
 
-function eventRows(events: ChatMessage[]): EventChatRow[] {
+// The usage limit is the operator's, so nobody else reads an old mention of it in the transcript.
+function eventRows(
+  events: ChatMessage[],
+  access: GatewayAccess | undefined,
+): EventChatRow[] {
   const visible = events.filter(
     (event) =>
       event.type === "user" ||
       event.type === "chat" ||
       event.type === "error" ||
-      event.type === "rate_limited",
+      (event.type === "rate_limited" && access === "operator"),
   );
   const seen = new Map<string, number>();
   let previousSided: ChatMessage | null = null;
@@ -112,8 +117,9 @@ function addDateRows(rows: EventChatRow[]): ChatRow[] {
 export function createInvertedChatRows(
   events: ChatMessage[],
   isTyping: boolean,
+  access: GatewayAccess | undefined,
 ): ChatRow[] {
-  const rows = addDateRows(eventRows(events));
+  const rows = addDateRows(eventRows(events, access));
   if (isTyping) {
     let latestSide: ChatMessageSide | null = null;
     for (let index = rows.length - 1; index >= 0; index -= 1) {

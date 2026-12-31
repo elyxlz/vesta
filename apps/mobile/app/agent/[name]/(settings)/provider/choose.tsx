@@ -8,7 +8,7 @@ import {
   ProviderStepScreen,
 } from "@/agent/settings/provider-steps";
 import { FormSectionSkeleton } from "@/components/ui/form-section-skeleton";
-import { OperatorOnly } from "@/session/operator-only";
+import { SignInOnly } from "@/session/operator-only";
 
 function ProviderChoose() {
   const { resource } = useProviderResource();
@@ -34,8 +34,8 @@ function ProviderChoose() {
 
 export default function ProviderChooseScreen() {
   return (
-    <OperatorOnly>
+    <SignInOnly>
       <ProviderChoose />
-    </OperatorOnly>
+    </SignInOnly>
   );
 }

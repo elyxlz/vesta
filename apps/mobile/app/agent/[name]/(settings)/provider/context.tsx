@@ -18,13 +18,14 @@ import { useRoster } from "@/session/RosterProvider";
 
 // Setup's last step, or a change to the signed-in agent's window. Claude gates the larger
 // windows on the plan: setup reads it from the fresh credentials, a change from the agent.
-// A guest never sets a provider up, so every link here is a change.
+// A guest never sets a provider up, nor does the operator of a gateway set up for guests, so there
+// every link is a change.
 export default function ProviderContextScreen() {
   const { name } = useAgent();
-  const { access } = useRoster();
-  const guest = access === "guest";
+  const { access, servesGuests } = useRoster();
+  const changeOnly = access === "guest" || servesGuests;
   const parameters = useLocalSearchParams<{ change?: string }>();
-  const change = guest || parameters.change === "1";
+  const change = changeOnly || parameters.change === "1";
   const { resource, signedInKind } = useProviderResource();
   const { draft } = useProviderDraft();
   const { finish, provision } = useFinishSetup();
@@ -41,7 +42,7 @@ export default function ProviderContextScreen() {
           model,
         );
 
-  if (access === undefined || (guest && resource.isLoading)) {
+  if (access === undefined || (changeOnly && resource.isLoading)) {
     return (
       <ProviderStepScreen title="Context window">
         <FormSectionSkeleton rows={3} label="Loading context windows" />
@@ -49,7 +50,7 @@ export default function ProviderContextScreen() {
     );
   }
   if (kind === null || (resource.data && !policy)) {
-    return guest ? (
+    return changeOnly ? (
       <RouteExit />
     ) : (
       <Redirect
