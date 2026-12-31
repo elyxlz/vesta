@@ -9,9 +9,10 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast;
 
+use crate::auth::{presented_tokens, strongest_credential};
 use crate::docker::{AgentOperation, AgentStatus, BuildPhase, ListEntry};
 use crate::guest_access;
-use crate::guest_mode::Role;
+use crate::guest_mode::{ClientKeys, Role};
 use crate::settings::ServiceEntry;
 use crate::device_registry::{DeviceInfo, DeviceRegistry};
 use crate::state::{SharedState, WS_KEEPALIVE_INTERVAL_SECS};
@@ -36,13 +37,8 @@ pub(crate) async fn sync_ws_handler(
     ws: WebSocketUpgrade,
 ) -> Response {
     // auth_middleware already validated the credential; it fixes what this socket is for its life.
-    let connection = match crate::auth::strongest_credential(&headers, &uri, &state.client_keys) {
-        Some(credential) => Connection {
-            role: credential.role,
-            key: credential.key.to_string(),
-            deadline: token_deadline(credential.token, credential.key),
-        },
-        None => return StatusCode::UNAUTHORIZED.into_response(),
+    let Some(connection) = Connection::new(&headers, &uri, &state.client_keys) else {
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     ws.on_upgrade(move |socket| sync_session(state, socket, connection))
 }
@@ -53,6 +49,23 @@ struct Connection {
     role: Role,
     key: String,
     deadline: Option<tokio::time::Instant>,
+}
+
+impl Connection {
+    /// The first presented token sets the deadline, valid or not. A guest gateway reads it from the
+    /// credential that gave the role, so no other token beside it can extend that role.
+    fn new(headers: &HeaderMap, uri: &Uri, keys: &ClientKeys) -> Option<Self> {
+        let credential = strongest_credential(headers, uri, keys)?;
+        let timed = match keys.guest {
+            Some(_) => credential.token,
+            None => presented_tokens(headers, uri).next()?,
+        };
+        Some(Self {
+            role: credential.role,
+            key: credential.key.to_string(),
+            deadline: token_deadline(timed, credential.key),
+        })
+    }
 }
 
 /// The instant a connection's auth token expires, or None for the non-expiring raw API key. A JWT
@@ -754,6 +767,63 @@ mod tests {
         assert!(token_deadline(&token, "secret").is_some());
         assert!(token_deadline("secret", "secret").is_none()); // raw key never expires
         assert!(token_deadline(&token, "other-key").is_none()); // fails validation -> no deadline
+    }
+
+    fn connection(bearer: Option<&str>, query: &str, guest: Option<&str>) -> Connection {
+        let mut headers = HeaderMap::new();
+        if let Some(token) = bearer {
+            headers.insert("authorization", format!("Bearer {token}").parse().expect("header"));
+        }
+        let uri: Uri = format!("/sync?{query}").parse().expect("uri");
+        let keys = ClientKeys { operator: "secret".into(), guest: guest.map(str::to_string) };
+        Connection::new(&headers, &uri, &keys).expect("a valid credential")
+    }
+
+    /// The seconds the socket lives, to the nearest minute, `None` for no deadline.
+    fn lifetime_secs(connection: &Connection) -> Option<u64> {
+        connection.deadline.map(|at| {
+            let left = at.saturating_duration_since(tokio::time::Instant::now());
+            (left.as_secs() + 30) / 60 * 60
+        })
+    }
+
+    /// The exact rule for a gateway with guest mode off, for each way to present a token.
+    #[test]
+    fn with_guest_mode_off_the_first_presented_token_sets_the_deadline() {
+        let hour = crate::jwt::create_token("secret", "access", 3600);
+        let minute = crate::jwt::create_token("secret", "access", 60);
+        let foreign = crate::jwt::create_token("other", "access", 3600);
+        let cases = [
+            (None, format!("token={hour}"), Some(3600)),
+            (None, format!("a=1&token={minute}&b=2"), Some(60)),
+            (None, "token=secret".to_string(), None),
+            (Some(hour.as_str()), String::new(), Some(3600)),
+            (Some("secret"), String::new(), None),
+            // Two valid ones: the header first, then the order of the query.
+            (Some(minute.as_str()), format!("token={hour}"), Some(60)),
+            (Some(minute.as_str()), "token=secret".to_string(), Some(60)),
+            (Some("secret"), format!("token={minute}"), None),
+            (None, format!("token={minute}&token={hour}"), Some(60)),
+            // A first one that opens nothing sets no deadline, whichever let the socket in.
+            (Some(foreign.as_str()), format!("token={hour}"), None),
+            (Some("theirs"), format!("token={hour}"), None),
+            (None, format!("token=theirs&token={hour}"), None),
+        ];
+        for (bearer, query, expected) in cases {
+            let connection = connection(bearer, &query, None);
+            assert_eq!(lifetime_secs(&connection), expected, "{bearer:?} {query}");
+            assert_eq!((connection.role, connection.key.as_str()), (Role::Operator, "secret"));
+        }
+    }
+
+    #[test]
+    fn in_guest_mode_the_credential_that_gives_the_role_sets_the_deadline() {
+        let operator = crate::jwt::create_token("secret", "access", 60);
+        for first in ["guest", "theirs"] {
+            let connection = connection(Some(first), &format!("token={operator}"), Some("guest"));
+            assert_eq!(connection.role, Role::Operator);
+            assert_eq!(lifetime_secs(&connection), Some(60), "{first}");
+        }
     }
 
     #[test]
