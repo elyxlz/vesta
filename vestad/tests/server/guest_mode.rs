@@ -212,6 +212,11 @@ fn guest_mode_keeps_the_claude_credential_out_of_the_container() {
     assert!(in_container(&container).contains("held-by-gateway"));
     assert_out_of_the_container(&container, "first-fake-token");
 
+    // The relay answers through the one port that the agent's filter leaves open.
+    let relay = ". /run/vestad-env && curl -sk -m 10 -H \"X-Agent-Token: $AGENT_TOKEN\" https://$BOX_HOST:$VESTAD_PORT/agents/$AGENT_NAME/anthropic/v1/files";
+    let answer = exec_in_container(&container, relay).expect("the relay answers the agent");
+    assert!(answer.contains("the gateway does not relay this request"), "{answer}");
+
     // The report is truthful during the clean-up, and the clean-up ends by itself.
     let on_host = format!("\n{agent}: the claude token is on the host\n");
     let deadline = Instant::now() + RECREATE_TIMEOUT;

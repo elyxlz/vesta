@@ -1759,6 +1759,13 @@ pub async fn start_container(docker: &Docker, cname: &str) -> bool {
         return false;
     }
     if let Ok(info) = inspected {
+        if let Some(holder) = network_holder_of(&info) {
+            if let Err(e) = start_sidecar(docker, &holder, cname).await {
+                tracing::warn!(container = %cname, error = %e, "failed to start the network holder");
+                return false;
+            }
+        }
+        // After the sidecar, whose start stops an agent that still runs and could write the file again.
         if crate::guest_mode::enabled() {
             let agent = info
                 .config
@@ -1771,12 +1778,6 @@ pub async fn start_container(docker: &Docker, cname: &str) -> bool {
                     tracing::error!(container = %cname, error = %e, "not starting: guest mode is on and the container may still hold a claude credential");
                     return false;
                 }
-            }
-        }
-        if let Some(holder) = network_holder_of(&info) {
-            if let Err(e) = start_sidecar(docker, &holder, cname).await {
-                tracing::warn!(container = %cname, error = %e, "failed to start the network holder");
-                return false;
             }
         }
     }
