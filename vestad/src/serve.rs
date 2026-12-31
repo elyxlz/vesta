@@ -2247,7 +2247,14 @@ async fn list_user_notifications_handler(
 /// `POST /notifications/seen`: the user caught up on the feed (closed a history surface having
 /// been shown everything unseen). Advances the synced watermark to the server's now, so client
 /// clocks never decide what was seen, and wakes `/sync` sessions to carry it on the gateway branch.
-async fn mark_user_notifications_seen_handler(State(state): State<SharedState>) -> Json<serde_json::Value> {
+/// In guest mode the mark is the guest's, so an operator reads it back unchanged.
+async fn mark_user_notifications_seen_handler(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    if guest_access::leaves_no_trace(state.env_config.guest_mode, caller) {
+        return Json(serde_json::json!({ "seenAt": state.user_notification_log.seen_at() }));
+    }
     let seen_at = state.user_notification_log.mark_seen_now();
     state.sync_hub.bump_user_feed();
     Json(serde_json::json!({ "seenAt": seen_at }))

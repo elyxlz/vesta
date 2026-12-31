@@ -832,6 +832,29 @@ async fn the_snapshot_and_each_delta_of_a_guest_name_nothing_of_the_host() {
 }
 
 #[tokio::test]
+async fn only_the_guest_moves_the_seen_mark_of_a_guest_gateway() {
+    let rig = rig(true).await;
+    let seen = "/notifications/seen";
+    assert_eq!(rig.send("POST", seen, OPERATOR_KEY, json!({})).await, (200, json!({"seenAt": 0})));
+    let (_, tree) = rig.snapshot(GUEST_KEY).await;
+    assert_eq!(tree["gateway"]["userNotificationsSeenAt"], 0);
+
+    let (_, body) = rig.send("POST", seen, GUEST_KEY, json!({})).await;
+    assert_ne!(body["seenAt"], 0);
+    assert_eq!(rig.send("POST", seen, OPERATOR_KEY, json!({})).await, (200, body));
+}
+
+#[tokio::test]
+async fn the_operator_of_a_normal_gateway_moves_the_seen_mark() {
+    let rig = rig(false).await;
+    let (status, body) = rig.send("POST", "/notifications/seen", OPERATOR_KEY, json!({})).await;
+    assert_eq!(status, 200);
+    let (_, tree) = rig.snapshot(OPERATOR_KEY).await;
+    assert_ne!(body["seenAt"], 0);
+    assert_eq!(tree["gateway"]["userNotificationsSeenAt"], body["seenAt"]);
+}
+
+#[tokio::test]
 async fn a_reauth_with_another_role_closes_the_socket() {
     let rig = rig(true).await;
     let session = |key: &str| jwt::create_token(key, "access", 60);
