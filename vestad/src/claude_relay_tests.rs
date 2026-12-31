@@ -13,6 +13,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::claude_credential;
+use crate::claude_relay::MAX_CONCURRENT_REQUESTS;
 use crate::guest_access_tests::{answer, listen, rig_with, Rig, AGENT, AGENT_TOKEN, OPERATOR_KEY, REFUSED_MODEL};
 
 const REAL_TOKEN: &str = "real-token";
@@ -177,21 +178,57 @@ async fn a_sign_in_keeps_the_token_on_the_host_and_gives_the_agent_the_placehold
     assert!(seen[0].body.contains("held-by-gateway") && seen[0].body.contains("opus-latest"));
     assert!(!seen[0].body.contains(REAL_TOKEN));
 
-    // The agent refuses the next one, so the one it works with stays.
+    // An agent that refuses has no say in which token the gateway uses for it.
     let (status, reply) = rig.sign_in(REFUSED_MODEL, "next-token").await;
     assert_eq!(status, 502);
-    assert!(!reply.to_string().contains("next-token"));
-    assert_eq!(rig.held_token().as_deref(), Some(REAL_TOKEN));
+    let error = reply["error"].as_str().expect("an error");
+    assert!(error.starts_with("the gateway holds the new claude token and uses it for this agent, but the agent did not follow"), "{error}");
+    assert!(!error.contains("next-token"));
+    assert_eq!(rig.held_token().as_deref(), Some("next-token"));
 
     let path = format!("/agents/{AGENT}/provider");
     let model_change = rig.send("PATCH", &path, OPERATOR_KEY, json!({"model": "sonnet-latest"})).await;
-    assert_eq!((model_change.0, rig.held_token().as_deref()), (200, Some(REAL_TOKEN)));
+    assert_eq!((model_change.0, rig.held_token().as_deref()), (200, Some("next-token")));
     let login = json!({"kind": "claude", "credentials": json!({"claudeAiOauth": {
         "accessToken": "a", "refreshToken": "r", "expiresAt": 1}}).to_string()});
     assert_eq!(rig.send("PUT", &path, OPERATOR_KEY, login).await.0, 400);
 
     assert_eq!(rig.send("DELETE", &path, OPERATOR_KEY, Value::Null).await.0, 200);
     assert_eq!(rig.held_token(), None);
+}
+
+#[tokio::test]
+async fn a_sign_out_removes_the_token_also_when_the_agent_cannot_follow() {
+    let (rig, upstream) = relay_rig(true).await;
+    rig.hold(REAL_TOKEN);
+    crate::docker::write_agent_env_file(&rig.state.env_config, AGENT, 1, AGENT_TOKEN).expect("an agent that does not answer");
+    let path = format!("/agents/{AGENT}/provider");
+    let (status, reply) = rig.send("DELETE", &path, OPERATOR_KEY, Value::Null).await;
+    assert_eq!(status, 502);
+    let error = reply["error"].as_str().expect("an error");
+    assert!(error.starts_with("the gateway deleted the claude token, so this agent cannot use it"), "{error}");
+    assert_eq!(rig.held_token(), None);
+    assert_eq!(rig.message("opus").await.status(), 401);
+    assert!(upstream.take().is_empty());
+
+    let (status, reply) = rig.send("DELETE", &path, OPERATOR_KEY, Value::Null).await;
+    assert_eq!(status, 502);
+    assert!(!reply.to_string().contains("deleted"), "there was no token to delete: {reply}");
+}
+
+#[tokio::test]
+async fn a_request_past_the_limit_waits_for_the_end_of_another() {
+    let (rig, upstream) = relay_rig(true).await;
+    rig.hold(REAL_TOKEN);
+    let open = futures_util::future::join_all((0..MAX_CONCURRENT_REQUESTS).map(|_| rig.message("endless"))).await;
+    assert_eq!(upstream.take().len(), MAX_CONCURRENT_REQUESTS);
+
+    let mut waiting = std::pin::pin!(rig.message("opus"));
+    assert!(tokio::time::timeout(Duration::from_millis(300), &mut waiting).await.is_err());
+    assert!(upstream.take().is_empty());
+    drop(open);
+    let answer = tokio::time::timeout(WAIT, waiting).await.expect("a free place");
+    assert_eq!(answer.status(), 200);
 }
 
 #[tokio::test]

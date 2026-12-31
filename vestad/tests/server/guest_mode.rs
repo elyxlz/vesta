@@ -85,7 +85,11 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
 
     let config_dir = home.path().join(".config/vesta/vestad");
     let cli = GuestModeCli::new(home.path());
-    assert!(cli.run("on").status.success(), "guest mode turns on");
+    let turned_on = cli.run_as(&user, "on");
+    let said = String::from_utf8_lossy(&turned_on.stderr);
+    assert!(turned_on.status.success(), "guest mode turns on: {said}");
+    assert!(said.contains(&format!("agents to rebuild, one after the other: {agent} (")), "{said}");
+    assert!(said.contains("free disk space needed: "), "{said}");
 
     let mut server = start();
     let client = server.client();
@@ -151,7 +155,9 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
 
     let guest_id = running_container_id(&container).expect("agent runs");
     server.shutdown();
-    assert!(cli.run("off").status.success(), "guest mode turns off");
+    let turned_off = cli.run_as(&user, "off");
+    let said = String::from_utf8_lossy(&turned_off.stderr);
+    assert!(turned_off.status.success() && said.contains(&agent), "guest mode turns off: {said}");
     let server = start();
     wait_for_recreated(&container, &guest_id);
     assert_eq!(network_mode(&container), format!("vesta-agent-{user}-{agent}"));
@@ -197,12 +203,18 @@ fn guest_mode_keeps_the_claude_credential_out_of_the_container() {
     client.sign_in_claude(&agent, &claude_credentials("first-fake-token"), "opus").expect("sign in");
     assert!(in_container(&container).contains("first-fake-token"));
     assert_eq!(held(&agent), None);
+    let name_account = concat!(
+        "echo '{\"oauthAccount\":{\"emailAddress\":\"someone@example.com\"},\"mcpServers\":{\"notes\":{\"command\":\"true\"}}}' > /root/.claude.json",
+        " && mkdir -p /root/.claude/backups && cp /root/.claude.json /root/.claude/backups/.claude.json.backup.1",
+    );
+    exec_in_container(&container, name_account).expect("what the CLI writes at a sign-in");
     let backup = client.create_backup(&agent).expect("back up");
     let old_id = running_container_id(&container).expect("agent runs");
     server.shutdown();
 
     // The move of an agent that is already signed in.
-    assert!(GuestModeCli::new(home.path()).run("on").status.success(), "guest mode turns on");
+    let turned_on = GuestModeCli::new(home.path()).run_as(&user, "on");
+    assert!(turned_on.status.success(), "guest mode turns on: {}", String::from_utf8_lossy(&turned_on.stderr));
     let server = start();
     let client = server.client();
     wait_for_recreated(&container, &old_id);
@@ -211,6 +223,8 @@ fn guest_mode_keeps_the_claude_credential_out_of_the_container() {
     assert_eq!(mode & 0o777, 0o600);
     assert!(in_container(&container).contains("held-by-gateway"));
     assert_out_of_the_container(&container, "first-fake-token");
+    assert_out_of_the_container(&container, "someone@example.com");
+    exec_in_container(&container, "grep -q '\"notes\"' /root/.claude.json").expect("the agent's own setting stays");
 
     // The relay answers through the one port that the agent's filter leaves open.
     let relay = ". /run/vestad-env && curl -sk -m 10 -H \"X-Agent-Token: $AGENT_TOKEN\" https://$BOX_HOST:$VESTAD_PORT/agents/$AGENT_NAME/anthropic/v1/files";
@@ -234,6 +248,7 @@ fn guest_mode_keeps_the_claude_credential_out_of_the_container() {
     assert!(in_container(&container).contains("held-by-gateway"));
     assert_out_of_the_container(&container, "first-fake-token");
     assert_out_of_the_container(&container, "second-fake-token");
+    assert_out_of_the_container(&container, "someone@example.com");
 
     let renamed = client.rename_agent(&agent, &unique_agent("moved")).expect("rename");
     assert_eq!(held(&agent), None);
@@ -298,9 +313,13 @@ impl GuestModeCli {
         succeeded(action, self.run(action))
     }
 
-    /// The same for a gateway that runs its agents as `user`.
+    /// A run for a gateway that runs its agents as `user`.
+    fn run_as(&self, user: &str, action: &str) -> Output {
+        self.command(action).env("USER", user).output().expect("run vestad")
+    }
+
     fn stdout_as(&self, user: &str, action: &str) -> String {
-        succeeded(action, self.command(action).env("USER", user).output().expect("run vestad"))
+        succeeded(action, self.run_as(user, action))
     }
 
     fn config_dir(&self) -> PathBuf {
@@ -435,6 +454,11 @@ fn the_report_names_each_agent_and_never_guesses_without_docker() {
     let no_docker = format!("unix://{}", home.path().join("no-docker.sock").display());
     cli.write("settings.json", &serde_json::json!({"guest_mode": true, "docker_socket": no_docker}).to_string());
     assert_eq!(cli.stdout("show"), "guest mode is on\nscout: unknown; docker or a file of the agent is unreadable\n");
+
+    // Without Docker nothing can be checked, so the mode does not change either.
+    let off = cli.run("off");
+    assert!(!off.status.success() && cli.stored_mode());
+    assert!(String::from_utf8_lossy(&off.stderr).contains("nothing was changed"));
 }
 
 #[test]

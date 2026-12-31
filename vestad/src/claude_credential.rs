@@ -88,9 +88,23 @@ impl ClaudeCredential {
         &self.access_token
     }
 
-    /// The gateway never refreshes a token, so a login that lives on refreshes ends within hours.
-    pub(crate) fn refreshable(&self) -> bool {
-        self.refreshable
+    /// The sign-in a container's credentials file holds, `None` for anything else.
+    pub(crate) fn in_container(file: &str) -> Option<Self> {
+        match read_contents(file) {
+            Contents::Real(credential) => Some(credential),
+            _ => None,
+        }
+    }
+
+    /// What the operator must do about it, if anything. The gateway never refreshes a token, so a
+    /// login that lives on refreshes ends within hours.
+    pub(crate) fn advice(&self, now_epoch_ms: u128) -> Option<&'static str> {
+        if self.expires_at.is_some_and(|at| u128::try_from(at).unwrap_or(0) <= now_epoch_ms) {
+            return Some("its claude sign-in has expired; sign it in with a token from `claude setup-token`");
+        }
+        self.refreshable.then_some(
+            "its claude sign-in stops at its expiry, because the gateway does not refresh it; sign it in with a token from `claude setup-token`",
+        )
     }
 
     /// The credentials file the container gets. Its expiry is the real one, from which core derives
@@ -207,32 +221,22 @@ pub(crate) fn rename(agents_dir: &Path, old: &str, new: &str) -> Result<(), Cred
     moved.map_err(|err| CredentialError(format!("failed to move {}: {err}", from.display())))
 }
 
-/// Make `credential` the held one around `tell_agent`, which makes the agent follow. A new one is
-/// held before the agent hears of it, and goes back to the earlier one when the agent refused. The
-/// last one is let go only once the agent no longer needs it, so a crash never loses a credential.
-pub(crate) async fn swap(
+/// Make the gateway hold `credential`, or none, and then have the agent follow through `tell_agent`,
+/// whose answer comes back inside. The host decides alone: an agent that refuses or cannot start
+/// neither keeps an old credential nor loses a new one. The start of an agent moves a credential
+/// that is still in its container to the host, so a sign-out clears the host again after it.
+pub(crate) async fn swap<Told>(
     agents_dir: &Path,
     agent: &str,
     credential: Option<&ClaudeCredential>,
-    tell_agent: impl std::future::Future<Output = Result<(), String>>,
-) -> Result<(), String> {
-    let hold = |credential: Option<&ClaudeCredential>| {
-        store(agents_dir, agent, credential).map_err(|err| err.to_string())
-    };
-    if credential.is_none() {
-        tell_agent.await?;
-        return hold(None);
-    }
-    let earlier = load(agents_dir, agent).unwrap_or_else(|err| {
-        tracing::warn!(%agent, error = %err, "the earlier claude credential is unreadable");
-        None
-    });
-    hold(credential)?;
+    tell_agent: impl std::future::Future<Output = Told>,
+) -> Result<Told, CredentialError> {
+    store(agents_dir, agent, credential)?;
     let told = tell_agent.await;
-    if told.is_err() {
-        hold(earlier.as_ref())?;
+    if credential.is_none() {
+        store(agents_dir, agent, None)?;
     }
-    told
+    Ok(told)
 }
 
 // --- The move out of a container ---
@@ -246,11 +250,6 @@ pub(crate) enum SealPlan {
     /// Write the placeholder of the credential the host already holds. `removes_credential` says
     /// whether the file held a real one.
     Replace { placeholder: String, removes_credential: bool },
-}
-
-/// Whether a container's credentials file holds a real credential.
-pub(crate) fn is_real(in_container: &str) -> bool {
-    matches!(read_contents(in_container), Contents::Real(_))
 }
 
 /// `in_container` is the credentials file, `None` when there is none. The host's credential wins
@@ -364,28 +363,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sign_in_the_agent_refused_keeps_the_earlier_credential() {
+    async fn an_agent_that_refuses_changes_nothing_of_what_the_gateway_holds() {
         let dir = tempfile::tempdir().expect("tempdir");
         store(dir.path(), "scout", Some(&credential("earlier"))).expect("store");
+        let held = || held_token(dir.path(), "scout");
+
         let next = credential("next");
-        let during = || async { held_token(dir.path(), "scout") };
+        let told = swap(dir.path(), "scout", Some(&next), async {
+            assert_eq!(held().as_deref(), Some("next"), "the host holds it before the agent is told");
+            Err::<(), _>("refused")
+        });
+        assert_eq!(told.await, Ok(Err("refused")));
+        assert_eq!(held().as_deref(), Some("next"));
 
-        let refused = swap(dir.path(), "scout", Some(&next), async {
-            assert_eq!(during().await.as_deref(), Some("next"), "the host holds it before the agent is told");
-            Err("the agent refused".to_string())
-        })
-        .await;
-        assert_eq!(refused, Err("the agent refused".to_string()));
-        assert_eq!(held_token(dir.path(), "scout").as_deref(), Some("earlier"));
+        let told = swap(dir.path(), "scout", None, async {
+            assert_eq!(held(), None, "it is gone before the agent is told");
+            // The start of an agent whose container still held one.
+            store(dir.path(), "scout", Some(&credential("late"))).expect("store");
+            Err::<(), _>("refused")
+        });
+        assert_eq!(told.await, Ok(Err("refused")));
+        assert_eq!(held(), None);
+    }
 
-        swap(dir.path(), "scout", Some(&next), async { Ok(()) }).await.expect("swap");
-        assert_eq!(held_token(dir.path(), "scout").as_deref(), Some("next"));
-
-        let refused = swap(dir.path(), "scout", None, async { Err("the agent refused".to_string()) }).await;
-        assert_eq!(refused, Err("the agent refused".to_string()));
-        assert_eq!(held_token(dir.path(), "scout").as_deref(), Some("next"), "a sign-out that failed changes nothing");
-        swap(dir.path(), "scout", None, async { Ok(()) }).await.expect("sign out");
-        assert_eq!(held_token(dir.path(), "scout"), None);
+    #[test]
+    fn the_operator_hears_of_a_sign_in_that_ends() {
+        let advice = |token: &str, refresh: &str, now: u128| {
+            let blob = serde_json::json!({"claudeAiOauth": {"accessToken": token, "refreshToken": refresh, "expiresAt": EXPIRES_AT}});
+            ClaudeCredential::in_container(&blob.to_string()).expect("a sign-in").advice(now)
+        };
+        let expires_at = u128::try_from(EXPIRES_AT).expect("positive");
+        assert_eq!(advice("a", "", expires_at - 1), None);
+        assert!(advice("a", "r", expires_at - 1).expect("advice").contains("stops at its expiry"));
+        for refresh in ["", "r"] {
+            assert!(advice("a", refresh, expires_at).expect("advice").contains("has expired"));
+        }
+        assert_eq!(ClaudeCredential::in_container(&credential("a").placeholder()), None);
     }
 
     #[test]
@@ -410,7 +423,7 @@ mod tests {
         let SealPlan::Move(moved) = plan_seal(Some(login), None) else {
             panic!("the login moves");
         };
-        assert!(moved.refreshable());
+        assert!(moved.advice(0).is_some());
         assert_eq!(moved.blob, login, "nothing of it is lost");
         assert!(!moved.placeholder().contains("refreshToken"));
     }

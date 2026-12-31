@@ -3,7 +3,7 @@
 //! the container never sees. It leaves through the agent's own egress proxy, never around it.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
 use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::egress::ProxyUrl;
 use crate::state::SharedState;
@@ -55,6 +56,10 @@ const RATE_LIMITED_HEADERS: [&str; 3] = [
     "anthropic-ratelimit-unified-representative-claim",
 ];
 
+/// How many requests of one agent are under way at once; the next ones wait. Each can hold a body
+/// of `MAX_BODY_BYTES`. A main loop with a full set of subagents stays below it.
+pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 24;
+
 const MAX_ID_LEN: usize = 128;
 /// The longest line of an answer that is read for token counts.
 const MAX_SCANNED_LINE_BYTES: usize = 256 * 1024;
@@ -64,15 +69,26 @@ pub(crate) struct Relay {
     pub(crate) upstream: String,
     /// One client for each agent, with the proxy it was built for.
     clients: Mutex<HashMap<String, (Option<ProxyUrl>, reqwest::Client)>>,
+    slots: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl Default for Relay {
     fn default() -> Self {
-        Self { upstream: ANTHROPIC_API.to_string(), clients: Mutex::default() }
+        Self { upstream: ANTHROPIC_API.to_string(), clients: Mutex::default(), slots: Mutex::default() }
     }
 }
 
 impl Relay {
+    /// Wait for a place among the requests of `agent`. It is free again when the answer has ended.
+    async fn slot(&self, agent: &str) -> Option<OwnedSemaphorePermit> {
+        let slots = {
+            let mut slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let new = || Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+            slots.entry(agent.to_string()).or_insert_with(new).clone()
+        };
+        slots.acquire_owned().await.ok()
+    }
+
     /// The client that leaves through `proxy`, built again when the agent's proxy changed.
     fn client(&self, agent: &str, proxy: Option<ProxyUrl>) -> Result<reqwest::Client, reqwest::Error> {
         let mut clients = self.clients.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -175,6 +191,7 @@ struct RequestLog {
     model: Option<String>,
     status: u16,
     answer: PassingAnswer,
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for RequestLog {
@@ -327,6 +344,8 @@ pub(crate) async fn relay_handler(
     let Some(headers) = headers else {
         return refusal(StatusCode::UNAUTHORIZED, "authentication_error", "the gateway holds no claude credential for this agent");
     };
+    // Before the body, so a request that waits holds none.
+    let slot = state.claude_relay.slot(&agent).await;
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
         return refusal(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "the request is larger than the relay takes");
     };
@@ -358,7 +377,7 @@ pub(crate) async fn relay_handler(
     };
 
     let status = answer.status();
-    let log = RequestLog { agent, route, model, status: status.as_u16(), answer: PassingAnswer::default() };
+    let log = RequestLog { agent, route, model, status: status.as_u16(), answer: PassingAnswer::default(), _slot: slot };
     let mut headers = HeaderMap::new();
     for (name, value) in answer.headers() {
         if may_pass_back(status, name) {

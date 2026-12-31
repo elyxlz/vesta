@@ -156,20 +156,12 @@ pub fn run_docker_socket(action: HostSettingAction, agents_dir: &Path) -> Result
     Ok(format!("vestad talks to docker at {target}"))
 }
 
-/// Whether the mode is on, then a line for each agent that says where its Claude token is.
+/// Whether the mode is on, then what the operator must know of each agent.
 fn guest_mode_report(is_on: bool, agents_dir: &Path) -> Result<String, String> {
     if !is_on {
         return Ok("guest mode is off".into());
     }
-    let docker = crate::docker::connect()
-        .inspect_err(|e| eprintln!("{e}"))
-        .ok();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("failed to start the runtime: {e}"))?;
-    let places = runtime.block_on(crate::claude_guard::token_places(docker.as_ref(), agents_dir));
-    let lines = places.iter().map(|(name, place)| format!("\n{name}: {place}"));
+    let lines = crate::guest_report::agent_lines(agents_dir)?.into_iter().map(|line| format!("\n{line}"));
     Ok(std::iter::once("guest mode is on".to_string()).chain(lines).collect())
 }
 
@@ -182,6 +174,7 @@ pub fn run_guest_mode(action: GuestModeAction, config_dir: &Path) -> Result<Opti
             // On with no guest key is a run that never finished, so it does every step again.
             if !is_on || guest_mode::guest_key(config_dir).is_none() {
                 refuse_paired_gateway(config_dir)?;
+                crate::guest_report::before_change(true, &config_dir.join("agents"))?;
                 apply_with_vestad_stopped(|settings| {
                     guest_mode::prepare_on(config_dir)?;
                     settings.guest_mode = true;
@@ -210,6 +203,7 @@ pub fn run_guest_mode(action: GuestModeAction, config_dir: &Path) -> Result<Opti
         GuestModeAction::Off => {
             // A guest key left by a run that stopped halfway is cleared too.
             if is_on || guest_mode::guest_key(config_dir).is_some() {
+                crate::guest_report::before_change(false, &config_dir.join("agents"))?;
                 let mut dropped = Vec::new();
                 let ended = apply_with_vestad_stopped(|settings| {
                     guest_mode::prepare_off(config_dir)?;

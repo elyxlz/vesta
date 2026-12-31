@@ -1,8 +1,9 @@
-//! The watch that keeps the Claude credential out of the containers of guest mode. Each move out of
-//! a container can fail or stop halfway (`docker.rs` does the parts), so this repeats it until no
-//! container, image, or container log of an agent holds the credential.
+//! The watch over the agents after a boot. It tries each rebuild again that the boot could not do.
+//! In guest mode it also keeps the Claude sign-in out of the containers: each move out of one can
+//! fail or stop halfway (`docker.rs` does the parts), so this repeats it until no container, image,
+//! or container log of an agent holds the sign-in.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,46 +15,71 @@ use crate::docker::{self, AgentOperation, ContainerStatus, Seal};
 use crate::state::{agent_write_guard, SharedState};
 
 const CHECK_INTERVAL: Duration = Duration::from_mins(5);
-/// A rebuild stops the agent while it runs, so one that fails does not run again at each check.
-const REBUILD_RETRY_INTERVAL: Duration = Duration::from_hours(1);
+/// A rebuild stops the agent while it runs, and an agent can cause one by what it writes, so one
+/// agent gets at most one in this time.
+const REBUILD_INTERVAL: Duration = Duration::from_hours(1);
 
-/// Check every agent, now and then again for the life of the daemon.
-pub(crate) async fn run(state: SharedState) {
-    let mut failed_rebuilds = HashMap::new();
-    loop {
-        for name in claude_residue::agent_names(&state.env_config.agents_dir) {
-            // Shutdown stops the agents, and none may start again after it.
-            if *state.shutdown_tx.subscribe().borrow() {
+/// When the watch last rebuilt each agent, or tried to.
+type LastRebuilds = HashMap<String, Instant>;
+
+/// Check the agents now and then again: in guest mode for the life of the daemon, else until no
+/// rebuild of the boot is `outstanding`.
+pub(crate) async fn run(state: SharedState, mut outstanding: BTreeSet<String>) {
+    let guest_mode = state.env_config.guest_mode;
+    let mut last_rebuilds = LastRebuilds::new();
+    while guest_mode || !outstanding.is_empty() {
+        let sealed = if guest_mode { claude_residue::agent_names(&state.env_config.agents_dir) } else { BTreeSet::new() };
+        for name in sealed {
+            if is_shutting_down(&state) {
                 return;
             }
-            check(&state, &name, &mut failed_rebuilds).await;
+            check(&state, &name, &mut last_rebuilds).await;
+        }
+        for name in outstanding.clone() {
+            if is_shutting_down(&state) {
+                return;
+            }
+            if finish_rebuild(&state, &name, &mut last_rebuilds).await {
+                outstanding.remove(&name);
+            }
         }
         tokio::time::sleep(CHECK_INTERVAL).await;
     }
 }
 
-/// Whether a sealed container that can still hold the credential in its image and log is rebuilt
-/// now. A running agent waits for an idle moment, unless its own process can hold the credential.
-fn rebuild_is_due(just_sealed: bool, last_failure: Option<Instant>, running: bool, idle: bool) -> bool {
-    just_sealed
-        || (last_failure.is_none_or(|at| at.elapsed() >= REBUILD_RETRY_INTERVAL) && (!running || idle))
+/// Shutdown stops the agents, and none may start again after it.
+fn is_shutting_down(state: &SharedState) -> bool {
+    *state.shutdown_tx.subscribe().borrow()
 }
 
-pub(crate) async fn check(state: &SharedState, name: &str, failed_rebuilds: &mut HashMap<String, Instant>) {
+/// Whether an agent is rebuilt now. A running one waits for an idle moment, unless its own process
+/// can hold the sign-in.
+fn rebuild_is_due(just_sealed: bool, last_rebuild: Option<Instant>, running: bool, idle: bool) -> bool {
+    last_rebuild.is_none_or(|at| at.elapsed() >= REBUILD_INTERVAL) && (just_sealed || !running || idle)
+}
+
+fn is_busy(state: &SharedState, name: &str) -> bool {
+    state.rebuilding.is_rebuilding(name) || state.agent_status_cache.operation(name).is_some()
+}
+
+async fn is_running(state: &SharedState, name: &str) -> bool {
+    docker::container_status(&state.docker, &docker::container_name(name)).await == ContainerStatus::Running
+}
+
+async fn check(state: &SharedState, name: &str, last_rebuilds: &mut LastRebuilds) {
     let _guard = agent_write_guard(state, name).await;
-    if state.rebuilding.is_rebuilding(name) || state.agent_status_cache.operation(name).is_some() {
+    if is_busy(state, name) {
         return;
     }
     let (docker, agents_dir) = (&state.docker, &state.env_config.agents_dir);
-    let cname = docker::container_name(name);
-    let running = docker::container_status(docker, &cname).await == ContainerStatus::Running;
-    let just_sealed = match docker::seal_claude_credential(docker, agents_dir, name, &cname).await {
+    let running = is_running(state, name).await;
+    let just_sealed = match docker::seal_claude_credential(docker, agents_dir, name, &docker::container_name(name)).await {
         Ok(Seal::Unchanged) => false,
         Ok(Seal::Removed) => true,
         // A guest can ask the agent for the token at any moment, and a leak cannot be undone. A
         // stopped agent is visible, and starts again here when the move works.
         Ok(Seal::StillInside(err)) => {
-            tracing::error!(agent = %name, error = %err, running, "the claude token is still in the container; the agent stays stopped until it is out");
+            tracing::error!(agent = %name, error = %err, running, "the claude sign-in is still in the container; the agent stays stopped until it is out");
             if running {
                 if let Err(err) = docker::stop_agent(docker, name).await {
                     tracing::error!(agent = %name, error = %err, "failed to stop the agent");
@@ -62,42 +88,80 @@ pub(crate) async fn check(state: &SharedState, name: &str, failed_rebuilds: &mut
             return;
         }
         Err(err) => {
-            tracing::warn!(agent = %name, error = %err, "could not check the container for a claude token");
+            tracing::warn!(agent = %name, error = %err, "could not check the container for a claude sign-in");
             return;
         }
     };
 
     match docker::container_awaits_rebuild(docker, agents_dir, name).await {
-        Ok(true) if rebuild_is_due(just_sealed, failed_rebuilds.get(name).copied(), running, state.agent_status_cache.is_idle(name)) => {
-            if let Err(err) = rebuild(state, name, running).await {
-                tracing::error!(agent = %name, error = %err, "the claude token is still in an old image; the rebuild runs again later");
-                failed_rebuilds.insert(name.to_string(), Instant::now());
-            } else {
-                failed_rebuilds.remove(name);
-            }
-        }
-        Ok(_) => {}
-        Err(err) => tracing::warn!(agent = %name, error = %err, "could not read what still holds the claude token"),
+        Ok(true) => rebuild_if_due(state, name, just_sealed, last_rebuilds).await,
+        Ok(false) => {}
+        Err(err) => tracing::warn!(agent = %name, error = %err, "could not read what still holds the claude sign-in"),
     }
-    // A stopped container with a real token is one that was not allowed to run.
-    if just_sealed && !running && wants_running(state, name).await {
-        if let Err(err) = docker::start_agent(docker, name, Some(&crate::lifecycle::CONTAINER_UPDATE)).await {
-            tracing::error!(agent = %name, error = %err, "failed to start the agent after its claude token moved to the host");
-        }
+    // A stopped container with a real sign-in is one that was not allowed to run.
+    if just_sealed && !running {
+        start_if_wanted(state, name).await;
     }
     if let Err(err) = docker::remove_credential_images(docker, agents_dir, name).await {
-        tracing::warn!(agent = %name, error = %err, "the claude token is still in an old image");
+        tracing::warn!(agent = %name, error = %err, "the claude sign-in is still in an old image");
     }
 }
 
-async fn rebuild(state: &SharedState, name: &str, running: bool) -> Result<(), docker::DockerError> {
+/// Try a rebuild again that the boot could not do. Returns whether the agent is done.
+async fn finish_rebuild(state: &SharedState, name: &str, last_rebuilds: &mut LastRebuilds) -> bool {
+    let _guard = agent_write_guard(state, name).await;
+    if is_busy(state, name) {
+        return false;
+    }
+    let user_mounts = state.settings.read().await.agent_mounts(name);
+    let drifted = || docker::still_drifted(&state.docker, &state.env_config, name, &user_mounts);
+    if matches!(drifted().await, Ok(Some(true))) {
+        rebuild_if_due(state, name, false, last_rebuilds).await;
+    }
+    match drifted().await {
+        Ok(None) => true,
+        Ok(Some(true)) => false,
+        Ok(Some(false)) => {
+            start_if_wanted(state, name).await;
+            true
+        }
+        Err(err) => {
+            tracing::warn!(agent = %name, error = %err, "could not check the agent's container");
+            false
+        }
+    }
+}
+
+async fn rebuild_if_due(state: &SharedState, name: &str, just_sealed: bool, last_rebuilds: &mut LastRebuilds) {
+    let running = is_running(state, name).await;
+    let idle = state.agent_status_cache.is_idle(name);
+    if !rebuild_is_due(just_sealed, last_rebuilds.get(name).copied(), running, idle) {
+        return;
+    }
+    let room = docker::rebuild_room(&state.docker, name).await;
+    if !room.is_enough() {
+        tracing::error!(agent = %name, "the agent waits: {room}");
+        return;
+    }
+    last_rebuilds.insert(name.to_string(), Instant::now());
     let _operation = running
         .then(|| PublishedOperation::new(state.agent_status_cache.clone(), name, AgentOperation::Restarting));
     let user_mounts = state.settings.read().await.agent_mounts(name);
-    let rebuilt = docker::replace_sealed_container(&state.docker, name, &state.env_config, &user_mounts, &state.rebuilding).await;
+    let rebuilt = docker::replace_container(&state.docker, name, &state.env_config, &user_mounts, &state.rebuilding).await;
     // A recreated container can come up on a new address.
     state.agent_status_cache.clear_bridge_ip(name);
-    rebuilt
+    if let Err(err) = rebuilt {
+        tracing::error!(agent = %name, error = %err, "the rebuild failed; it runs again later");
+    }
+}
+
+async fn start_if_wanted(state: &SharedState, name: &str) {
+    if !wants_running(state, name).await {
+        return;
+    }
+    if let Err(err) = docker::start_agent(&state.docker, name, Some(&crate::lifecycle::CONTAINER_UPDATE)).await {
+        tracing::error!(agent = %name, error = %err, "failed to start the agent");
+    }
 }
 
 async fn wants_running(state: &SharedState, name: &str) -> bool {
@@ -111,7 +175,7 @@ pub(crate) async fn token_places(docker: Option<&Docker>, agents_dir: &Path) -> 
     let mut places = Vec::new();
     for name in claude_residue::agent_names(agents_dir) {
         let in_container = match docker {
-            Some(docker) => docker::container_holds_credential(docker, &docker::container_name(&name)).await.ok(),
+            Some(docker) => docker::container_credential(docker, &docker::container_name(&name)).await.ok().map(|real| real.is_some()),
             None => None,
         };
         let place = claude_residue::token_place(
@@ -182,6 +246,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_name_of_the_account_goes_with_the_sign_in_and_also_alone() {
+        const NAMED: &str = r#"{"oauthAccount":{"emailAddress":"someone@example.com"},"mcpServers":{"notes":{}}}"#;
+        let (rig, fake, cname) = guarded().await;
+        for file in [LOGIN, r#"{"claudeAiOauth":{"accessToken":"held-by-gateway","expiresAt":1900000000000}}"#] {
+            fake.add_container(&cname, "id-1", "old", Some(file));
+            fake.set_account(&cname, NAMED);
+            fake.set_running(&cname, true);
+            rig.check().await;
+            let account: serde_json::Value = serde_json::from_str(&fake.account(&cname).expect("the file")).expect("json");
+            assert_eq!(account, serde_json::json!({"hasCompletedOnboarding": true, "mcpServers": {"notes": {}}}));
+            assert_eq!(rig.place().await, TokenPlace::OldImage, "the image can still name it");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_a_container_is_no_longer_outstanding() {
+        let (rig, fake, cname) = guarded().await;
+        fake.remove_container(&cname);
+        assert!(finish_rebuild(&rig.state, AGENT, &mut HashMap::new()).await);
+    }
+
+    #[tokio::test]
     async fn an_agent_the_operator_stopped_stays_stopped() {
         let (rig, fake, cname) = guarded().await;
         fake.set_running(&cname, false);
@@ -206,17 +292,19 @@ mod tests {
     }
 
     #[test]
-    fn a_rebuild_waits_for_a_quiet_moment_and_not_at_each_check_after_a_failure() {
+    fn a_rebuild_waits_for_a_quiet_moment_and_an_hour_after_the_last_one() {
         let now = Some(Instant::now());
-        for (just_sealed, last_failure, running, idle, due) in [
+        for (just_sealed, last_rebuild, running, idle, due) in [
             (false, None, true, true, true),
             (false, None, true, false, false),
             (false, None, false, false, true),
             (false, now, true, true, false),
             (false, now, false, true, false),
             (true, None, true, false, true),
+            // An agent that writes a sign-in into its own container again and again.
+            (true, now, true, true, false),
         ] {
-            assert_eq!(rebuild_is_due(just_sealed, last_failure, running, idle), due);
+            assert_eq!(rebuild_is_due(just_sealed, last_rebuild, running, idle), due);
         }
     }
 }

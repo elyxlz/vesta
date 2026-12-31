@@ -3,6 +3,7 @@
 //! holds no capability that could change it or send around it. Decisions only: Docker lives in
 //! `docker.rs`.
 
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// The Kubernetes project's `distroless-iptables` v0.8.7: nft plus a shell. The digest names the
@@ -14,14 +15,19 @@ const FILTER_TABLE: &str = "guest";
 const ALLOWED_CONNECTION_MARK: u32 = 1;
 const REFUSE: &str = "reject with icmpx type admin-prohibited";
 
+/// Holds the host's own public addresses, which can change while the filter runs.
+const HOST_SET: &str = "host";
+
 /// Every IPv4 range that is not the public internet: the host's bridges, the LAN, a tailnet,
-/// link-local, loopback, and the reserved, benchmark, and multicast ranges.
+/// link-local, loopback, and the reserved, benchmark, and multicast ranges. The single address is
+/// public, but one large cloud answers on it with the platform's services for the machine.
 const PRIVATE_RANGES: &[(Ipv4Addr, u32)] = &[
     (Ipv4Addr::UNSPECIFIED, 8),
     (Ipv4Addr::new(10, 0, 0, 0), 8),
     (Ipv4Addr::new(100, 64, 0, 0), 10),
     (Ipv4Addr::new(127, 0, 0, 0), 8),
     (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(168, 63, 129, 16), 32),
     (Ipv4Addr::new(172, 16, 0, 0), 12),
     (Ipv4Addr::new(192, 0, 0, 0), 24),
     (Ipv4Addr::new(192, 168, 0, 0), 16),
@@ -38,34 +44,27 @@ fn is_private(address: Ipv4Addr) -> bool {
 /// The filter of one agent, in nft's own language. IPv6 has no accept rule outside loopback, so
 /// it is refused whole. `agent_gateway` is the host's address on the agent's network: vestad calls
 /// the agent from it, and nothing else may open a connection to the agent. A host address outside
-/// the private ranges is refused by name, since the host answers on it without a hop.
-pub fn filter_rules(
-    vestad: SocketAddrV4,
-    agent_gateway: Ipv4Addr,
-    host_addresses: &[Ipv4Addr],
-) -> String {
-    let mut own_public: Vec<Ipv4Addr> = host_addresses
-        .iter()
-        .copied()
-        .filter(|address| !is_private(*address))
-        .collect();
-    own_public.sort_unstable();
-    own_public.dedup();
+/// the private ranges is refused through a set that `host_addresses_command` fills, since the host
+/// answers on it without a hop.
+pub fn filter_rules(vestad: SocketAddrV4, agent_gateway: Ipv4Addr) -> String {
     let refused = PRIVATE_RANGES
         .iter()
         .map(|(network, length)| format!("{network}/{length}"))
-        .chain(own_public.iter().map(Ipv4Addr::to_string))
         .collect::<Vec<_>>()
         .join(", ");
     let allow = format!("ct mark set {ALLOWED_CONNECTION_MARK} accept");
     format!(
         "table inet {FILTER_TABLE} {{
+  set {HOST_SET} {{
+    type ipv4_addr;
+  }}
   chain output {{
     type filter hook output priority filter; policy drop;
     oifname \"lo\" accept
     ct mark {ALLOWED_CONNECTION_MARK} accept
     ip daddr {} tcp dport {} {allow}
     ip daddr {{ {refused} }} {REFUSE}
+    ip daddr @{HOST_SET} {REFUSE}
     meta nfproto ipv4 {allow}
     {REFUSE}
   }}
@@ -80,6 +79,22 @@ pub fn filter_rules(
         vestad.ip(),
         vestad.port(),
     )
+}
+
+/// The public ones of the host's addresses, in one order whatever order the host lists them in.
+pub fn public_addresses(host_addresses: impl IntoIterator<Item = Ipv4Addr>) -> BTreeSet<Ipv4Addr> {
+    host_addresses.into_iter().filter(|address| !is_private(*address)).collect()
+}
+
+/// The command that makes `addresses` the ones a filter in force refuses. nft applies it whole or
+/// not at all.
+pub fn host_addresses_command(addresses: &BTreeSet<Ipv4Addr>) -> [String; 2] {
+    let mut change = format!("flush set inet {FILTER_TABLE} {HOST_SET}");
+    if !addresses.is_empty() {
+        let list = addresses.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>().join(", ");
+        change = format!("{change}; add element inet {FILTER_TABLE} {HOST_SET} {{ {list} }}");
+    }
+    ["nft".to_string(), change]
 }
 
 /// The sidecar's command: load `rules`, then become `next`. A failed load ends the sidecar, and
@@ -108,43 +123,41 @@ mod tests {
 
     #[test]
     fn only_the_gateway_port_is_allowed_ahead_of_the_refused_ranges() {
-        let rules = filter_rules(VESTAD, AGENT_GATEWAY, &[]);
+        let rules = filter_rules(VESTAD, AGENT_GATEWAY);
         let gateway = position(&rules, "ip daddr 172.17.0.1 tcp dport 7777 ct mark set 1 accept");
         let refused = position(&rules, "reject");
         let internet = position(&rules, "meta nfproto ipv4 ct mark set 1 accept");
-        assert!(gateway < refused && refused < internet, "{rules}");
+        let host = position(&rules, "ip daddr @host reject");
+        assert!(gateway < refused && refused < host && host < internet, "{rules}");
         assert_eq!(rules.matches("policy drop").count(), 2, "{rules}");
         assert!(!rules.contains("ipv6"), "nothing accepts IPv6: {rules}");
-        for range in ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"] {
+        for range in ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "168.63.129.16/32", "172.16.0.0/12", "192.168.0.0/16"] {
             assert!(rules.contains(range), "{range}: {rules}");
         }
     }
 
     #[test]
-    fn a_public_host_address_is_refused_and_a_private_one_adds_nothing() {
+    fn only_the_public_addresses_of_the_host_fill_the_set() {
         let private = [
             Ipv4Addr::LOCALHOST,
             Ipv4Addr::new(172, 17, 0, 1),
             Ipv4Addr::new(192, 168, 0, 15),
             Ipv4Addr::new(100, 127, 255, 254),
+            Ipv4Addr::new(168, 63, 129, 16),
         ];
-        let bare = filter_rules(VESTAD, AGENT_GATEWAY, &[]);
-        assert_eq!(filter_rules(VESTAD, AGENT_GATEWAY, &private), bare);
+        assert_eq!(host_addresses_command(&public_addresses(private)), ["nft", "flush set inet guest host"]);
 
-        let public = [Ipv4Addr::new(203, 0, 113, 9), Ipv4Addr::new(100, 128, 0, 1)];
-        let rules = filter_rules(VESTAD, AGENT_GATEWAY, &public);
-        assert!(rules.contains("224.0.0.0/3, 100.128.0.1, 203.0.113.9 } reject"), "{rules}");
-        let reversed = [public[1], public[0], public[1]];
+        let public = [Ipv4Addr::new(203, 0, 113, 9), Ipv4Addr::new(100, 128, 0, 1), Ipv4Addr::new(168, 63, 129, 17)];
+        let addresses = public_addresses(public.into_iter().chain(private).chain(public));
         assert_eq!(
-            filter_rules(VESTAD, AGENT_GATEWAY, &reversed),
-            rules,
-            "the order the host lists its addresses in is not a change"
+            host_addresses_command(&addresses)[1],
+            "flush set inet guest host; add element inet guest host { 100.128.0.1, 168.63.129.17, 203.0.113.9 }"
         );
     }
 
     #[test]
     fn only_the_agents_own_gateway_may_open_a_connection_to_it() {
-        let rules = filter_rules(VESTAD, AGENT_GATEWAY, &[]);
+        let rules = filter_rules(VESTAD, AGENT_GATEWAY);
         let input = &rules[position(&rules, "chain input")..];
         assert_eq!(input.matches("accept").count(), 3, "{input}");
         assert!(

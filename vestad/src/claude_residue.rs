@@ -1,6 +1,6 @@
-//! What still holds an agent's Claude credential after it left the container's file: the image the
+//! What still holds an agent's Claude sign-in after it left the container's files: the image the
 //! container came from and the container's own log. The record is one host file for each agent, from
-//! before the credential leaves until the last copy is gone. File IO and decisions only.
+//! before the sign-in leaves until the last copy is gone. File IO and decisions only.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

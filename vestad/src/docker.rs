@@ -10,7 +10,7 @@ use bollard::Docker;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub enum DockerError {
@@ -90,6 +90,10 @@ const LABEL_USER: &str = "vesta.user";
 const LABEL_AGENT_NAME: &str = "vesta.agent_name";
 /// The most a credentials file may take as a tar archive; a real one is under 2 KB.
 const CREDENTIAL_ARCHIVE_MAX_BYTES: usize = 64 * 1024;
+/// The most each place of `claude_account.rs` may take. The CLI keeps a few copies of its file.
+const ACCOUNT_ARCHIVE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const AGENT_CONFIG_PATH: &str = "/root/agent/data/config.json";
+const AGENT_CONFIG_ARCHIVE_MAX_BYTES: usize = 1024 * 1024;
 
 // --- Expected container config (single source of truth) ---
 
@@ -124,6 +128,11 @@ const LABEL_GUEST_FILTER: &str = "vesta.guest_filter";
 /// kernel program that sends packets around the filter.
 const FUSE_CAPABILITY: &str = "SYS_ADMIN";
 const GUEST_DROPPED_CAPABILITY: &str = "NET_RAW";
+/// Processes and threads of a guest agent. An agent at work (a CLI with subagents, two browsers, its
+/// daemons, a build that starts a thread for each core) stays in the low thousands.
+const GUEST_PIDS_LIMIT: i64 = 8192;
+/// The share of the host's memory a guest agent may take, in quarters. The rest keeps the host up.
+const GUEST_MEMORY_QUARTERS: i64 = 3;
 const FILTER_READY_TIMEOUT_SECS: u64 = 15;
 const FILTER_READY_POLL_MS: u64 = 100;
 /// Where the sidecar's TUN device comes from. A host without it cannot run the sidecar.
@@ -302,9 +311,8 @@ const CONTAINER_RESTART_TIMEOUT_SECS: i32 = 10;
 /// same name (`rebuild_agent`) can't collide. Bounded so a genuinely stuck removal fails loudly.
 const CONTAINER_REMOVE_MAX_ATTEMPTS: u32 = 5;
 const CONTAINER_REMOVE_POLL_MS: u64 = 200;
-/// Free space the Docker storage filesystem must have before vestad will rebuild or
-/// restart agent containers at startup. Below this, reconcile is skipped entirely so a
-/// full disk can't corrupt a container's writable layer (events.db, session) mid-restart.
+/// Free space the Docker storage filesystem keeps beside the new image of a rebuild, so a full
+/// disk can't corrupt a container's writable layer (events.db, session).
 const MIN_RECONCILE_DISK_BYTES: u64 = 500_000_000; // 500 MB
 const LOADED_IMAGE_PREFIX: &str = "Loaded image: ";
 
@@ -731,27 +739,45 @@ pub async fn download_from_container(
     }
 }
 
-/// Read a small text file of a container, `None` when it has none. One past `max_bytes` reads as
-/// empty text, so a file somebody filled inside the container cannot fill vestad's memory.
-async fn read_small_file(
-    docker: &Docker,
-    cname: &str,
-    container_path: &str,
-    max_bytes: usize,
-) -> Result<Option<String>, DockerError> {
+/// What Docker gives for a path in a container, as a tar archive.
+enum Archive {
+    Missing,
+    /// Past the reader's limit, so that a file somebody filled inside the container cannot fill
+    /// vestad's memory.
+    TooLarge,
+    Read(Vec<u8>),
+}
+
+async fn read_archive(docker: &Docker, cname: &str, container_path: &str, max_bytes: usize) -> Result<Archive, DockerError> {
     let options = DownloadFromContainerOptions { path: container_path.to_string() };
     let mut stream = std::pin::pin!(docker.download_from_container(cname, Some(options)));
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         match chunk.map_err(DockerError::from) {
             Ok(data) => bytes.extend_from_slice(&data),
-            Err(DockerError::NotFound(_)) => return Ok(None),
+            Err(DockerError::NotFound(_)) => return Ok(Archive::Missing),
             Err(e) => return Err(e),
         }
         if bytes.len() > max_bytes {
-            return Ok(Some(String::new()));
+            return Ok(Archive::TooLarge);
         }
     }
+    Ok(Archive::Read(bytes))
+}
+
+/// Read a small text file of a container, `None` when it has none. One past `max_bytes` reads as
+/// empty text.
+async fn read_small_file(
+    docker: &Docker,
+    cname: &str,
+    container_path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, DockerError> {
+    let bytes = match read_archive(docker, cname, container_path, max_bytes).await? {
+        Archive::Missing => return Ok(None),
+        Archive::TooLarge => return Ok(Some(String::new())),
+        Archive::Read(bytes) => bytes,
+    };
     let mut content = String::new();
     let mut archive = tar::Archive::new(bytes.as_slice());
     if let Some(Ok(mut entry)) = archive.entries().ok().and_then(|mut entries| entries.next()) {
@@ -762,30 +788,68 @@ async fn read_small_file(
     Ok(Some(content))
 }
 
+/// The agent's own config store, `None` when it has none yet.
+pub(crate) async fn read_agent_config(docker: &Docker, cname: &str) -> Result<Option<String>, DockerError> {
+    read_small_file(docker, cname, AGENT_CONFIG_PATH, AGENT_CONFIG_ARCHIVE_MAX_BYTES).await
+}
+
+/// The Claude sign-in in a container's credentials file, if it is a real one.
+pub(crate) async fn container_credential(
+    docker: &Docker,
+    cname: &str,
+) -> Result<Option<crate::claude_credential::ClaudeCredential>, DockerError> {
+    let file = read_container_credential(docker, cname).await?;
+    Ok(file.as_deref().and_then(crate::claude_credential::ClaudeCredential::in_container))
+}
+
 async fn read_container_credential(docker: &Docker, cname: &str) -> Result<Option<String>, DockerError> {
     use crate::claude_credential::{CONTAINER_CREDENTIAL_DIR, CONTAINER_CREDENTIAL_FILE};
     let path = format!("{CONTAINER_CREDENTIAL_DIR}/{CONTAINER_CREDENTIAL_FILE}");
     read_small_file(docker, cname, &path, CREDENTIAL_ARCHIVE_MAX_BYTES).await
 }
 
-pub(crate) async fn container_holds_credential(docker: &Docker, cname: &str) -> Result<bool, DockerError> {
-    let file = read_container_credential(docker, cname).await?;
-    Ok(file.as_deref().is_some_and(crate::claude_credential::is_real))
+/// Whether a file of the CLI names the account of a sign-in.
+async fn container_names_account(docker: &Docker, cname: &str) -> Result<bool, DockerError> {
+    for place in crate::claude_account::places() {
+        match read_archive(docker, cname, &place, ACCOUNT_ARCHIVE_MAX_BYTES).await? {
+            Archive::TooLarge => return Ok(true),
+            Archive::Read(archive) if crate::claude_account::is_named_in(&archive) => return Ok(true),
+            Archive::Missing | Archive::Read(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a container holds any part of a Claude sign-in: the credential, or the account's name.
+async fn container_holds_sign_in(docker: &Docker, cname: &str) -> Result<bool, DockerError> {
+    Ok(container_credential(docker, cname).await?.is_some() || container_names_account(docker, cname).await?)
+}
+
+async fn remove_account(docker: &Docker, cname: &str) -> Result<(), DockerError> {
+    use crate::claude_account::{clean_archive, without_account, CONFIG_FILE, HOME};
+    let path = format!("{HOME}/{CONFIG_FILE}");
+    let config = read_small_file(docker, cname, &path, ACCOUNT_ARCHIVE_MAX_BYTES).await?.unwrap_or_default();
+    let archive = clean_archive(&without_account(&config))
+        .map_err(|e| DockerError::Failed(format!("tar of the clean claude files: {e}")))?;
+    let options = UploadToContainerOptions { path: HOME.to_string(), ..Default::default() };
+    docker.upload_to_container(cname, Some(options), bollard::body_full(Bytes::from(archive))).await?;
+    Ok(())
 }
 
 /// What a run of `seal_claude_credential` did.
 #[derive(Debug)]
 pub(crate) enum Seal {
-    /// The container held no real credential.
+    /// The container held no part of a real sign-in.
     Unchanged,
-    /// A real credential left the container. `claude_residue.rs` has what else still holds it.
+    /// A real sign-in left the container. `claude_residue.rs` has what else still holds it.
     Removed,
-    /// The container holds a real credential, and the move failed.
+    /// The container holds a real sign-in, and the move failed.
     StillInside(DockerError),
 }
 
-/// Take the Claude credential of an agent out of its container and into the gateway's own file,
-/// leaving the placeholder. An error means that the container could not be read or checked.
+/// Take the Claude sign-in of an agent out of its container: the credential goes to the gateway's
+/// own file and leaves the placeholder, and what the CLI wrote about the account goes. An error
+/// means that the container could not be read or checked.
 pub(crate) async fn seal_claude_credential(
     docker: &Docker,
     agents_dir: &std::path::Path,
@@ -793,37 +857,40 @@ pub(crate) async fn seal_claude_credential(
     cname: &str,
 ) -> Result<Seal, DockerError> {
     let in_container = read_container_credential(docker, cname).await?;
-    match move_claude_credential(docker, agents_dir, name, cname, in_container.as_deref()).await {
+    let is_real = in_container.as_deref().is_some_and(|file| crate::claude_credential::ClaudeCredential::in_container(file).is_some());
+    let holds_sign_in = is_real || container_names_account(docker, cname).await?;
+    match move_claude_sign_in(docker, agents_dir, name, cname, in_container.as_deref(), holds_sign_in).await {
         Ok(true) => Ok(Seal::Removed),
         Ok(false) => Ok(Seal::Unchanged),
-        Err(e) if in_container.as_deref().is_some_and(crate::claude_credential::is_real) => Ok(Seal::StillInside(e)),
+        Err(e) if holds_sign_in => Ok(Seal::StillInside(e)),
         Err(e) => Err(e),
     }
 }
 
 /// Do what `claude_credential.rs` decides. The host writes come first and are durable, so a crash
-/// leaves both copies and the next run finishes the move. Returns whether a real credential left.
-async fn move_claude_credential(
+/// leaves both copies and the next run finishes the move. Returns whether a real sign-in left.
+async fn move_claude_sign_in(
     docker: &Docker,
     agents_dir: &std::path::Path,
     name: &str,
     cname: &str,
     in_container: Option<&str>,
+    holds_sign_in: bool,
 ) -> Result<bool, DockerError> {
     use crate::claude_credential::{self as credential, SealPlan};
     let held = credential::load(agents_dir, name)?;
-    let (placeholder, removes_credential) = match credential::plan_seal(in_container, held.as_ref()) {
-        SealPlan::Nothing => return Ok(false),
+    let (placeholder, leaves) = match credential::plan_seal(in_container, held.as_ref()) {
+        SealPlan::Nothing => (None, holds_sign_in),
         SealPlan::Move(found) => {
             credential::store(agents_dir, name, Some(&found))?;
-            if found.refreshable() {
-                tracing::warn!(agent = %name, "the claude login works only until it expires, since the gateway never refreshes one; sign in with a token from `claude setup-token`");
+            if let Some(advice) = found.advice(crate::time_utils::now_epoch_millis()) {
+                tracing::warn!(agent = %name, "{advice}");
             }
-            (found.placeholder(), true)
+            (Some(found.placeholder()), true)
         }
-        SealPlan::Replace { placeholder, removes_credential } => (placeholder, removes_credential),
+        SealPlan::Replace { placeholder, removes_credential } => (Some(placeholder), removes_credential || holds_sign_in),
     };
-    if removes_credential {
+    if leaves {
         let info = docker.inspect_container(cname, None).await?;
         // A rebuild that stopped halfway can leave a snapshot that no container uses.
         let snapshots = rebuild_snapshots_by_agent(docker).await.remove(name).unwrap_or_default();
@@ -833,18 +900,21 @@ async fn move_claude_credential(
         let images = std::iter::once(image).chain(snapshots.into_iter().map(|(_, tag)| tag));
         crate::claude_residue::add(agents_dir, name, &id, images)?;
     }
-    upload_to_container(
-        docker,
-        cname,
-        credential::CONTAINER_CREDENTIAL_DIR,
-        credential::CONTAINER_CREDENTIAL_FILE,
-        placeholder.as_bytes(),
-    )
-    .await?;
-    if removes_credential {
-        tracing::info!(agent = %name, "the gateway holds the claude credential; the container has a placeholder");
+    if let Some(placeholder) = placeholder {
+        upload_to_container(
+            docker,
+            cname,
+            credential::CONTAINER_CREDENTIAL_DIR,
+            credential::CONTAINER_CREDENTIAL_FILE,
+            placeholder.as_bytes(),
+        )
+        .await?;
     }
-    Ok(removes_credential)
+    if leaves {
+        remove_account(docker, cname).await?;
+        tracing::info!(agent = %name, "the claude sign-in is out of the container");
+    }
+    Ok(leaves)
 }
 
 /// The id of a container, `None` when there is none.
@@ -913,11 +983,11 @@ async fn remove_if_it_holds_credential(docker: &Docker, image: &str) -> Result<(
         Err(DockerError::NotFound(_)) => return Ok(()),
         Err(e) => return Err(e),
     }
-    let holds = container_holds_credential(docker, &probe).await;
+    let holds = container_holds_sign_in(docker, &probe).await;
     remove_container_force(docker, &probe).await?;
     if holds? {
         docker.remove_image(image, None::<RemoveImageOptions>, None).await?;
-        tracing::info!(%image, "removed an old image that held a claude credential");
+        tracing::info!(%image, "removed an old image that held a claude sign-in");
     }
     Ok(())
 }
@@ -940,8 +1010,12 @@ pub(crate) async fn seal_new_container(
     }
     // The container is sealed already, so a failure here must not cost the user the restore. The
     // daemon's watch (`claude_guard.rs`) removes the image, and tries a failed rebuild again.
-    if let Err(e) = Box::pin(rebuild_agent(docker, name, env_config, user_mounts, &RebuildTracker::default())).await {
-        tracing::error!(agent = %name, error = %e, "an image on this host still holds the agent's claude credential");
+    let rebuilt = match rebuild_room(docker, name).await {
+        room if room.is_too_small() => Err(room.refusal()),
+        _ => Box::pin(rebuild_agent(docker, name, env_config, user_mounts, &RebuildTracker::default())).await,
+    };
+    if let Err(e) = rebuilt {
+        tracing::error!(agent = %name, error = %e, "an image on this host still holds the agent's claude sign-in");
     }
     Ok(())
 }
@@ -1759,10 +1833,10 @@ pub async fn stop_container_with_timeout(
 /// refuses to start a joined container while that one is down (after a host reboot, both are).
 pub async fn start_container(docker: &Docker, cname: &str) -> bool {
     let inspected = docker.inspect_container(cname, None).await;
-    // A container keeps its binds and its network until it is recreated, and a full disk defers
-    // the recreate.
+    // A container keeps its binds and its network until it is recreated, and a disk without room
+    // defers the recreate.
     if crate::guest_mode::enabled() && !inspected.as_ref().is_ok_and(isolated_from_host) {
-        tracing::error!(container = %cname, "not starting: guest mode is on and the container was made without its isolation; free disk space and restart vestad to recreate it");
+        tracing::error!(container = %cname, "not starting: guest mode is on and the container was made without its isolation; vestad recreates it when the disk has room");
         return false;
     }
     if let Ok(info) = inspected {
@@ -2322,13 +2396,36 @@ async fn ensure_guest_image(docker: &Docker) -> Result<(), DockerError> {
     run_image_build(docker, options, context.into()).await
 }
 
-/// Every IPv4 address this host holds.
-fn host_ipv4_addresses() -> Result<Vec<std::net::Ipv4Addr>, DockerError> {
+/// The public IPv4 addresses this host holds now.
+pub(crate) fn host_public_addresses() -> Result<BTreeSet<std::net::Ipv4Addr>, DockerError> {
     let interfaces = nix::ifaddrs::getifaddrs()
         .map_err(|e| DockerError::Failed(format!("cannot list the host's addresses: {e}")))?;
-    Ok(interfaces
-        .filter_map(|interface| Some(interface.address?.as_sockaddr_in()?.ip()))
-        .collect())
+    Ok(crate::guest_net::public_addresses(
+        interfaces.filter_map(|interface| Some(interface.address?.as_sockaddr_in()?.ip())),
+    ))
+}
+
+/// Make the filter in a running guest `sidecar` refuse the host's public `addresses`.
+pub(crate) async fn refuse_host_addresses(
+    sidecar: &str,
+    addresses: &BTreeSet<std::net::Ipv4Addr>,
+) -> Result<(), DockerError> {
+    let change = tokio::process::Command::new("docker")
+        .args(["exec", sidecar])
+        .args(crate::guest_net::host_addresses_command(addresses))
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(FILTER_READY_TIMEOUT_SECS), change)
+        .await
+        .map_err(|_| DockerError::Failed("the guest network filter did not take the host's addresses in time".into()))?
+        .map_err(|e| DockerError::Failed(format!("failed to run docker exec: {e}")))?;
+    if !output.status.success() {
+        return Err(DockerError::Failed(format!(
+            "the guest network filter did not take the host's addresses: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 /// What `agent_name`'s sidecar must look like now: its image and its command, which carries a
@@ -2368,7 +2465,6 @@ async fn sidecar_layout(
     let rules = crate::guest_net::filter_rules(
         vestad,
         resolve_network_gateway(docker, &network).await?,
-        &host_ipv4_addresses()?,
     );
     Ok(Some(SidecarLayout {
         image: crate::egress_net::guest_image_tag(),
@@ -2385,7 +2481,7 @@ fn carries_guest_filter(info: &bollard::models::ContainerInspectResponse) -> boo
 
 /// Start `sidecar` if it is down. A guest sidecar's fresh namespace is open until its own script
 /// loads the filter, so the agent `cname` is stopped first (which also ends a retry by Docker) and
-/// this returns only once the filter is in force. Docker never restarts such a sidecar by itself,
+/// this returns only once the filter is in force and refuses the host's own addresses. Docker never restarts such a sidecar by itself,
 /// so no other path opens that gap.
 async fn start_sidecar(docker: &Docker, sidecar: &str, cname: &str) -> Result<(), DockerError> {
     let info = docker.inspect_container(sidecar, None).await?;
@@ -2398,7 +2494,8 @@ async fn start_sidecar(docker: &Docker, sidecar: &str, cname: &str) -> Result<()
         }
         docker.start_container(sidecar, None).await?;
     }
-    wait_for_guest_filter(docker, sidecar).await
+    wait_for_guest_filter(docker, sidecar).await?;
+    refuse_host_addresses(sidecar, &host_public_addresses()?).await
 }
 
 async fn wait_for_guest_filter(docker: &Docker, sidecar: &str) -> Result<(), DockerError> {
@@ -2750,10 +2847,13 @@ pub async fn apply_egress_change(
     };
     let expected = network_mode_for(docker, env_config, name, egress).await;
     let needs_rebuild = actual != expected;
-    if needs_rebuild && reconcile_blocked_by_disk(docker_storage_available_bytes(docker).await) {
-        return Err(DockerError::Failed(format!(
-            "cannot apply the proxy change for '{name}': disk is critically low (a recreate needs free space); free space and retry"
-        )));
+    if needs_rebuild {
+        let room = rebuild_room(docker, name).await;
+        if room.is_too_small() {
+            return Err(DockerError::Failed(format!(
+                "cannot apply the proxy change for '{name}': {room}; free space and retry"
+            )));
+        }
     }
     match change {
         EgressChange::Set(proxy) => {
@@ -2878,29 +2978,125 @@ async fn recreate_or_resume(
     recreated
 }
 
-/// Rebuild an agent whose container held a credential, so that its old image and log can go.
-/// Refused while the disk has no room for the new image beside the old one.
-pub(crate) async fn replace_sealed_container(
+/// Rebuild an agent outside a boot: one whose container held a sign-in, so that its old image and
+/// log can go, or one whose rebuild waited for room. The caller has checked the room.
+pub(crate) async fn replace_container(
     docker: &Docker,
     name: &str,
     env_config: &AgentEnvConfig,
     user_mounts: &[crate::mounts::HostMount],
     rebuilding: &RebuildTracker,
 ) -> Result<(), DockerError> {
-    let size = container_size_root_fs(docker, &container_name(name)).await;
-    let available = docker_storage_available_bytes(docker).await;
-    if !size.is_some_and(|size| compaction_has_room(available, size)) {
-        return Err(DockerError::Failed("the disk has no room for a new image, or its size is unknown".into()));
-    }
     crate::agent_code::ensure_agent_code(&env_config.config_dir)
         .map_err(|e| DockerError::Failed(format!("failed to ensure agent code: {e}")))?;
     recreate_or_resume(docker, name, env_config, user_mounts, rebuilding, &crate::lifecycle::CONTAINER_UPDATE).await
 }
 
+/// What the rebuild of an agent asks of the disk, `None` for a fact that cannot be read. The size is
+/// the most the new image can take.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RebuildRoom {
+    size: Option<u64>,
+    available: Option<u64>,
+}
+
+pub(crate) async fn rebuild_room(docker: &Docker, name: &str) -> RebuildRoom {
+    RebuildRoom {
+        size: container_size_root_fs(docker, &container_name(name)).await,
+        available: docker_storage_available_bytes(docker).await,
+    }
+}
+
+impl RebuildRoom {
+    /// The disk is known to hold the new image beside the old one.
+    pub(crate) fn is_enough(self) -> bool {
+        self.size.is_some_and(|size| compaction_has_room(self.available, size))
+    }
+
+    /// The disk is known not to. A fact that cannot be read never blocks a rebuild an agent needs.
+    pub(crate) fn is_too_small(self) -> bool {
+        self.available.is_some() && !compaction_has_room(self.available, self.size.unwrap_or(0))
+    }
+
+    fn refusal(self) -> DockerError {
+        DockerError::Failed(self.to_string())
+    }
+}
+
+impl std::fmt::Display for RebuildRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let show = |bytes: Option<u64>| bytes.map_or_else(|| "an unknown size".to_string(), crate::agent_bundle::human_size);
+        let needed = self.size.map(room_for);
+        write!(f, "its rebuild needs {} of free disk space, and the disk has {}", show(needed), show(self.available))
+    }
+}
+
+/// The free space that the import of a new image of `image_bytes` asks for.
+pub(crate) fn room_for(image_bytes: u64) -> u64 {
+    image_bytes.saturating_add(MIN_RECONCILE_DISK_BYTES)
+}
+
+/// A rebuild that a change of guest mode asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModeRebuild {
+    pub(crate) name: String,
+    /// The most the new image can take.
+    pub(crate) size: u64,
+    /// What the old image keeps after the rebuild. Only an image of a rebuild goes with it.
+    pub(crate) stays: u64,
+}
+
+/// The agents whose container does not fit `guest_mode`.
+pub(crate) async fn rebuilds_for_mode(
+    docker: &Docker,
+    agents_dir: &std::path::Path,
+    guest_mode: bool,
+) -> Result<Vec<ModeRebuild>, DockerError> {
+    let mut rebuilds = Vec::new();
+    for name in env_file_names(agents_dir) {
+        let cname = container_name(&name);
+        let info = match docker.inspect_container(&cname, None).await.map_err(DockerError::from) {
+            Ok(info) => info,
+            Err(DockerError::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if fits_mode(&info, guest_mode) {
+            continue;
+        }
+        let sized = docker.inspect_container(&cname, Some(InspectContainerOptions { size: true })).await?;
+        let bytes = |size: Option<i64>| size.and_then(|size| u64::try_from(size).ok());
+        let Some(size) = bytes(sized.size_root_fs) else {
+            return Err(DockerError::Failed(format!("docker does not tell the size of '{name}'")));
+        };
+        let image = info.config.and_then(|config| config.image).unwrap_or_default();
+        let stays = if is_snapshot_image(&image) { 0 } else { size.saturating_sub(bytes(sized.size_rw).unwrap_or(0)) };
+        rebuilds.push(ModeRebuild { name, size, stays });
+    }
+    Ok(rebuilds)
+}
+
+/// Whether a container was made for `guest_mode`.
+fn fits_mode(info: &bollard::models::ContainerInspectResponse, guest_mode: bool) -> bool {
+    if guest_mode {
+        isolated_from_host(info)
+    } else {
+        holds_fuse_capability(info)
+    }
+}
+
+/// Whether the agent's container was made without the isolation that guest mode asks for.
+pub(crate) async fn lacks_isolation(docker: &Docker, cname: &str) -> Result<bool, DockerError> {
+    match docker.inspect_container(cname, None).await.map_err(DockerError::from) {
+        Ok(info) => Ok(!fits_mode(&info, true)),
+        Err(DockerError::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether the disk can take a compaction's new image with the reconcile floor to spare. Unknown
 /// free space refuses: a compaction is optional work, never worth an import that fills the disk.
-fn compaction_has_room(available: Option<u64>, live_bytes: u64) -> bool {
-    available.is_some_and(|bytes| bytes >= live_bytes.saturating_add(MIN_RECONCILE_DISK_BYTES))
+pub(crate) fn compaction_has_room(available: Option<u64>, live_bytes: u64) -> bool {
+    available.is_some_and(|bytes| bytes >= room_for(live_bytes))
 }
 
 // --- Snapshot ---
@@ -3097,6 +3293,19 @@ pub struct ContainerSpec<'a> {
     pub user_mounts: &'a [crate::mounts::HostMount],
 }
 
+/// The memory limit of a guest agent, `None` when Docker does not tell the host's memory.
+async fn guest_memory_limit(docker: &Docker) -> Option<i64> {
+    let limit = docker.info().await.ok().and_then(|info| info.mem_total).and_then(guest_memory_share);
+    if limit.is_none() {
+        tracing::warn!("docker does not tell the memory of this host, so the agent gets no memory limit");
+    }
+    limit
+}
+
+fn guest_memory_share(host_bytes: i64) -> Option<i64> {
+    Some(host_bytes / 4 * GUEST_MEMORY_QUARTERS).filter(|limit| *limit > 0)
+}
+
 pub async fn create_container(
     docker: &Docker,
     env_config: &AgentEnvConfig,
@@ -3181,6 +3390,8 @@ pub async fn create_container(
         GpuStatus::NoGpu => {}
     }
 
+    let memory = if env_config.guest_mode { guest_memory_limit(docker).await } else { None };
+
     tracing::info!(agent = %agent_name, image = %image, "creating container");
 
     let host_config = bollard::models::HostConfig {
@@ -3205,6 +3416,8 @@ pub async fn create_container(
         cap_drop: env_config
             .guest_mode
             .then(|| vec![GUEST_DROPPED_CAPABILITY.to_string()]),
+        pids_limit: env_config.guest_mode.then_some(GUEST_PIDS_LIMIT),
+        memory,
         ..Default::default()
     };
 
@@ -3547,12 +3760,12 @@ pub async fn restart_agent(
         let gpu_lost = requests_gpu(&raw) && !gpu_passthrough_ready(docker).await;
         let unisolated = env_config.guest_mode && !isolated_from_host(&raw);
         if mounts_drifted || gpu_lost || unisolated {
-            // A recreate snapshots the container; skip it when disk is critically low (a mid-snapshot
+            // A recreate snapshots the container; skip it when the disk has no room (a mid-snapshot
             // failure corrupts the writable layer). The recreate IS the point of this restart, and
-            // reconcile also skips rebuilds on low disk, so surface a truthful error and leave the
+            // reconcile also defers such a rebuild, so surface a truthful error and leave the
             // agent running as it is.
-            let available = docker_storage_available_bytes(docker).await;
-            if reconcile_blocked_by_disk(available) {
+            let room = rebuild_room(docker, name).await;
+            if room.is_too_small() {
                 let blocked = if mounts_drifted {
                     "apply host-folder grants for"
                 } else if gpu_lost {
@@ -3560,9 +3773,9 @@ pub async fn restart_agent(
                 } else {
                     "isolate"
                 };
-                tracing::error!(agent = %name, mounts_drifted, gpu_lost, "restart needs a recreate but disk is critically low");
+                tracing::error!(agent = %name, mounts_drifted, gpu_lost, "restart needs a recreate but the disk has no room");
                 return Err(DockerError::Failed(format!(
-                    "cannot {blocked} '{name}': disk is critically low (a recreate needs free space); free space and retry"
+                    "cannot {blocked} '{name}': {room}; free space and retry"
                 )));
             }
             tracing::info!(agent = %name, mounts_drifted, gpu_lost, "restart: recreating");
@@ -3605,21 +3818,16 @@ fn available_disk_bytes(path: &std::path::Path) -> Option<u64> {
 /// `None` if Docker doesn't report a root dir or it can't be stat'd. We probe Docker's
 /// actual data-root rather than assuming `/` so the guard is accurate when Docker stores
 /// containers on a separate volume.
-async fn docker_storage_available_bytes(docker: &Docker) -> Option<u64> {
+pub(crate) async fn docker_storage_available_bytes(docker: &Docker) -> Option<u64> {
     let root = docker.info().await.ok()?.docker_root_dir?;
     available_disk_bytes(std::path::Path::new(&root))
-}
-
-/// Whether reconcile must be skipped given the free space probe. Unknown free space
-/// (`None`) proceeds, so a probe failure never locks out normal operation.
-fn reconcile_blocked_by_disk(available: Option<u64>) -> bool {
-    matches!(available, Some(bytes) if bytes < MIN_RECONCILE_DISK_BYTES)
 }
 
 /// Ensure all containers match expected config and running agents are restarted.
 /// Called once at startup after agent code and env files are ready.
 /// `agent_code_changed` is true when this boot re-extracted the embedded core (see
 /// `agent_code_is_stale`); running agents are restarted to reload it.
+/// Returns the agents whose rebuild did not happen, which the caller tries again.
 pub async fn reconcile_containers(
     docker: &Docker,
     env_config: &AgentEnvConfig,
@@ -3627,18 +3835,7 @@ pub async fn reconcile_containers(
     wants_running: &(dyn Fn(&str) -> bool + Send + Sync),
     mounts_for: &(dyn Fn(&str) -> Vec<crate::mounts::HostMount> + Send + Sync),
     rebuilding: &RebuildTracker,
-) {
-    struct PendingRebuild<'a> {
-        name: &'a str,
-        cname: &'a str,
-        raw: bollard::models::ContainerInspectResponse,
-        desired_mounts: Vec<crate::mounts::HostMount>,
-        // Held for the agent's place in the queue; a rebuilt agent's mark is kept until
-        // reconcile ends (phase 3 has started it), so it never dips back to `Stopped`
-        // while a later agent's rebuild runs. Dropped early only when the batch is
-        // abandoned, clearing the never-rebuilt agents' `Rebuilding` status truthfully.
-        mark: RebuildMark,
-    }
+) -> BTreeSet<String> {
 
     // Before listing containers: an agent whose rebuild died after its old container was removed
     // has none, so it would be invisible to every phase below.
@@ -3646,22 +3843,7 @@ pub async fn reconcile_containers(
 
     let agents = list_managed_agents(docker).await;
     if agents.is_empty() {
-        return;
-    }
-
-    // Skip REBUILDS when the disk is critically full: a snapshot (docker export|import) writes a
-    // whole image and a failure mid-rebuild can corrupt an agent's writable layer (events.db,
-    // session_id). Starting an existing container is not write-heavy, so boot-start still runs —
-    // important now that vestad owns boot-start (on-failure never auto-starts on daemon boot), or a
-    // disk-full boot would leave every agent down. If Docker doesn't report free space, proceed.
-    let available = docker_storage_available_bytes(docker).await;
-    let disk_ok = !reconcile_blocked_by_disk(available);
-    if !disk_ok {
-        tracing::error!(
-            available_mb = available.unwrap_or(0) / 1_000_000,
-            required_mb = MIN_RECONCILE_DISK_BYTES / 1_000_000,
-            "insufficient disk space, skipping rebuilds (still starting agents); rebuilds retry next boot once space is freed"
-        );
+        return BTreeSet::new();
     }
 
     // Phase 1: ensure env files exist
@@ -3697,11 +3879,9 @@ pub async fn reconcile_containers(
         }
     }
 
-    // Phase 2: rebuild containers with wrong config (skipped when disk is critically full — see the
-    // guard above). Uses container-derived mount topology (not settings) so a stale settings.json
-    // can't redirect the rebuild into wiping bind-mounted core code. The whole batch is determined
-    // and marked as rebuilding up front: rebuilds run serially and take minutes each, so agents
-    // waiting their turn must already report `Rebuilding`, not `Stopped`.
+    // Phase 2: find the containers with wrong config. The whole batch is determined and marked as
+    // rebuilding up front: rebuilds run serially and take minutes each, so agents waiting their
+    // turn must already report `Rebuilding`, not `Stopped`.
     let gpu_ready = gpu_passthrough_ready(docker).await;
     let mut pending = Vec::new();
     // Whose container lost a real credential now, so that its running process can still hold it.
@@ -3720,7 +3900,7 @@ pub async fn reconcile_containers(
             }
         };
         let desired_mounts = mounts_for(name);
-        let expected_network = expected_network_mode(docker, env_config, name).await;
+        let drifted = has_drifted(docker, env_config, name, &raw, &desired_mounts, gpu_ready).await;
         if env_config.guest_mode {
             match seal_claude_credential(docker, &env_config.agents_dir, name, cname).await {
                 Ok(Seal::Removed) => {
@@ -3741,15 +3921,8 @@ pub async fn reconcile_containers(
                 tracing::warn!(agent = %name, error = %e, "could not read what still holds the claude credential");
                 false
             });
-        if !needs_rebuild(cname, &expected_network, &raw, &desired_mounts, gpu_ready)
-            && holds_fuse_capability(&raw) != env_config.guest_mode
-            && !awaits_rebuild
-        {
+        if !drifted && !awaits_rebuild {
             tracing::info!(agent = %name, "config ok, no rebuild needed");
-            continue;
-        }
-        if !disk_ok {
-            tracing::warn!(agent = %name, "rebuild needed but disk is full; deferring rebuild to next boot");
             continue;
         }
         tracing::info!(agent = %name, "rebuild needed");
@@ -3761,55 +3934,99 @@ pub async fn reconcile_containers(
             mark: rebuilding.mark(name),
         });
     }
-    let mut agent_code_ok = false;
-    let mut rebuilt_marks = Vec::new();
-    for item in pending {
-        if !agent_code_ok {
-            match crate::agent_code::ensure_agent_code(&env_config.config_dir) {
-                Ok(_) => agent_code_ok = true,
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to ensure agent code, skipping rebuilds");
-                    break;
-                }
-            }
-        }
-        let restart_reason = crate::mounts::mount_change_reason(
-            &actual_user_mounts(&item.raw),
-            &item.desired_mounts,
-        )
-        .unwrap_or_else(|| crate::lifecycle::CONTAINER_UPDATE.clone());
-        handoff_shutdown_reason(docker, item.name, item.cname, &restart_reason).await;
-        match rebuild_agent(
-            docker,
-            item.name,
-            env_config,
-            &item.desired_mounts,
-            rebuilding,
-        )
-        .await
-        {
-            Ok(()) => {
-                tracing::info!(agent = %item.name, "rebuild complete");
-                handoff_boot_reason(docker, item.name, item.cname, &restart_reason).await;
-                rebuilt_marks.push(item.mark);
-            }
-            Err(e) => tracing::error!(agent = %item.name, error = %e, "rebuild failed"),
+
+    // Phase 3: bring each agent in line with the user's desired-run state, the ones that need no
+    // rebuild first and each other one right after its own, so that the agents are not all down for
+    // the whole batch. An agent never starts on a container that still waits for its rebuild here.
+    let boot = BootStart { docker, env_config, agent_code_changed, wants_running, unsealed, still_inside };
+    for ManagedAgent { cname, agent_name } in &agents {
+        if !pending.iter().any(|item| item.name == agent_name) {
+            boot.settle(agent_name, cname).await;
         }
     }
+    let mut outstanding = BTreeSet::new();
+    for item in pending {
+        if let Err(e) = rebuild_drifted(docker, env_config, &item, rebuilding).await {
+            tracing::error!(agent = %item.name, error = %e, "the agent keeps its old container for now; vestad tries the rebuild again");
+            outstanding.insert(item.name.to_string());
+        }
+        boot.settle(item.name, item.cname).await;
+        drop(item.mark);
+    }
 
-    // Phase 3: bring container state in line with the user's desired-run state. vestad owns
-    // boot-start now — `on-failure` never auto-starts a container on daemon boot — so this is
-    // where desired-running agents come up. Rebuilds already happened in phase 2, so a
-    // needs-rebuild agent is started only after it's on its new container (never stale). First
-    // migrate every agent's policy to on-failure in place (legacy agents created with
-    // unless-stopped would otherwise let Docker auto-start them on the next boot, defeating
-    // vestad's ownership); then start the desired-running ones that are down and stop any
-    // user-stopped one that's somehow up.
+    // Summary: log which agents are running after reconciliation. Agents this pass left alone
+    // (already running, no rebuild) have no cached bridge address yet; the cache resolves one
+    // on first miss (`AgentStatusCache::bridge_ip_or_resolve`), so nothing pre-warms it here.
+    let mut running = Vec::new();
+    let mut stopped = Vec::new();
     for ManagedAgent {
         cname,
         agent_name: name,
     } in &agents
     {
+        if container_status(docker, cname).await == ContainerStatus::Running {
+            running.push(name.clone());
+        } else {
+            stopped.push(name.clone());
+        }
+    }
+    if !running.is_empty() {
+        tracing::info!(agents = ?running, "running");
+    }
+    if !stopped.is_empty() {
+        tracing::info!(agents = ?stopped, "stopped");
+    }
+    outstanding
+}
+
+struct PendingRebuild<'a> {
+    name: &'a str,
+    cname: &'a str,
+    raw: bollard::models::ContainerInspectResponse,
+    desired_mounts: Vec<crate::mounts::HostMount>,
+    /// Held until the agent has its run state, so it never dips back to `Stopped` in between.
+    mark: RebuildMark,
+}
+
+async fn rebuild_drifted(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    item: &PendingRebuild<'_>,
+    rebuilding: &RebuildTracker,
+) -> Result<(), DockerError> {
+    let room = rebuild_room(docker, item.name).await;
+    if room.is_too_small() {
+        return Err(room.refusal());
+    }
+    crate::agent_code::ensure_agent_code(&env_config.config_dir)
+        .map_err(|e| DockerError::Failed(format!("failed to ensure agent code: {e}")))?;
+    let reason = crate::mounts::mount_change_reason(&actual_user_mounts(&item.raw), &item.desired_mounts)
+        .unwrap_or_else(|| crate::lifecycle::CONTAINER_UPDATE.clone());
+    handoff_shutdown_reason(docker, item.name, item.cname, &reason).await;
+    rebuild_agent(docker, item.name, env_config, &item.desired_mounts, rebuilding).await?;
+    tracing::info!(agent = %item.name, "rebuild complete");
+    handoff_boot_reason(docker, item.name, item.cname, &reason).await;
+    Ok(())
+}
+
+/// What decides whether an agent runs at the end of a boot. vestad owns boot-start: `on-failure`
+/// never starts a container when the Docker daemon starts.
+struct BootStart<'a> {
+    docker: &'a Docker,
+    env_config: &'a AgentEnvConfig,
+    agent_code_changed: bool,
+    wants_running: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    /// Whose container lost a real credential in this boot.
+    unsealed: HashSet<&'a str>,
+    /// Whose container still holds one.
+    still_inside: HashSet<&'a str>,
+}
+
+impl BootStart<'_> {
+    /// Migrate the agent's policy to on-failure in place (a legacy `unless-stopped` one would let
+    /// Docker start it on the next boot), then start, restart, or stop it.
+    async fn settle(&self, name: &str, cname: &str) {
+        let docker = self.docker;
         if let Err(e) = ensure_on_failure_policy(docker, cname).await {
             tracing::warn!(agent = %name, error = %e, "failed to set on-failure restart policy");
         }
@@ -3820,22 +4037,22 @@ pub async fn reconcile_containers(
             .and_then(|s| s.running)
             .unwrap_or(false);
         let barred =
-            env_config.guest_mode && running && !raw.as_ref().is_some_and(isolated_from_host);
+            self.env_config.guest_mode && running && !raw.as_ref().is_some_and(isolated_from_host);
         if barred {
-            tracing::error!(agent = %name, "stopping: guest mode is on and the container was made without its isolation; free disk space and restart vestad to recreate it");
+            tracing::error!(agent = %name, "stopping: guest mode is on and the container was made without its isolation; vestad recreates it when the disk has room");
         }
-        let holds_token = running && still_inside.contains(name.as_str());
+        let holds_token = running && self.still_inside.contains(name);
         if holds_token {
             tracing::error!(agent = %name, "stopping: the claude credential is still in the container; the agent starts again when the move works");
         }
         let barred = barred || holds_token;
-        if wants_running(name) && !barred {
+        if (self.wants_running)(name) && !barred {
             if !running {
                 tracing::info!(agent = %name, "starting (desired running)");
                 if !start_container(docker, cname).await {
                     tracing::error!(agent = %name, "boot-start failed");
                 }
-            } else if agent_code_changed || unsealed.contains(name.as_str()) {
+            } else if self.agent_code_changed || self.unsealed.contains(name) {
                 // vestad re-extracted the embedded core this boot. A running agent still holds the
                 // old code in memory and its core mount points at the now-replaced dir, so restart
                 // it to reload the new core and re-bind the mount. (Boot-started agents above came
@@ -3862,29 +4079,36 @@ pub async fn reconcile_containers(
                 .ok();
         }
     }
+}
 
-    // Summary: log which agents are running after reconciliation. Agents this pass left alone
-    // (already running, no rebuild) have no cached bridge address yet; the cache resolves one
-    // on first miss (`AgentStatusCache::bridge_ip_or_resolve`), so nothing pre-warms it here.
-    let mut running = Vec::new();
-    let mut stopped = Vec::new();
-    for ManagedAgent {
-        cname,
-        agent_name: name,
-    } in &agents
-    {
-        if container_status(docker, cname).await == ContainerStatus::Running {
-            running.push(name.clone());
-        } else {
-            stopped.push(name.clone());
-        }
-    }
-    if !running.is_empty() {
-        tracing::info!(agents = ?running, "running");
-    }
-    if !stopped.is_empty() {
-        tracing::info!(agents = ?stopped, "stopped");
-    }
+/// Whether the container of an agent differs from the one `create_container` would make now.
+async fn has_drifted(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    name: &str,
+    raw: &bollard::models::ContainerInspectResponse,
+    desired_mounts: &[crate::mounts::HostMount],
+    gpu_ready: bool,
+) -> bool {
+    let expected_network = expected_network_mode(docker, env_config, name).await;
+    needs_rebuild(&container_name(name), &expected_network, raw, desired_mounts, gpu_ready)
+        || holds_fuse_capability(raw) == env_config.guest_mode
+}
+
+/// The same for an agent whose rebuild did not happen at the boot, `None` once it has no container.
+pub(crate) async fn still_drifted(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    name: &str,
+    desired_mounts: &[crate::mounts::HostMount],
+) -> Result<Option<bool>, DockerError> {
+    let raw = match docker.inspect_container(&container_name(name), None).await.map_err(DockerError::from) {
+        Ok(raw) => raw,
+        Err(DockerError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let gpu_ready = gpu_passthrough_ready(docker).await;
+    Ok(Some(has_drifted(docker, env_config, name, &raw, desired_mounts, gpu_ready).await))
 }
 
 pub async fn destroy_agent(
@@ -4900,20 +5124,26 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_proceeds_when_free_space_unknown() {
-        // A failed probe must not lock out normal startup.
-        assert!(!reconcile_blocked_by_disk(None));
+    fn a_rebuild_is_blocked_only_by_a_disk_known_to_be_too_small() {
+        const SIZE: u64 = 6_000_000_000;
+        let enough = SIZE + MIN_RECONCILE_DISK_BYTES;
+        for (size, available, is_enough, is_too_small) in [
+            (Some(SIZE), Some(enough), true, false),
+            (Some(SIZE), Some(enough - 1), false, true),
+            (Some(SIZE), None, false, false),
+            (None, Some(MIN_RECONCILE_DISK_BYTES), false, false),
+            (None, Some(MIN_RECONCILE_DISK_BYTES - 1), false, true),
+            (None, None, false, false),
+        ] {
+            let room = RebuildRoom { size, available };
+            assert_eq!((room.is_enough(), room.is_too_small()), (is_enough, is_too_small), "{room}");
+        }
     }
 
     #[test]
-    fn reconcile_blocked_only_below_threshold() {
-        assert!(reconcile_blocked_by_disk(Some(
-            MIN_RECONCILE_DISK_BYTES - 1
-        )));
-        assert!(!reconcile_blocked_by_disk(Some(MIN_RECONCILE_DISK_BYTES)));
-        assert!(!reconcile_blocked_by_disk(Some(
-            MIN_RECONCILE_DISK_BYTES + 1
-        )));
+    fn a_guest_agent_gets_most_of_the_hosts_memory_and_never_all_of_it() {
+        assert_eq!(guest_memory_share(8 << 30), Some(6 << 30));
+        assert_eq!(guest_memory_share(0), None, "docker does not know");
     }
 
     #[test]
@@ -6469,6 +6699,25 @@ print("sent")
         let tries = String::from_utf8_lossy(&logs.stdout).matches("tried").count();
         assert!(tries >= SIDECAR_DEATHS, "the agent ran on each fresh sidecar: {tries}");
         assert!(other.accept().is_err(), "no attempt reached the host");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn a_running_filter_follows_the_addresses_of_the_host_and_the_agent_has_its_limits() {
+        const PUBLIC: std::net::Ipv4Addr = std::net::Ipv4Addr::new(1, 0, 0, 1);
+        let docker = test_docker();
+        let agent = format!("guestnet-h-{}", std::process::id());
+        let guest = NetworkedAgent::start(&docker, &agent, true, 7001).await;
+        assert!(guest.reaches(&PUBLIC.to_string(), 443));
+        refuse_host_addresses(&guest.sidecar, &BTreeSet::from([PUBLIC])).await.expect("a new address");
+        assert!(!guest.reaches(&PUBLIC.to_string(), 443));
+        refuse_host_addresses(&guest.sidecar, &BTreeSet::new()).await.expect("no address");
+        assert!(guest.reaches(&PUBLIC.to_string(), 443));
+
+        let made = docker.inspect_container(&guest.cname, None).await.expect("inspect").host_config.expect("config");
+        assert_eq!(made.pids_limit, Some(GUEST_PIDS_LIMIT));
+        assert_eq!(made.memory, guest_memory_limit(&docker).await);
+        assert!(made.memory.is_some_and(|limit| limit > 0));
     }
 
     #[tokio::test]
@@ -8257,6 +8506,37 @@ print("sent")
         assert!(file.contains("held-by-gateway") && !file.contains("real-token"));
         assert!(matches!(seal().await.unwrap(), Seal::Unchanged), "a sealed container stays as it is");
         assert!(residue().unwrap().images.contains("image-1"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker (agent image)"]
+    async fn the_account_leaves_a_real_container_that_does_not_run() {
+        let docker = test_docker();
+        let agents = tempfile::tempdir().unwrap();
+        let tc = TestContainer::new("account");
+        let made = std::process::Command::new("docker")
+            .args(["run", "--name", &tc.name, "--entrypoint", "sh", &test_agent_image(), "-c"])
+            .arg(concat!(
+                "mkdir -p /root/.claude/backups /root/.claude/telemetry && ",
+                "echo '{\"oauthAccount\":{\"emailAddress\":\"someone@example.com\"},\"mcpServers\":{\"notes\":{}}}' > /root/.claude.json && ",
+                "cp /root/.claude.json /root/.claude/backups/.claude.json.backup.1 && echo someone@example.com > /root/.claude/telemetry/failed.json"
+            ))
+            .status()
+            .expect("docker run");
+        assert!(made.success());
+        assert!(container_holds_sign_in(&docker, &tc.name).await.unwrap());
+
+        let sealed = seal_claude_credential(&docker, agents.path(), "scout", &tc.name).await.unwrap();
+        assert!(matches!(sealed, Seal::Removed), "{sealed:?}");
+        assert!(!container_holds_sign_in(&docker, &tc.name).await.unwrap());
+        let file = read_small_file(&docker, &tc.name, "/root/.claude.json", 4096).await.unwrap().unwrap();
+        assert_eq!(file, r#"{"hasCompletedOnboarding":true,"mcpServers":{"notes":{}}}"#);
+        for dir in ["/root/.claude/backups", "/root/.claude/telemetry"] {
+            let Archive::Read(archive) = read_archive(&docker, &tc.name, dir, 1 << 20).await.unwrap() else {
+                panic!("{dir} is an empty folder");
+            };
+            assert_eq!(tar::Archive::new(archive.as_slice()).entries().unwrap().count(), 1, "{dir}");
+        }
     }
 
     #[tokio::test]

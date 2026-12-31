@@ -1,4 +1,5 @@
-//! A Docker daemon in memory, for tests: containers and images that have one file each. A route it
+//! A Docker daemon in memory, for tests: containers that have a credentials file and
+//! the CLI's own file, and images that have the first. A route it
 //! does not know answers 404, so a test never reaches the real daemon.
 
 use std::collections::BTreeMap;
@@ -18,6 +19,10 @@ struct Container {
     image: String,
     running: bool,
     file: Option<String>,
+    /// The CLI's own file, which can name an account.
+    account: Option<String>,
+    /// The agent's own config store.
+    config: Option<String>,
 }
 
 #[derive(Default)]
@@ -43,10 +48,11 @@ fn archive(file: &str) -> Response {
     builder.into_inner().expect("a tar").into_response()
 }
 
-fn first_file(tar: &[u8]) -> String {
+fn first_file(tar: &[u8]) -> (String, String) {
     let mut opened = tar::Archive::new(tar);
     let mut entry = opened.entries().expect("entries").next().expect("one file").expect("an entry");
-    std::io::read_to_string(&mut entry).expect("text")
+    let name = entry.path().expect("a path").display().to_string();
+    (name, std::io::read_to_string(&mut entry).expect("text"))
 }
 
 impl FakeDocker {
@@ -57,7 +63,7 @@ impl FakeDocker {
     /// A container that does not run, in the place of one with the same name.
     pub(crate) fn add_container(&self, name: &str, id: &str, image: &str, file: Option<&str>) {
         let container =
-            Container { id: id.into(), image: image.into(), running: false, file: file.map(str::to_string) };
+            Container { id: id.into(), image: image.into(), running: false, file: file.map(str::to_string), account: None, config: None };
         self.machine().containers.insert(name.into(), container);
     }
 
@@ -89,6 +95,18 @@ impl FakeDocker {
         self.machine().containers[container].file.clone()
     }
 
+    pub(crate) fn set_account(&self, container: &str, text: &str) {
+        self.machine().containers.get_mut(container).expect("a container").account = Some(text.into());
+    }
+
+    pub(crate) fn set_config(&self, container: &str, text: &str) {
+        self.machine().containers.get_mut(container).expect("a container").config = Some(text.into());
+    }
+
+    pub(crate) fn account(&self, container: &str) -> Option<String> {
+        self.machine().containers[container].account.clone()
+    }
+
     pub(crate) async fn client(&self) -> Docker {
         let port = listen(Router::new().fallback(Self::answer).with_state(self.clone())).await;
         Docker::connect_with_http(&format!("http://127.0.0.1:{port}"), 5, bollard::API_DEFAULT_VERSION).expect("client")
@@ -109,7 +127,7 @@ impl FakeDocker {
                 let Some(file) = machine.images.get(&image).cloned() else {
                     return refused(StatusCode::NOT_FOUND, "no such image");
                 };
-                machine.containers.insert(name.into(), Container { id: name.into(), image, running: false, file });
+                machine.containers.insert(name.into(), Container { id: name.into(), image, running: false, file, account: None, config: None });
                 (StatusCode::CREATED, Json(json!({"Id": name, "Warnings": []}))).into_response()
             }
             (&Method::DELETE, ["images", image]) => {
@@ -143,17 +161,30 @@ impl FakeDocker {
                         container.running = rest == ["start"];
                         StatusCode::NO_CONTENT.into_response()
                     }
-                    // The other writes are the notes that vestad leaves in the agent's data folder.
-                    ["archive"] if !parts.uri.query().unwrap_or_default().contains("claude") && *method == Method::PUT => {
-                        StatusCode::OK.into_response()
+                    ["archive"] if *method == Method::GET => {
+                        let query = parts.uri.query().unwrap_or_default();
+                        let file = if query.contains(".claude.json") || query.contains("backups") {
+                            // The old copy and the folder of copies are not in this machine.
+                            container.account.as_ref().filter(|_| query.ends_with(".claude.json"))
+                        } else if query.contains("config.json") {
+                            container.config.as_ref()
+                        } else {
+                            container.file.as_ref()
+                        };
+                        file.map_or_else(|| refused(StatusCode::NOT_FOUND, "no such file"), |file| archive(file))
                     }
-                    ["archive"] if *method == Method::GET => match &container.file {
-                        Some(file) => archive(file),
-                        None => refused(StatusCode::NOT_FOUND, "no such file"),
-                    },
-                    ["archive"] if read_only => refused(StatusCode::INTERNAL_SERVER_ERROR, "read-only"),
                     ["archive"] => {
-                        container.file = Some(first_file(&body));
+                        let (name, text) = first_file(&body);
+                        let place = match name.as_str() {
+                            ".credentials.json" => &mut container.file,
+                            ".claude.json" => &mut container.account,
+                            // The notes that vestad leaves in the agent's data folder.
+                            _ => return StatusCode::OK.into_response(),
+                        };
+                        if read_only {
+                            return refused(StatusCode::INTERNAL_SERVER_ERROR, "read-only");
+                        }
+                        *place = Some(text);
                         StatusCode::OK.into_response()
                     }
                     _ => refused(StatusCode::NOT_FOUND, "no such route"),

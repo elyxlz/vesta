@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -873,6 +874,37 @@ async fn repair_egress_drift(
     }
 }
 
+/// Tells each running guest sidecar the host's public addresses when they changed. `applied` holds
+/// what each filter has; a sidecar that starts takes the present ones by itself.
+async fn refresh_guest_filters(state: &SharedState, agents: &[ListEntry], applied: &mut HashMap<String, BTreeSet<Ipv4Addr>>) {
+    if !state.env_config.guest_mode {
+        return;
+    }
+    let addresses = match docker::host_public_addresses() {
+        Ok(addresses) => addresses,
+        Err(e) => {
+            tracing::warn!(error = %e, "the guest filters keep the host addresses they have");
+            return;
+        }
+    };
+    applied.retain(|name, _| agents.iter().any(|entry| entry.name == *name));
+    for entry in agents {
+        let sidecar = crate::egress::sidecar_name(&entry.name);
+        if applied.get(&entry.name) == Some(&addresses)
+            || state.rebuilding.is_rebuilding(&entry.name)
+            || docker::container_status(&state.docker, &sidecar).await != docker::ContainerStatus::Running
+        {
+            continue;
+        }
+        match docker::refuse_host_addresses(&sidecar, &addresses).await {
+            Ok(()) => {
+                applied.insert(entry.name.clone(), addresses.clone());
+            }
+            Err(e) => tracing::warn!(agent = %entry.name, error = %e, "the guest filter keeps the host addresses it has"),
+        }
+    }
+}
+
 /// Spawns the background polling loop that keeps the cache fresh and manages
 /// internal WebSocket connections to observe live events from alive agents.
 pub fn spawn_agent_status_task(deps: AgentStatusTaskDeps) {
@@ -889,6 +921,7 @@ pub fn spawn_agent_status_task(deps: AgentStatusTaskDeps) {
     let sync_hub = state.sync_hub.clone();
     tokio::spawn(async move {
         let mut agent_ws_handles: HashMap<String, AgentWsHandle> = HashMap::new();
+        let mut filter_addresses = HashMap::new();
         let (activity_event_tx, mut activity_event_rx) =
             tokio::sync::mpsc::channel::<(String, AgentUpdate)>(64);
 
@@ -897,6 +930,7 @@ pub fn spawn_agent_status_task(deps: AgentStatusTaskDeps) {
             let agents = list_agents(&docker, &http_client, &cache, &agents_dir, &rebuilding).await;
 
             repair_egress_drift(&docker, &cache, &agents_dir, &rebuilding, &agents, &state).await;
+            refresh_guest_filters(&state, &agents, &mut filter_addresses).await;
 
             // Lifecycle notifications come from vestad's authoritative agent list, never the
             // agent EventBus's thinking/idle activity. Each observed transition is routed into

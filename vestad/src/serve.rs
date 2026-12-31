@@ -1016,14 +1016,67 @@ async fn write_to_agent(
     write: AgentWrite,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     docker::validate_name(name).map_err(map_docker_err)?;
-    let cname = docker::container_name(name);
-    docker::ensure_exists(&state.docker, &cname)
-        .await
-        .map_err(map_docker_err)?;
-
     let _guard = agent_write_guard(state, name).await;
+    let agents_dir = &state.env_config.agents_dir;
+    let unstored = |e: claude_credential::CredentialError| err_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    let forward = Box::pin(forward_to_agent(state, name, &write));
+    let forwarded = match &write {
+        AgentWrite::Provider { held: Some(credential), .. } => {
+            ensure_agent_exists(state, name).await?;
+            claude_credential::swap(agents_dir, name, Some(credential), forward)
+                .await
+                .map_err(unstored)?
+                .map_err(|refusal| partly_done("the gateway holds the new claude token and uses it for this agent", refusal))
+        }
+        AgentWrite::ClearProvider => {
+            let held_one = !matches!(claude_credential::load(agents_dir, name), Ok(None));
+            claude_credential::swap(agents_dir, name, None, forward)
+                .await
+                .map_err(unstored)?
+                .map_err(|refusal| {
+                    if held_one {
+                        partly_done("the gateway deleted the claude token, so this agent cannot use it", refusal)
+                    } else {
+                        refusal
+                    }
+                })
+        }
+        // The agent keeps this sign-in itself, so one that the gateway held is of no more use.
+        AgentWrite::Provider { held: None, .. } => {
+            forward.await?;
+            claude_credential::store(agents_dir, name, None).map_err(unstored)
+        }
+        AgentWrite::Config(_) | AgentWrite::PatchProvider(_) => forward.await,
+    };
+    forwarded?;
+    Ok(Json(
+        serde_json::json!({"ok": true, "restart_required": true}),
+    ))
+}
 
-    // Agent must be running to receive the proxy call; auto-start stopped agents.
+/// The answer when the gateway did its part of a sign-in or a sign-out and the agent did not.
+fn partly_done(
+    done: &str,
+    (status, Json(refusal)): (StatusCode, Json<serde_json::Value>),
+) -> (StatusCode, Json<serde_json::Value>) {
+    let reason = refusal["error"].as_str().unwrap_or("no reason given");
+    err_response(status, &format!("{done}, but the agent did not follow: {reason}. Try again when the agent runs"))
+}
+
+async fn ensure_agent_exists(state: &SharedState, name: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    docker::ensure_exists(&state.docker, &docker::container_name(name))
+        .await
+        .map_err(map_docker_err)
+}
+
+async fn forward_to_agent(
+    state: &SharedState,
+    name: &str,
+    write: &AgentWrite,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    ensure_agent_exists(state, name).await?;
+    // The agent must run to receive the call.
+    let cname = docker::container_name(name);
     if docker::container_status(&state.docker, &cname).await != docker::ContainerStatus::Running {
         docker::start_agent(
             &state.docker,
@@ -1035,21 +1088,13 @@ async fn write_to_agent(
     }
 
     let provider = agent_provider_for(state, name).await?;
-    let agents_dir = &state.env_config.agents_dir;
-    let forwarded = match write {
-        AgentWrite::Config(body) => provider.put_config(&body).await,
-        AgentWrite::Provider { body, held } => {
-            claude_credential::swap(agents_dir, name, held.as_ref(), provider.put_provider(&body)).await
-        }
-        AgentWrite::PatchProvider(body) => provider.patch_provider(&body).await,
-        AgentWrite::ClearProvider => {
-            claude_credential::swap(agents_dir, name, None, provider.delete_provider()).await
-        }
-    };
-    forwarded.map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))?;
-    Ok(Json(
-        serde_json::json!({"ok": true, "restart_required": true}),
-    ))
+    match write {
+        AgentWrite::Config(body) => provider.put_config(body).await,
+        AgentWrite::Provider { body, .. } => provider.put_provider(body).await,
+        AgentWrite::PatchProvider(body) => provider.patch_provider(body).await,
+        AgentWrite::ClearProvider => provider.delete_provider().await,
+    }
+    .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))
 }
 
 /// `AgentProvider` for `name`, or `SERVICE_UNAVAILABLE` if its bridge IP hasn't resolved yet
@@ -3434,7 +3479,7 @@ pub async fn run_server(cfg: ServerConfig) {
     let reconcile_rebuilding = state.rebuilding.clone();
     let reconcile_state = state.clone();
     tokio::spawn(async move {
-        Box::pin(docker::reconcile_containers(
+        let outstanding = Box::pin(docker::reconcile_containers(
             &reconcile_docker,
             &reconcile_env,
             agent_code_changed,
@@ -3454,9 +3499,7 @@ pub async fn run_server(cfg: ServerConfig) {
         .await;
         // Only now is a stable observation the agent's own news, not the tail of the reconcile.
         reconcile_state.agent_status_cache.begin_observing();
-        if reconcile_state.env_config.guest_mode {
-            crate::claude_guard::run(reconcile_state).await;
-        }
+        crate::claude_guard::run(reconcile_state, outstanding).await;
     });
     // Each agent has its own bridge network, so its calls into vestad (register-service,
     // user-notification, health) cannot reach the loopback bind below; they dial `BOX_HOST`
