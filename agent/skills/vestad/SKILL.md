@@ -18,7 +18,8 @@ Every call authenticates with the agent's own token:
 the environment. The API is `https://$BOX_HOST:$VESTAD_PORT`, with a self-signed cert,
 so always `curl -sk`. `$BOX_HOST` resolves only inside this container: use it for API
 calls, never in a link for the user. `$VESTAD_HOSTNAME` is the name of the host machine
-vestad runs on, for when you talk about the machine itself. `$VESTAD_PUBLIC_URL` is the
+vestad runs on, for when you talk about the machine itself; it reads `vesta` when the
+machine's operator keeps its real name private. `$VESTAD_PUBLIC_URL` is the
 one base URL for links the user opens (see Public URLs below).
 
 This skill's helpers are commands: `register-service`, `deregister-service`, `service-key`,
@@ -355,4 +356,5 @@ curl -sk "https://$BOX_HOST:$VESTAD_PORT/gateway/logs?tail=200" -H "X-Agent-Toke
 ```
 
 Returns the last N lines as Server-Sent Events, so parse the `data:` lines; it closes after
-the tail. Add `&follow=true` to keep streaming live.
+the tail. Add `&follow=true` to keep streaming live. A `403` means the machine's operator keeps
+these logs to themselves: debug from `~/agent/logs/` instead, and do not retry.
