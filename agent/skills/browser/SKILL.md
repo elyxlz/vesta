@@ -108,6 +108,12 @@ Send the `data.user_url` from the answer to the user, alone. That URL is the who
 port, a local address, or a screenshot of the page helps nobody. The link lives for `--minutes`
 (30 by default, 240 at most). `browser handover status` reports the state while the user works.
 
+Click through to the last screen only the user can pass before you hand over, or instead of handing
+over: when the site still knows the account, "log in" can land straight on a number to approve in
+their authenticator app, and sending them that number replaces the whole handover (send it at once,
+it expires in about a minute). On a phone the 1280px page shows at about 30% of its size, so a
+"Log in" button is a few pixels tall and easy to miss.
+
 Run `browser handover stop` as soon as the user reports they are done, and confirm it answered.
 The browser keeps running through the handover; when it ends the session is `ready` with its tabs
 and sign-in in place, so continue with `browser exec` on the same session name. One handover runs
