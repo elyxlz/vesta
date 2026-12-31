@@ -265,7 +265,7 @@ async def async_main() -> bool:
 
     reconcile_claude_runtime(config)
     logger.init("Config:")
-    print_json(data=config.model_dump(mode="json"))
+    print_json(data=cfg.stored_config(config))
 
     # seed_context (one-shot setup notes) is delivered through the config store; materialize it to the
     # file the first-wake prompt reads. Only when absent, so a re-delivery never clobbers notes the

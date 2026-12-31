@@ -284,3 +284,11 @@ def test_validating_a_config_update_does_not_apply_it(config, monkeypatch):
     updates = validate_config_updates(config, {"timezone": "Pacific/Auckland"})
     assert updates == {"timezone": "Pacific/Auckland"}
     assert os.environ["TZ"] == "UTC"
+
+
+def test_stored_config_never_holds_the_sign_in(agentdir):
+    # Boot prints this to the container log, and GET /config answers with it.
+    from core.config import ClaudeConfig, ClaudeOAuth, stored_config
+
+    config = cfg.VestaConfig(provider=ClaudeConfig(oauth=ClaudeOAuth(accessToken="real-token")))
+    assert "real-token" not in str(stored_config(config))
