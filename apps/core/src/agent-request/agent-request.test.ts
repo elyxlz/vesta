@@ -187,13 +187,13 @@ describe("agentVisualStatus for a guest", () => {
     {
       name: "an expired sign-in asks nothing of the guest",
       roster: { status: "not_authenticated", operation: null },
-      label: "not available right now",
+      label: "unavailable",
       orbState: "attention",
     },
     {
       name: "a missing sign-in reads the same",
       roster: { status: "unprovisioned", operation: null },
-      label: "not available right now",
+      label: "unavailable",
       orbState: "attention",
     },
     {

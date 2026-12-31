@@ -486,6 +486,6 @@ describe("the status badge", () => {
   });
 
   it("tells a guest only that the agent is not available", () => {
-    expect(badge()).toBe("not available right now");
+    expect(badge()).toBe("unavailable");
   });
 });

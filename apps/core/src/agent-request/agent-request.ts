@@ -159,7 +159,7 @@ interface AgentVisualStatus {
 // null where agentStatusLabel's words hold. An operation and a boot outrank a limit, as they do there.
 function guestStatusLabel(agent: AgentVisualSource): string | null {
   if (agent.operation !== null) return null;
-  if (agentNeedsUser(agent.status)) return "not available right now";
+  if (agentNeedsUser(agent.status)) return "unavailable";
   const rateLimited = agent.rateLimited ?? null;
   if (agent.status !== "alive" || agent.booting || rateLimited === null) {
     return null;

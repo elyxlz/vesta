@@ -114,7 +114,7 @@ describe("useAgentVisualStatus", () => {
         "guest",
       ),
     );
-    expect(result.current.label).toBe("not available right now");
+    expect(result.current.label).toBe("unavailable");
   });
 
   it("reads the roster alone with no controller", () => {
