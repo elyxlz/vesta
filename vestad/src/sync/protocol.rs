@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::device_registry::{DeviceContext, DeviceInfo};
 use crate::docker::{AgentOperation, AgentStatus, BuildPhase};
+use crate::guest_mode::Role;
 use crate::types::ClientKind;
 
 /// The gateway (host) branch of the state tree. camelCase on the wire to match
@@ -273,6 +274,108 @@ pub(crate) struct ClientContext {
     pub context: DeviceContext,
 }
 
+impl From<Role> for GatewayAccess {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Operator => Self::Operator,
+            Role::Guest => Self::Guest,
+        }
+    }
+}
+
+impl GatewayInfo {
+    /// The gateway branch as `role` sees it. A guest gets every field, since a client needs the
+    /// whole shape, with nothing that names the host or invites an action only the operator can
+    /// take. The full destructuring makes a new field a decision here.
+    pub fn project_for(self, role: Role) -> Self {
+        if role == Role::Operator {
+            return self;
+        }
+        let Self {
+            version,
+            channel: _,
+            auto_update: _,
+            port: _,
+            lan: _,
+            tunnel_url: _,
+            update_available: _,
+            latest_version: _,
+            managed,
+            operation,
+            user_notifications_seen_at,
+            last_user_notification_at,
+            access: _,
+        } = self;
+        Self {
+            version,
+            channel: crate::channel::Channel::Stable.as_str().to_string(),
+            auto_update: true,
+            port: 0,
+            lan: GatewayLan { exposed: false, url: None },
+            tunnel_url: None,
+            update_available: false,
+            latest_version: None,
+            managed,
+            operation: operation.and_then(GatewayOperation::for_guest),
+            user_notifications_seen_at,
+            last_user_notification_at,
+            access: role.into(),
+        }
+    }
+}
+
+impl GatewayOperation {
+    /// Progress only. A failed operation is none at all: it waits for the operator, and a client
+    /// that shows it blocks on a button a guest cannot use.
+    fn for_guest(self) -> Option<Self> {
+        let Self { kind, phase, agent, done, total, target_version: _, warnings: _, error: _ } = self;
+        (phase != GatewayOperationPhase::Failed).then_some(Self {
+            kind,
+            phase,
+            agent,
+            done,
+            total,
+            target_version: None,
+            warnings: Vec::new(),
+            error: None,
+        })
+    }
+}
+
+impl AgentInfo {
+    /// The agent branch as `role` sees it: a guest learns that a limit binds the agent and when it
+    /// ends, not which one, and no port of a service.
+    pub fn project_for(self, role: Role) -> Self {
+        if role == Role::Operator {
+            return self;
+        }
+        let Self {
+            status,
+            activity_state,
+            build_phase,
+            operation,
+            booting,
+            rate_limited,
+            started_at,
+            services,
+        } = self;
+        Self {
+            status,
+            activity_state,
+            build_phase,
+            operation,
+            booting,
+            rate_limited: rate_limited
+                .map(|RateLimitedInfo { window: _, resets_at }| RateLimitedInfo { window: None, resets_at }),
+            started_at,
+            services: services
+                .into_iter()
+                .map(|(name, ServiceInfo { port: _, rev, public })| (name, ServiceInfo { port: 0, rev, public }))
+                .collect(),
+        }
+    }
+}
+
 /// Build one representative of every `/sync` frame through the real serde path, for the contract
 /// fixture the `@vesta/core` test parses. Test-only.
 #[cfg(test)]
@@ -480,6 +583,93 @@ mod tests {
         older.as_object_mut().expect("gateway object").remove("access");
         let parsed: GatewayInfo = serde_json::from_value(older).expect("parse a gateway without the field");
         assert_eq!(parsed.access, GatewayAccess::Operator);
+    }
+
+    fn busy_gateway(phase: GatewayOperationPhase) -> GatewayInfo {
+        GatewayInfo {
+            channel: "beta".into(),
+            auto_update: false,
+            lan: GatewayLan { exposed: true, url: Some("https://192.0.2.7:4111".into()) },
+            tunnel_url: Some("https://calm-otter.example.com".into()),
+            update_available: true,
+            latest_version: Some("0.1.1".into()),
+            operation: Some(GatewayOperation {
+                kind: GatewayOperationKind::Update,
+                phase,
+                agent: Some("scout".into()),
+                done: Some(1),
+                total: Some(2),
+                target_version: Some("0.1.1".into()),
+                warnings: vec!["scout: backup failed (disk full)".into()],
+                error: Some("while applying: no space".into()),
+            }),
+            user_notifications_seen_at: 5,
+            last_user_notification_at: Some(9),
+            ..sample_gateway()
+        }
+    }
+
+    #[test]
+    fn a_guest_reads_a_gateway_that_names_nothing_of_the_host() {
+        let guest = busy_gateway(GatewayOperationPhase::Snapshotting).project_for(Role::Guest);
+        assert_eq!(
+            serde_json::to_value(guest).expect("serialize"),
+            serde_json::json!({
+                "version": "0.1.0",
+                "channel": "stable",
+                "autoUpdate": true,
+                "port": 0,
+                "lan": {"exposed": false, "url": null},
+                "tunnelUrl": null,
+                "updateAvailable": false,
+                "latestVersion": null,
+                "managed": false,
+                "operation": {
+                    "kind": "update",
+                    "phase": "snapshotting",
+                    "agent": "scout",
+                    "done": 1,
+                    "total": 2,
+                    "targetVersion": null,
+                    "warnings": [],
+                    "error": null,
+                },
+                "userNotificationsSeenAt": 5,
+                "lastUserNotificationAt": 9,
+                "access": "guest",
+            })
+        );
+        let failed = busy_gateway(GatewayOperationPhase::Failed);
+        assert_eq!(failed.clone().project_for(Role::Guest).operation, None);
+        assert_eq!(failed.clone().project_for(Role::Operator), failed);
+    }
+
+    #[test]
+    fn a_guest_reads_an_agent_with_no_window_name_and_no_port() {
+        let info = AgentInfo {
+            status: AgentStatus::Alive,
+            activity_state: "thinking".into(),
+            build_phase: None,
+            operation: Some(AgentOperation::BackingUp),
+            booting: true,
+            rate_limited: Some(RateLimitedInfo { window: Some("seven_day".into()), resets_at: Some(7) }),
+            started_at: Some("2026-01-01T00:00:00Z".into()),
+            services: BTreeMap::from([("dashboard".into(), ServiceInfo { port: 8080, rev: 3, public: true })]),
+        };
+        assert_eq!(
+            serde_json::to_value(info.clone().project_for(Role::Guest)).expect("serialize"),
+            serde_json::json!({
+                "status": "alive",
+                "activityState": "thinking",
+                "buildPhase": null,
+                "operation": "backing_up",
+                "booting": true,
+                "rateLimited": {"window": null, "resetsAt": 7},
+                "startedAt": "2026-01-01T00:00:00Z",
+                "services": {"dashboard": {"port": 0, "rev": 3, "public": true}},
+            })
+        );
+        assert_eq!(info.clone().project_for(Role::Operator), info);
     }
 
     #[test]

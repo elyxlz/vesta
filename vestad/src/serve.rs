@@ -7,7 +7,7 @@ use axum::{
         IntoResponse, Sse,
     },
     routing::{any, get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,12 +17,13 @@ use crate::settings::{
     load_settings, save_settings, AgentBackupOverride, BackupGlobalSettings, ServiceEntry,
     Settings, UserDesired,
 };
+use crate::guest_access::Caller;
 use crate::state::{
     agent_write_guard, err_response, map_docker_err, ok_json, AppState, SharedState,
 };
 use crate::{
-    agent_provider, agent_proxy, agent_status, auth, backup, docker, maintenance,
-    maintenance_window, mobile_app, operation, systemd, update, user_notifications,
+    agent_provider, agent_proxy, agent_status, auth, backup, docker, guest_access, guest_mode,
+    maintenance, maintenance_window, mobile_app, operation, systemd, update, user_notifications,
 };
 
 const GATEWAY_RESTART_DELAY_MS: u64 = 200;
@@ -37,12 +38,13 @@ const CONTROL_REQUEST_TIMEOUT_SECS: u64 = 120;
 // deadline would 408 mid-progress. A generous deadline that still bounds a truly-hung build.
 const LONGRUN_REQUEST_TIMEOUT_SECS: u64 = 1800;
 
-const API_KEY_BYTES: usize = 32;
-
 const RESERVED_SERVICE_NAMES: &[&str] = &[
     "start", "stop", "restart", "destroy", "auth", "logs", "tree", "file", "backups", "settings",
     "services", "devices", "providers", "personalities", "proxy",
+    "anthropic",
 ];
+/// The one provider an agent can use in guest mode.
+const GUEST_MODE_PROVIDER: &str = "claude";
 const DEFAULT_LOG_TAIL_LINES: u64 = 500;
 
 // --- TLS cert generation ---
@@ -128,27 +130,10 @@ pub fn ensure_tls(config_dir: &std::path::Path) -> Result<(String, String, Strin
 // --- API key generation ---
 
 pub fn ensure_api_key(config_dir: &std::path::Path) -> Result<String, String> {
-    let key_path = config_dir.join("api-key");
-    if let Ok(key) = std::fs::read_to_string(&key_path) {
-        let key = key.trim().to_string();
-        if !key.is_empty() {
-            return Ok(key);
-        }
+    match guest_mode::api_key(config_dir) {
+        Some(key) => Ok(key),
+        None => guest_mode::write_new_api_key(config_dir),
     }
-
-    std::fs::create_dir_all(config_dir)
-        .map_err(|e| format!("failed to create {}: {e}", config_dir.display()))?;
-
-    let key = hex::encode(rand::random::<[u8; API_KEY_BYTES]>());
-
-    std::fs::write(&key_path, &key)
-        .map_err(|e| format!("failed to write {}: {e}", key_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).ok();
-    }
-    Ok(key)
 }
 
 /// Refuse a container-mutating operation while the agent's container is mid-rebuild: the rebuild
@@ -223,7 +208,7 @@ async fn account_token_handler(State(state): State<SharedState>) -> axum::respon
     else {
         return err_response(StatusCode::NOT_FOUND, "no server identity available").into_response();
     };
-    let token = crate::jwt::create_server_identity_token(&state.api_key, &server_id);
+    let token = crate::jwt::create_server_identity_token(&state.client_keys.operator, &server_id);
     Json(serde_json::json!({
         "token": token,
         "expires_in": crate::jwt::SERVER_IDENTITY_TTL,
@@ -259,7 +244,7 @@ async fn vesta_cloud_pair_handler(
     let pairing = crate::vesta_cloud::start_or_resume_pairing(
         &state.http_client,
         &state.env_config.config_dir,
-        &state.api_key,
+        &state.client_keys.operator,
     )
     .await
     .map_err(|e| match e {
@@ -363,7 +348,7 @@ async fn vesta_cloud_unpair_handler(
     match crate::vesta_cloud::request_unpair(
         &state.http_client,
         &state.env_config.config_dir,
-        &state.api_key,
+        &state.client_keys.operator,
         &account,
     )
     .await
@@ -404,8 +389,15 @@ async fn workspace_bundle_response(config_dir: &std::path::Path) -> axum::respon
     }
 }
 
-async fn version(State(state): State<SharedState>) -> Json<serde_json::Value> {
-    Json(version_json(&state).await)
+async fn version(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    let mut version = version_json(&state).await;
+    if state.env_config.guest_mode && caller == Caller::Agent {
+        guest_access::hide_update_facts(&mut version);
+    }
+    Json(version)
 }
 
 // Force an immediate GitHub release check (instead of waiting for the periodic
@@ -678,9 +670,10 @@ async fn create_and_start(
 
 async fn agent_status_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Result<Json<docker::StatusJson>, (StatusCode, Json<serde_json::Value>)> {
-    let status = agent_status::get_status(
+    let mut status = agent_status::get_status(
         &state.docker,
         &state.http_client,
         &state.agent_status_cache,
@@ -690,6 +683,10 @@ async fn agent_status_handler(
     )
     .await
     .map_err(map_docker_err)?;
+    if caller == Caller::Guest {
+        status.id = None;
+        status.ws_port = 0;
+    }
     Ok(Json(status))
 }
 
@@ -1060,15 +1057,19 @@ async fn agent_provider_for<'a>(
 /// Relay the agent's `GET /config` (prefs; the agent owns it, vestad proxies it to the app).
 async fn get_config_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     docker::validate_name(&name).map_err(map_docker_err)?;
     let provider = agent_provider_for(&state, &name).await?;
-    provider
+    let config = provider
         .get_config()
         .await
-        .map(Json)
-        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))
+        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))?;
+    Ok(Json(match caller {
+        Caller::Guest => guest_access::guest_config(config),
+        Caller::Operator | Caller::Agent => config,
+    }))
 }
 
 /// Forward a preferences diff to the agent's `PUT /config`. Write only — caller restarts to apply.
@@ -1083,15 +1084,19 @@ async fn set_config_handler(
 /// Relay the agent's `GET /provider` (active provider + derived auth state; vestad proxies it).
 async fn get_provider_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     docker::validate_name(&name).map_err(map_docker_err)?;
     let provider = agent_provider_for(&state, &name).await?;
-    provider
+    let provider = provider
         .get_provider()
         .await
-        .map(Json)
-        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))
+        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))?;
+    Ok(Json(match caller {
+        Caller::Guest => guest_access::guest_provider(provider),
+        Caller::Operator | Caller::Agent => provider,
+    }))
 }
 
 /// Relay the agent's `GET /provider/models` (live Claude catalog; vestad proxies it).
@@ -1114,6 +1119,13 @@ async fn set_provider_handler(
     Path(name): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // Any other provider keeps its credential in the container, where the agent can read it.
+    if state.env_config.guest_mode && body["kind"] != GUEST_MODE_PROVIDER {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "guest mode supports only the claude provider",
+        ));
+    }
     write_to_agent(&state, &name, AgentWrite::Provider(body)).await
 }
 
@@ -1940,7 +1952,7 @@ async fn mint_service_key_handler(
     let mut store = state.service_keys.write().await;
     let (info, secret) = store.mint(&name, &service, body.label, expires_at, now);
     store.prune_expired(now);
-    crate::service_keys::save_store(&store);
+    crate::service_keys::save_store(&state.env_config.config_dir, &store);
     tracing::info!(agent = %name, service = %service, id = %info.id, expires_at = ?info.expires_at, "service key minted");
     Ok(Json(MintServiceKeyResponse {
         id: info.id,
@@ -1971,7 +1983,7 @@ async fn revoke_service_key_handler(
             &format!("no service key '{id}' for '{service}'"),
         ));
     }
-    crate::service_keys::save_store(&store);
+    crate::service_keys::save_store(&state.env_config.config_dir, &store);
     tracing::info!(agent = %name, service = %service, id = %id, "service key revoked");
     Ok(ok_json())
 }
@@ -2241,14 +2253,37 @@ async fn mark_user_notifications_seen_handler(State(state): State<SharedState>) 
     Json(serde_json::json!({ "seenAt": seen_at }))
 }
 
-async fn get_gateway_settings_handler(State(state): State<SharedState>) -> Json<serde_json::Value> {
+/// The settings as `caller` sees them: a guest reads only their own push toggles, beside neutral
+/// values for the rest of the shape.
+async fn gateway_settings_view(state: &SharedState, caller: Caller) -> Json<serde_json::Value> {
     let settings = state.settings.read().await;
-    let channel = crate::channel::Channel::resolve(&settings.channel);
-    Json(gateway_settings_json(&settings, channel.as_str()))
+    Json(match caller {
+        Caller::Guest => guest_settings_json(&settings),
+        Caller::Operator | Caller::Agent => {
+            let channel = crate::channel::Channel::resolve(&settings.channel);
+            gateway_settings_json(&settings, channel.as_str())
+        }
+    })
+}
+
+fn guest_settings_json(settings: &Settings) -> serde_json::Value {
+    let neutral = Settings {
+        push_notifications: settings.push_notifications.clone(),
+        ..Settings::default()
+    };
+    gateway_settings_json(&neutral, crate::channel::Channel::Stable.as_str())
+}
+
+async fn get_gateway_settings_handler(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    gateway_settings_view(&state, caller).await
 }
 
 async fn put_gateway_settings_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Json(body): Json<UpdateSettingsBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     if let Some(ref backup) = body.auto_backup {
@@ -2308,9 +2343,7 @@ async fn put_gateway_settings_handler(
         }
     }
 
-    let settings = state.settings.read().await;
-    let channel = crate::channel::Channel::resolve(&settings.channel);
-    Ok(Json(gateway_settings_json(&settings, channel.as_str())))
+    Ok(gateway_settings_view(&state, caller).await)
 }
 
 // --- Read-only gateway info ---
@@ -2330,7 +2363,18 @@ fn gateway_info_json(
     })
 }
 
-async fn gateway_info_handler(State(state): State<SharedState>) -> Json<serde_json::Value> {
+/// `gateway_info_json` with nothing in it that names the host.
+fn guest_info_json() -> serde_json::Value {
+    gateway_info_json(false, None, None, 0)
+}
+
+async fn gateway_info_handler(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    if caller == Caller::Guest {
+        return Json(guest_info_json());
+    }
     let tunnel_url = state.tunnel_url.lock().await.clone();
     Json(gateway_info_json(
         state.expose_lan,
@@ -2705,8 +2749,6 @@ fn longrun_timeout_layer() -> tower_http::timeout::TimeoutLayer {
 }
 
 pub fn build_router(state: SharedState) -> Router {
-    let operator_only =
-        middleware::from_fn_with_state(state.clone(), crate::guest_mode::operator_only);
     let vestad_public = Router::new()
         .route("/health", get(health))
         .route("/info", get(info))
@@ -2779,12 +2821,9 @@ pub fn build_router(state: SharedState) -> Router {
             "/agents/{name}/settings/backup",
             axum::routing::delete(delete_agent_backup_settings_handler),
         )
-        .route("/agents/{name}/mounts", put(set_mounts_handler).layer(operator_only.clone()))
+        .route("/agents/{name}/mounts", put(set_mounts_handler))
         .route("/agents/{name}/proxy", get(get_proxy_handler))
-        .route(
-            "/host/folders",
-            get(host_folder_suggestions_handler).layer(operator_only.clone()),
-        )
+        .route("/host/folders", get(host_folder_suggestions_handler))
         .route(
             "/mobile/devices",
             put(mobile_app::register_device_handler).delete(mobile_app::delete_device_handler),
@@ -2950,7 +2989,7 @@ pub fn build_router(state: SharedState) -> Router {
     // Gateway logs: accepts either API key or any agent's token (agent self-diagnosis;
     // no agent name in the path, so the self-scoped middleware cannot apply here)
     let gateway_logs = Router::new()
-        .route("/gateway/logs", get(gateway_logs_handler).layer(operator_only))
+        .route("/gateway/logs", get(gateway_logs_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware_api_or_any_agent_token,
@@ -3207,13 +3246,14 @@ pub async fn run_server(cfg: ServerConfig) {
         force_update,
     } = cfg;
     let agents_dir = config_dir.join("agents");
+    let settings = crate::settings::load_settings();
     let env_config = docker::AgentEnvConfig {
         config_dir,
         agents_dir,
         vestad_port: port,
         vestad_tunnel: tunnel_url.clone(),
         vestad_lan_url: lan_url.clone(),
-        guest_mode: crate::guest_mode::enabled(),
+        guest_mode: settings.guest_mode,
     };
     if let Err(e) = docker::validate_config_dir(&env_config) {
         tracing::error!(error = %e, "config directory validation failed — aborting startup");
@@ -3250,8 +3290,11 @@ pub async fn run_server(cfg: ServerConfig) {
         tracing::error!(error = %e, "upstream repo build failed — aborting startup");
         std::process::exit(1);
     }
+    let client_keys =
+        guest_mode::ClientKeys::load(&env_config.config_dir, api_key, env_config.guest_mode);
     let (app_state, mobile_app_worker) = AppState::new(
-        api_key,
+        client_keys,
+        settings,
         env_config,
         docker.clone(),
         tunnel_url,

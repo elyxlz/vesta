@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::guest_mode;
+
 #[derive(clap::Subcommand, Debug)]
 pub enum HostSettingAction {
     /// Print the value in effect
@@ -22,9 +24,11 @@ pub enum HostSettingAction {
 pub enum GuestModeAction {
     /// Print whether guest mode is on
     Show,
-    /// Isolate this gateway's agents and clients from the host
+    /// Isolate this gateway's agents and clients from the host, and print the guest's link
     On,
-    /// Go back to a gateway its own user operates
+    /// Print the guest's link
+    Link,
+    /// Go back to a gateway its own user operates; the guest's link stops working
     Off,
 }
 
@@ -67,7 +71,7 @@ fn has_entries(dir: &Path) -> bool {
 /// the `vestad.pid` lock every running vestad holds proves no other one (a `--standalone` run)
 /// is up to save its old copy of the settings over the new value.
 fn apply_with_vestad_stopped(
-    change: impl FnOnce(&mut crate::settings::Settings),
+    change: impl FnOnce(&mut crate::settings::Settings) -> Result<(), String>,
 ) -> Result<(), String> {
     let was_active = crate::systemd::is_active();
     if was_active {
@@ -83,14 +87,15 @@ fn apply_with_vestad_stopped(
     written
 }
 
+/// The setting is stored only after `change` succeeds, so files that belong to it change first.
 fn write_under_vestad_lock(
-    change: impl FnOnce(&mut crate::settings::Settings),
+    change: impl FnOnce(&mut crate::settings::Settings) -> Result<(), String>,
 ) -> Result<(), String> {
     let _lock = crate::serve::acquire_pid_lock(&crate::paths::config_dir_or_relative()).map_err(|err| {
         format!("{err}; stop the vestad running outside systemd (`vestad serve --standalone`), then run this again")
     })?;
     let mut settings = crate::settings::load_settings();
-    change(&mut settings);
+    change(&mut settings)?;
     crate::settings::write_settings(&settings)
 }
 
@@ -115,7 +120,10 @@ pub fn run_backup_dir(action: HostSettingAction) -> Result<String, String> {
     };
     let target = crate::restic::repo_root_for(stored.clone());
     if plan_backup_dir(&current, has_entries(&current), &target)? {
-        apply_with_vestad_stopped(|settings| settings.backup.repo_dir = stored)?;
+        apply_with_vestad_stopped(|settings| {
+            settings.backup.repo_dir = stored;
+            Ok(())
+        })?;
     }
     Ok(format!("backups go to {}", target.display()))
 }
@@ -138,22 +146,77 @@ pub fn run_docker_socket(action: HostSettingAction, agents_dir: &Path) -> Result
                 socket_path.display()
             ));
         }
-        apply_with_vestad_stopped(|settings| settings.docker_socket = stored)?;
+        apply_with_vestad_stopped(|settings| {
+            settings.docker_socket = stored;
+            Ok(())
+        })?;
     }
     Ok(format!("vestad talks to docker at {target}"))
 }
 
-pub fn run_guest_mode(action: GuestModeAction) -> Result<String, String> {
-    let current = crate::guest_mode::enabled();
-    let target = match action {
-        GuestModeAction::Show => current,
-        GuestModeAction::On => true,
-        GuestModeAction::Off => false,
-    };
-    if target != current {
-        apply_with_vestad_stopped(|settings| settings.guest_mode = target)?;
+/// The one stdout line of the command, if it has one: `on` before the first start has a link for
+/// nobody yet.
+pub fn run_guest_mode(action: GuestModeAction, config_dir: &Path) -> Result<Option<String>, String> {
+    let is_on = guest_mode::enabled();
+    match action {
+        GuestModeAction::Show => {
+            Ok(Some(format!("guest mode is {}", if is_on { "on" } else { "off" })))
+        }
+        GuestModeAction::On => {
+            // On with no guest key is a run that never finished, so it does every step again.
+            if !is_on || guest_mode::guest_key(config_dir).is_none() {
+                refuse_paired_gateway(config_dir)?;
+                apply_with_vestad_stopped(|settings| {
+                    guest_mode::prepare_on(config_dir)?;
+                    settings.guest_mode = true;
+                    Ok(())
+                })?;
+                eprintln!("guest mode is on; every link and session made before it stopped working.");
+            }
+            let link = guest_link(config_dir)?;
+            if link.is_none() {
+                eprintln!("no public url yet; run `vestad guest-mode link` when the gateway has one.");
+            }
+            Ok(link)
+        }
+        GuestModeAction::Link => {
+            if !is_on {
+                return Err("guest mode is off, so there is no guest link".into());
+            }
+            guest_link(config_dir)?.map(Some).ok_or_else(|| {
+                "the gateway has no public url; start it with a tunnel or --expose-lan first".into()
+            })
+        }
+        GuestModeAction::Off => {
+            // A guest key left by a run that stopped halfway is cleared too.
+            if is_on || guest_mode::guest_key(config_dir).is_some() {
+                apply_with_vestad_stopped(|settings| {
+                    guest_mode::prepare_off(config_dir)?;
+                    settings.guest_mode = false;
+                    Ok(())
+                })?;
+            }
+            Ok(Some("guest mode is off".into()))
+        }
     }
-    Ok(format!("guest mode is {}", if target { "on" } else { "off" }))
+}
+
+/// The pairing with Vesta Cloud is made with the api key, which turning guest mode on replaces.
+fn refuse_paired_gateway(config_dir: &Path) -> Result<(), String> {
+    if crate::is_cloud_managed() || crate::vesta_cloud::load_vesta_cloud_account(config_dir).is_some() {
+        return Err("this gateway is paired with Vesta Cloud; guest mode would break the pairing. Run `vestad vesta-cloud logout` first".into());
+    }
+    Ok(())
+}
+
+/// The connect link with the guest's key, `None` while the gateway has no public url.
+fn guest_link(config_dir: &Path) -> Result<Option<String>, String> {
+    let key = guest_mode::guest_key(config_dir)
+        .ok_or("the guest key is missing; run `vestad guest-mode on` to make a new one")?;
+    let tunnel_url = crate::tunnel::get_tunnel_config(config_dir).map(|tunnel| tunnel.url());
+    let lan_url = crate::status::Status::load(config_dir).and_then(|status| status.lan_url);
+    Ok(crate::docker::vestad_public_url(tunnel_url.as_deref(), lan_url.as_deref())
+        .map(|base_url| crate::status::connect_link(base_url, &key)))
 }
 
 #[cfg(test)]

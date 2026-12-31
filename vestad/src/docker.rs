@@ -1171,7 +1171,7 @@ pub struct AgentEnvConfig {
 
 /// The user-facing base URL of the gateway, one value for scripts: the tunnel when one
 /// exists, else the LAN URL. Written as `VESTAD_PUBLIC_URL`; this is its one owner.
-fn vestad_public_url<'a>(
+pub(crate) fn vestad_public_url<'a>(
     vestad_tunnel: Option<&'a str>,
     vestad_lan_url: Option<&'a str>,
 ) -> Option<&'a str> {
@@ -1249,6 +1249,7 @@ pub fn write_agent_env_file(
             let _ = writeln!(content, "export {key}={v}");
         }
     };
+    append_optional("VESTA_GUEST_MODE", env_config.guest_mode.then_some("1"));
     append_optional("VESTAD_TUNNEL", env_config.vestad_tunnel.as_deref());
     append_optional(
         "VESTAD_PUBLIC_URL",
@@ -1344,8 +1345,8 @@ fn delete_constitution_file(agents_dir: &std::path::Path, agent_name: &str) {
     std::fs::remove_file(constitution_host_path(agents_dir, agent_name)).ok();
 }
 
-/// Update `VESTAD_PORT`, `VESTAD_TUNNEL`, `BOX_HOST`, `VESTAD_HOSTNAME`, and
-/// `VESTAD_PUBLIC_URL` in all existing per-agent env files. Called at vestad startup so
+/// Update `VESTAD_PORT`, `VESTAD_TUNNEL`, `BOX_HOST`, `VESTAD_HOSTNAME`,
+/// `VESTAD_PUBLIC_URL`, and `VESTA_GUEST_MODE` in all existing per-agent env files. Called at vestad startup so
 /// running containers pick up the current values on restart; this is how an agent
 /// created before one of these vars existed converges onto it, with no separate
 /// migration needed.
@@ -1371,6 +1372,7 @@ pub fn update_all_agent_env_files(
                     || stripped.starts_with("BOX_HOST=")
                     || stripped.starts_with("VESTAD_HOSTNAME=")
                     || stripped.starts_with("VESTAD_PUBLIC_URL=")
+                    || stripped.starts_with("VESTA_GUEST_MODE=")
                 {
                     return None; // re-appended below with the current values
                 }
@@ -1385,6 +1387,9 @@ pub fn update_all_agent_env_files(
         new_lines.push(format!("export VESTAD_HOSTNAME={hostname}"));
         if let Some(url) = vestad_public_url(vestad_tunnel, vestad_lan_url) {
             new_lines.push(format!("export VESTAD_PUBLIC_URL={url}"));
+        }
+        if guest_mode {
+            new_lines.push("export VESTA_GUEST_MODE=1".to_string());
         }
         new_lines.push(String::new());
         let new_content = new_lines.join("\n");
@@ -4596,6 +4601,32 @@ mod tests {
         let converged = std::fs::read_to_string(&path).expect("read env file");
         assert!(converged.contains("export VESTAD_HOSTNAME=vesta\n"), "{converged}");
         assert!(!converged.contains("the-host"), "{converged}");
+    }
+
+    #[test]
+    fn both_env_writers_name_guest_mode_only_while_it_is_on() {
+        const LINE: &str = "export VESTA_GUEST_MODE=1\n";
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let write = |guest_mode| {
+            let cfg = AgentEnvConfig {
+                config_dir: dir.path().to_path_buf(),
+                agents_dir: dir.path().to_path_buf(),
+                vestad_port: 1,
+                vestad_tunnel: None,
+                vestad_lan_url: None,
+                guest_mode,
+            };
+            let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
+            std::fs::read_to_string(path).expect("read env file")
+        };
+        let converge = |guest_mode| {
+            update_all_agent_env_files(dir.path(), 1, None, None, guest_mode);
+            std::fs::read_to_string(dir.path().join("agent1.env")).expect("read env file")
+        };
+        assert_eq!(write(true).matches(LINE).count(), 1);
+        assert_eq!(converge(true).matches(LINE).count(), 1);
+        assert!(!converge(false).contains("VESTA_GUEST_MODE"));
+        assert!(!write(false).contains("VESTA_GUEST_MODE"));
     }
 
     #[test]

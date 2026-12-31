@@ -11,7 +11,7 @@ use axum::{http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::settings::{load_settings, Settings};
+use crate::settings::Settings;
 use crate::{agent_status, docker, mobile_app, operation};
 
 pub(crate) const PROXY_MAX_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MB
@@ -72,7 +72,7 @@ pub(crate) async fn persist_refresh_live(config_dir: &Path, map: &HashMap<String
 }
 
 pub struct AppState {
-    pub(crate) api_key: String,
+    pub(crate) client_keys: crate::guest_mode::ClientKeys,
     pub(crate) env_config: docker::AgentEnvConfig,
     pub(crate) docker: bollard::Docker,
     /// Serializes the daemon's Vesta Cloud pairing handlers. The pairing state
@@ -138,7 +138,8 @@ pub(crate) struct GatewayFacts {
 
 impl AppState {
     pub(crate) fn new(
-        api_key: String,
+        client_keys: crate::guest_mode::ClientKeys,
+        settings: Settings,
         env_config: docker::AgentEnvConfig,
         docker: bollard::Docker,
         tunnel_url: Option<String>,
@@ -150,11 +151,11 @@ impl AppState {
             expose_lan,
             lan_url,
         } = facts;
-        let settings = load_settings();
         // Restore the refresh-token registry from disk (dropping expired families)
         // so a restart/self-update doesn't log everyone out. Read before `env_config`
         // is moved into the struct below.
         let refresh_live = load_refresh_live(&env_config.config_dir);
+        let service_keys = crate::service_keys::load_store(&env_config.config_dir);
         let http_client = reqwest::Client::new();
         let presence = Arc::new(crate::sync::Presence::new());
         let device_registry = Arc::new(crate::device_registry::DeviceRegistry::load(&env_config.config_dir));
@@ -165,7 +166,7 @@ impl AppState {
             mobile_app::MobileApp::new(device_registry.clone(), http_client.clone(), presence.clone());
         (
             Self {
-                api_key,
+                client_keys,
                 env_config,
                 docker,
                 vesta_cloud_pairing_lock: Mutex::new(()),
@@ -177,7 +178,7 @@ impl AppState {
                 shutdown_tx: tokio::sync::watch::channel(false).0,
                 http_client,
                 settings: RwLock::new(settings),
-                service_keys: RwLock::new(crate::service_keys::load_store()),
+                service_keys: RwLock::new(service_keys),
                 mobile_app,
                 device_registry,
                 presence,
@@ -203,6 +204,7 @@ impl AppState {
             mobile_app: self.mobile_app.clone(),
             log: self.user_notification_log.clone(),
             push_overrides: self.settings.read().await.push_notifications.clone(),
+            guest_mode: self.env_config.guest_mode,
         }
     }
 

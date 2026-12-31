@@ -17,6 +17,11 @@ use crate::time_utils::now_epoch_secs;
 const LOG_FILE: &str = "user-notifications.jsonl";
 const SEEN_FILE: &str = "user-notifications-seen";
 
+/// The log and its seen mark, for `guest_mode` to delete while no vestad runs.
+pub(crate) fn store_files(config_dir: &Path) -> [PathBuf; 2] {
+    [LOG_FILE, SEEN_FILE].map(|file| config_dir.join(file))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LoggedUserNotification {
     pub(crate) id: u64,

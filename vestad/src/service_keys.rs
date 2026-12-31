@@ -160,14 +160,14 @@ impl ServiceKeyStore {
     }
 }
 
-fn store_file() -> std::path::PathBuf {
-    crate::paths::config_dir_or_relative().join("service-keys.json")
+pub(crate) fn store_file(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join("service-keys.json")
 }
 
 /// Read the store, dropping anything already expired. A missing or corrupt file is an
 /// empty store: keys are re-mintable, so refusing to start over them would be worse.
-pub(crate) fn load_store() -> ServiceKeyStore {
-    load_store_at(&store_file())
+pub(crate) fn load_store(config_dir: &std::path::Path) -> ServiceKeyStore {
+    load_store_at(&store_file(config_dir))
 }
 
 fn load_store_at(path: &std::path::Path) -> ServiceKeyStore {
@@ -193,8 +193,8 @@ fn load_store_at(path: &std::path::Path) -> ServiceKeyStore {
     store
 }
 
-pub(crate) fn save_store(store: &ServiceKeyStore) {
-    save_store_at(&store_file(), store);
+pub(crate) fn save_store(config_dir: &std::path::Path, store: &ServiceKeyStore) {
+    save_store_at(&store_file(config_dir), store);
 }
 
 /// Owner-only at rest: the file holds the key hashes.

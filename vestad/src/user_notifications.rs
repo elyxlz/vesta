@@ -79,6 +79,9 @@ pub struct UserNotifier {
     pub(crate) mobile_app: MobileApp,
     pub(crate) log: Arc<UserNotificationLog>,
     pub(crate) push_overrides: HashMap<String, bool>,
+    /// The reader is a guest, who cannot sign in, update, or change the provider: the gateway's
+    /// own notifications ask nothing of them and name nothing of the operator's.
+    pub(crate) guest_mode: bool,
 }
 
 impl UserNotifier {
@@ -87,6 +90,8 @@ impl UserNotifier {
     /// effective setting (the user's override, or the route's default) says so. A blank title
     /// takes the default from `effective_title`.
     pub fn notify(&self, agent: &str, kind: &str, title: String, body: String) {
+        // The report of an update lists what failed on the way, which only the operator can act on.
+        let body = if self.guest_mode && kind == KIND_GATEWAY_UPDATED { String::new() } else { body };
         let title = effective_title(agent, title);
         self.fan(self.log.append(agent, kind, &title, body));
     }
@@ -95,6 +100,9 @@ impl UserNotifier {
     /// entry with this kind and title, so neither a restart nor a repeated check can re-deliver
     /// it (the update announcement).
     pub fn notify_once(&self, agent: &str, kind: &str, title: String, body: String) {
+        if self.guest_mode && kind == KIND_UPDATE_AVAILABLE {
+            return;
+        }
         let title = effective_title(agent, title);
         if let Some(entry) = self.log.append_once(agent, kind, &title, body) {
             self.fan(entry);
@@ -144,6 +152,11 @@ impl UserNotifier {
     /// overlay's transition (`observe_rate_limits`), never injected by the agent, so a dropped
     /// request cannot lose it and a restarted agent cannot repeat it.
     pub fn notify_rate_limited(&self, agent: &str, window: &crate::docker::RateLimitedWindow) {
+        if self.guest_mode {
+            let body = guest_paused_body(agent, window, crate::time_utils::now_epoch_secs());
+            self.notify(agent, KIND_AGENT_STATUS, format!("{agent} is paused"), body);
+            return;
+        }
         self.notify(
             agent,
             KIND_NEEDS_USER,
@@ -156,7 +169,10 @@ impl UserNotifier {
     /// the user can fix notifies as `needs_user`, every other real change as `agent_status`.
     pub fn notify_status_transition(&self, agent: &str, status: AgentStatus) {
         let (kind, title, body) =
-            if let Some((title, body)) = needs_user_notification(agent, status) {
+            if self.guest_mode && needs_user_notification(agent, status).is_some() {
+                let title = format!("{agent} cannot answer right now");
+                (KIND_AGENT_STATUS, title, GUEST_CONTACT.to_string())
+            } else if let Some((title, body)) = needs_user_notification(agent, status) {
                 (KIND_NEEDS_USER, title, body)
             } else {
                 let (title, body) = status_notification(agent, status);
@@ -189,20 +205,26 @@ fn rate_limited_body(window: &crate::docker::RateLimitedWindow, now_epoch_secs: 
         Some("overage") => "The extra usage budget is exhausted",
         _ => "The provider rejected new work",
     };
-    let reset = window
-        .resets_at
-        .and_then(|resets_at| u64::try_from(resets_at).ok())
-        .filter(|resets_at| *resets_at > now_epoch_secs)
-        .map_or_default(|resets_at| {
-            let remaining = resets_at - now_epoch_secs;
-            let (hours, minutes) = (remaining / 3600, remaining % 3600 / 60);
-            if hours > 0 {
-                format!(", resets in {hours}h {minutes}m")
-            } else {
-                format!(", resets in {minutes}m")
-            }
-        });
+    let reset =
+        time_to_reset(window, now_epoch_secs).map_or_default(|time| format!(", resets in {time}"));
     format!("{name}{reset}.")
+}
+
+/// The time until the window resets, `None` when that is unknown or past.
+fn time_to_reset(window: &crate::docker::RateLimitedWindow, now_epoch_secs: u64) -> Option<String> {
+    let resets_at = window.resets_at.and_then(|resets_at| u64::try_from(resets_at).ok())?;
+    let remaining = resets_at.checked_sub(now_epoch_secs).filter(|remaining| *remaining > 0)?;
+    let (hours, minutes) = (remaining / 3600, remaining % 3600 / 60);
+    Some(if hours > 0 { format!("{hours}h {minutes}m") } else { format!("{minutes}m") })
+}
+
+/// Who a guest turns to for what only the operator can fix.
+const GUEST_CONTACT: &str = "Contact the person who gave you your link.";
+
+fn guest_paused_body(agent: &str, window: &crate::docker::RateLimitedWindow, now_epoch_secs: u64) -> String {
+    let back = time_to_reset(window, now_epoch_secs)
+        .map_or_default(|time| format!("{agent} is back in {time}. "));
+    format!("{back}You do not need to do anything.")
 }
 
 /// The notification a status owes the user, if that status needs one at all.
@@ -256,7 +278,7 @@ mod tests {
         );
         let sync_hub = Arc::new(SyncHub::new());
         let log = Arc::new(UserNotificationLog::load(directory.path()));
-        let delivery = UserNotifier { sync_hub: sync_hub.clone(), mobile_app, log, push_overrides };
+        let delivery = UserNotifier { sync_hub: sync_hub.clone(), mobile_app, log, push_overrides, guest_mode: false };
         (delivery, sync_hub, worker, directory)
     }
 
@@ -393,6 +415,69 @@ mod tests {
                 ("status".to_string(), "gateway_updated".to_string()),
                 ("status".to_string(), "needs_user".to_string()),
             ]
+        );
+    }
+
+    /// The one notification that `mint` makes in guest mode, or none.
+    async fn guest_notification(mint: impl FnOnce(&UserNotifier)) -> Option<(String, String, String)> {
+        let (mut delivery, sync_hub, _worker, _dir) = notifier(HashMap::new());
+        delivery.guest_mode = true;
+        let mut deltas = sync_hub.subscribe_user_notifications();
+        mint(&delivery);
+        let delta = deltas.try_recv().ok()?;
+        assert!(deltas.try_recv().is_err(), "one notification");
+        Some((delta.kind.clone(), delta.title.clone(), delta.body.clone()))
+    }
+
+    fn agent_status(title: &str, body: &str) -> Option<(String, String, String)> {
+        Some((KIND_AGENT_STATUS.into(), title.into(), body.into()))
+    }
+
+    #[tokio::test]
+    async fn a_guest_is_told_who_to_contact_for_what_only_the_operator_can_fix() {
+        for status in [AgentStatus::NotAuthenticated, AgentStatus::Unprovisioned] {
+            assert_eq!(
+                guest_notification(|delivery| delivery.notify_status_transition("luna", status)).await,
+                agent_status("luna cannot answer right now", "Contact the person who gave you your link.")
+            );
+        }
+        assert_eq!(
+            guest_notification(|delivery| delivery.notify_status_transition("luna", AgentStatus::Stopped)).await,
+            agent_status("luna stopped", "")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_reads_as_a_pause_to_a_guest_and_names_no_window() {
+        let window = |resets_at| crate::docker::RateLimitedWindow { window: Some("seven_day".into()), resets_at };
+        assert_eq!(
+            guest_notification(|delivery| delivery.notify_rate_limited("luna", &window(None))).await,
+            agent_status("luna is paused", "You do not need to do anything.")
+        );
+        for (resets_at, body) in [
+            (Some(1_000 + 7_800), "luna is back in 2h 10m. You do not need to do anything."),
+            (Some(1_000 + 720), "luna is back in 12m. You do not need to do anything."),
+            (Some(900), "You do not need to do anything."),
+        ] {
+            assert_eq!(guest_paused_body("luna", &window(resets_at), 1_000), body);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guest_hears_that_an_update_landed_and_nothing_else_about_updates() {
+        assert_eq!(
+            guest_notification(|delivery| {
+                delivery.notify("", KIND_GATEWAY_UPDATED, "gateway updated".into(), "luna: no space".into());
+            })
+            .await,
+            Some((KIND_GATEWAY_UPDATED.into(), "gateway updated".into(), String::new()))
+        );
+        assert_eq!(
+            guest_notification(|delivery| {
+                delivery.notify_once("", KIND_UPDATE_AVAILABLE, "gateway v9 available".into(), String::new());
+            })
+            .await,
+            None
         );
     }
 

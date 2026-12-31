@@ -24,6 +24,11 @@ type InstallationId = String;
 const STORE_FILE: &str = "devices.json";
 const LEGACY_PUSH_FILE: &str = "mobile-devices.json";
 
+/// Every file that holds devices, for `guest_mode` to delete while no vestad runs.
+pub(crate) fn store_files(config_dir: &Path) -> [PathBuf; 2] {
+    [STORE_FILE, LEGACY_PUSH_FILE].map(|file| config_dir.join(file))
+}
+
 /// A mobile push subscription: exactly the legacy `MobileDevice` minus the installation id, which is
 /// now the record key.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

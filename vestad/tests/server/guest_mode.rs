@@ -1,10 +1,14 @@
-//! Guest mode across a gateway restart: an agent that already holds a host folder comes back
-//! without it, reads neutral host facts, and the operator's routes refuse.
+//! Guest mode on a real gateway. Across a restart, an agent that already holds a host folder comes
+//! back without it, reads neutral host facts, and a guest reaches only their own surface. The
+//! `vestad guest-mode` tests run the binary alone, with no gateway and no Docker.
 
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use vesta_tests::client::{Client, ProxyAuth};
-use vesta_tests::{docker_cmd, exec_in_container, unique_agent, unique_user, TestServerBuilder};
+use vesta_tests::{docker_cmd, exec_in_container, find_vestad, unique_agent, unique_user, TestServerBuilder};
 
 /// Budget for the boot reconcile to recreate the container: a snapshot of a whole agent image.
 const RECREATE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -63,12 +67,9 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
     let old_id = running_container_id(&container).expect("agent runs");
     server.shutdown();
 
-    let settings_path = home.path().join(".config/vesta/vestad/settings.json");
-    let mut settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&settings_path).expect("read settings"))
-            .expect("parse settings");
-    settings["guest_mode"] = true.into();
-    std::fs::write(&settings_path, settings.to_string()).expect("write settings");
+    let config_dir = home.path().join(".config/vesta/vestad");
+    let cli = GuestModeCli::new(home.path());
+    assert!(cli.run("on").status.success(), "guest mode turns on");
 
     let server = start();
     let client = server.client();
@@ -84,15 +85,203 @@ fn turning_guest_mode_on_isolates_an_existing_agent_from_the_host() {
     assert_eq!(grant_folder(&client, &agent, &folder_path), 403);
     let (status, body) = status_and_body(&client, &format!("/agents/{agent}/mounts"), ProxyAuth::ApiKey);
     assert_eq!((status, body.contains(&folder_path)), (200, false));
-    for path in ["/host/folders", "/gateway/logs"] {
-        let (status, body) = status_and_body(&client, path, ProxyAuth::ApiKey);
-        assert_eq!(status, 403, "{path}");
-        assert!(body.contains("\"error\""), "{path} explains itself: {body}");
-    }
+    let (status, body) = status_and_body(&client, "/host/folders", ProxyAuth::ApiKey);
+    assert_eq!((status, body.contains("\"error\"")), (403, true), "the refusal explains itself: {body}");
+    assert_eq!(status_and_body(&client, "/gateway/logs", ProxyAuth::ApiKey).0, 200, "the operator reads the logs");
     let token = exec_in_container(&container, ". /run/vestad-env && printf %s \"$AGENT_TOKEN\"")
         .expect("agent token");
     assert_eq!(status_and_body(&client, "/gateway/logs", ProxyAuth::AgentToken(&token)).0, 403);
     assert_eq!(status_and_body(&client, "/gateway/logs", ProxyAuth::None).0, 401);
 
+    let env_line = exec_in_container(&container, "grep -c '^export VESTA_GUEST_MODE=1$' /run/vestad-env")
+        .expect("the agent reads the mode");
+    assert_eq!(env_line, "1");
+    let guest_key = std::fs::read_to_string(config_dir.join("guest-key")).expect("guest key");
+    let guest = ProxyAuth::Bearer(&guest_key);
+    for (path, expected) in [
+        (format!("/agents/{agent}"), 200),
+        ("/gateway/info".to_string(), 200),
+        (format!("/agents/{agent}/usage"), 403),
+        (format!("/agents/{agent}/%70rovider"), 403),
+        (format!("/agents/{agent}/logs"), 403),
+        ("/agents".to_string(), 403),
+        ("/gateway/logs".to_string(), 403),
+    ] {
+        assert_eq!(status_and_body(&client, &path, guest).0, expected, "{path}");
+    }
+
     client.destroy_agent(&agent).expect("destroy agent");
+}
+
+/// `vestad guest-mode` against a home of its own. A `systemctl` stub on PATH says that no service
+/// runs and records what it is asked, so no test reaches the unit of the user who runs it.
+struct GuestModeCli {
+    home: PathBuf,
+    bin: tempfile::TempDir,
+}
+
+const TRACE_FILES: [&str; 5] = [
+    "devices.json",
+    "mobile-devices.json",
+    "user-notifications.jsonl",
+    "user-notifications-seen",
+    "service-keys.json",
+];
+const TUNNEL_CONFIG: &str = r#"{"tunnel_id":"t","tunnel_token":"t","hostname":"calm-otter.example.com"}"#;
+
+impl GuestModeCli {
+    fn new(home: &Path) -> Self {
+        let bin = tempfile::tempdir().expect("bin");
+        let stub = bin.path().join("systemctl");
+        let log = bin.path().join("calls");
+        std::fs::write(&stub, format!("#!/bin/sh\necho \"$@\" >> {}\nexit 3\n", log.display())).expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("make the stub run");
+        Self { home: home.to_path_buf(), bin }
+    }
+
+    fn command(&self, action: &str) -> Command {
+        let mut command = Command::new(find_vestad().expect("vestad binary"));
+        let path = std::env::var("PATH").unwrap_or_default();
+        command
+            .args(["guest-mode", action])
+            .current_dir(&self.home)
+            .env("HOME", &self.home)
+            .env("PATH", format!("{}:{path}", self.bin.path().display()))
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("VESTA_CLOUD_MANAGED")
+            .env_remove("VESTA_MANAGED");
+        command
+    }
+
+    fn run(&self, action: &str) -> Output {
+        self.command(action).output().expect("run vestad")
+    }
+
+    /// Stdout of a run that must succeed.
+    fn stdout(&self, action: &str) -> String {
+        let output = self.run(action);
+        assert!(output.status.success(), "{action}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).expect("utf-8")
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.home.join(".config/vesta/vestad")
+    }
+
+    fn file(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.config_dir().join(name)).ok()
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        std::fs::create_dir_all(self.config_dir()).expect("config dir");
+        std::fs::write(self.config_dir().join(name), content).expect("write");
+    }
+
+    fn stored_mode(&self) -> bool {
+        let settings = self.file("settings.json").expect("settings");
+        serde_json::from_str::<serde_json::Value>(&settings).expect("json")["guest_mode"] == true
+    }
+}
+
+#[test]
+fn guest_mode_on_prints_one_link_and_starts_from_nothing() {
+    let home = tempfile::tempdir().expect("home");
+    let cli = GuestModeCli::new(home.path());
+    for name in TRACE_FILES {
+        cli.write(name, "[]");
+    }
+    cli.write("api-key", "old-key");
+    cli.write("tunnel.json", TUNNEL_CONFIG);
+
+    let printed = cli.stdout("on");
+    let (guest, operator) = (cli.file("guest-key").expect("guest key"), cli.file("api-key").expect("api key"));
+    assert_eq!(printed, format!("https://calm-otter.example.com/app#k={guest}\n"));
+    assert_ne!(operator, "old-key");
+    assert!(cli.stored_mode());
+    for name in TRACE_FILES {
+        assert_eq!(cli.file(name), None, "{name}");
+    }
+
+    // A second run, and the link alone, change nothing.
+    cli.write("service-keys.json", "{}");
+    assert_eq!(cli.stdout("on"), printed);
+    assert_eq!(cli.stdout("link"), printed);
+    assert_eq!(cli.stdout("show"), "guest mode is on\n");
+    assert_eq!(cli.file("api-key").as_deref(), Some(operator.as_str()));
+    assert!(cli.file("service-keys.json").is_some());
+}
+
+#[test]
+fn guest_mode_off_ends_the_guest_and_a_new_on_makes_another_link() {
+    let home = tempfile::tempdir().expect("home");
+    let cli = GuestModeCli::new(home.path());
+    cli.write("tunnel.json", TUNNEL_CONFIG);
+    let first = cli.stdout("on");
+    let operator = cli.file("api-key");
+    cli.write("service-keys.json", "{}");
+
+    for _ in 0..2 {
+        assert_eq!(cli.stdout("off"), "guest mode is off\n");
+        assert_eq!((cli.file("guest-key"), cli.file("service-keys.json")), (None, None));
+        assert_eq!(cli.file("api-key"), operator, "the operator's key stays");
+        assert!(!cli.stored_mode());
+    }
+    let link = cli.run("link");
+    assert_eq!((link.status.success(), link.stdout.len()), (false, 0));
+    assert_ne!(cli.stdout("on"), first);
+}
+
+#[test]
+fn a_guest_mode_run_that_stopped_halfway_is_finished_by_the_next_one() {
+    let home = tempfile::tempdir().expect("home");
+    let cli = GuestModeCli::new(home.path());
+    cli.write("tunnel.json", TUNNEL_CONFIG);
+    cli.write("devices.json", "[]");
+    // A directory where the log belongs stops the run between its steps.
+    let blocked = cli.config_dir().join("user-notifications.jsonl");
+    std::fs::create_dir(&blocked).expect("block");
+    let stopped = cli.run("on");
+    assert_eq!((stopped.status.success(), stopped.stdout.len()), (false, 0));
+    assert_eq!(cli.stdout("show"), "guest mode is off\n");
+
+    std::fs::remove_dir(&blocked).expect("unblock");
+    assert!(cli.stdout("on").contains("/app#k="));
+    assert!(cli.stored_mode());
+
+    // The mode on with no guest key is a run that never finished.
+    std::fs::remove_file(cli.config_dir().join("guest-key")).expect("remove the key");
+    assert!(!cli.run("link").status.success());
+    assert!(cli.stdout("on").contains("/app#k="));
+
+    // The mode off with a guest key left behind is one too.
+    cli.stdout("off");
+    cli.write("guest-key", "left-behind");
+    cli.stdout("off");
+    assert_eq!(cli.file("guest-key"), None);
+}
+
+#[test]
+fn guest_mode_on_before_the_first_start_prints_no_link() {
+    let home = tempfile::tempdir().expect("home");
+    let cli = GuestModeCli::new(home.path());
+    assert_eq!(cli.stdout("on"), "");
+    assert!(cli.stored_mode() && cli.file("guest-key").is_some() && cli.file("api-key").is_some());
+    assert!(!cli.run("link").status.success());
+}
+
+#[test]
+fn guest_mode_on_refuses_a_gateway_paired_with_vesta_cloud() {
+    let home = tempfile::tempdir().expect("home");
+    let cli = GuestModeCli::new(home.path());
+    cli.write("api-key", "paired-key");
+    let managed = cli.command("on").env("VESTA_CLOUD_MANAGED", "1").output().expect("run vestad");
+    cli.write("vesta-cloud-account.json", r#"{"server_id":"s","control_url":"https://cloud.example.com"}"#);
+    let paired = cli.run("on");
+    for refused in [managed, paired] {
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("Vesta Cloud"));
+    }
+    assert_eq!(cli.file("api-key").as_deref(), Some("paired-key"));
+    assert_eq!(cli.file("guest-key"), None);
 }

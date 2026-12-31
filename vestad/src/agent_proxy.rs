@@ -11,9 +11,11 @@ use tokio::time::Instant;
 
 use crate::auth;
 use crate::docker;
+use crate::guest_access;
+use crate::guest_mode::{ClientKeys, Role};
 use crate::settings::ServiceEntry;
 use crate::state::{
-    err_response, map_docker_err, SharedState, PROXY_MAX_BODY_BYTES, WS_KEEPALIVE_INTERVAL_SECS,
+    err_response, map_docker_err, AppState, SharedState, PROXY_MAX_BODY_BYTES, WS_KEEPALIVE_INTERVAL_SECS,
 };
 
 // When a freshly-registered service is still binding its port (e.g. `vite preview`
@@ -28,6 +30,10 @@ const UPSTREAM_READY_POLL_MAX: Duration = Duration::from_millis(250);
 /// Headers that describe the client's connection, not the request, so the proxy's own
 /// connection to the upstream supplies them.
 const HOP_BY_HOP_HEADERS: [&str; 4] = ["host", "connection", "transfer-encoding", "content-length"];
+
+/// Lets a service's page register a worker above its own path, over the web app itself. The pages
+/// are the agent's, so in guest mode the answer loses it.
+const SERVICE_WORKER_SCOPE_HEADER: &str = "service-worker-allowed";
 
 /// Send the request, retrying connection failures within the bind-grace window when `grace`
 /// (registered services only; the raw agent port is up whenever its container is). The last
@@ -119,7 +125,7 @@ fn build_target_url(scheme: &str, host: &str, port: u16, path: &str) -> String {
 }
 
 pub(crate) async fn resolve_service(
-    state: &crate::state::AppState,
+    state: &AppState,
     agent_name: &str,
     service_name: &str,
 ) -> Option<ServiceEntry> {
@@ -201,8 +207,8 @@ fn forwarded_query(query: &str, consumed: &[String]) -> Option<String> {
 /// is the gate, so no upstream is handed the user's tier; everything else the caller sent
 /// rides through untouched, a service key or a third party's bearer included, since reading
 /// those is the service's own job.
-fn remove_gateway_credentials(api_key: &str, request: &mut Request) -> Option<String> {
-    let consumed = auth::gateway_credentials(request.headers(), request.uri(), api_key);
+fn remove_gateway_credentials(client_keys: &ClientKeys, request: &mut Request) -> Option<String> {
+    let consumed = auth::gateway_credentials(request.headers(), request.uri(), client_keys);
     let bearer_consumed = auth::presented_bearer(request.headers())
         .is_some_and(|bearer| consumed.iter().any(|token| token == bearer));
     if bearer_consumed {
@@ -212,6 +218,22 @@ fn remove_gateway_credentials(api_key: &str, request: &mut Request) -> Option<St
         .uri()
         .query()
         .and_then(|query| forwarded_query(query, &consumed))
+}
+
+/// Everything vestad takes out of a client's request before an agent's container sees it: the
+/// gateway's own credentials, and in guest mode what would tell the agent about the operator.
+/// Returns the query to forward.
+fn strip_request(state: &AppState, role: Option<Role>, request: &mut Request) -> Option<String> {
+    let query = remove_gateway_credentials(&state.client_keys, request);
+    if role.is_some_and(|role| guest_access::leaves_no_trace(state.env_config.guest_mode, role.into())) {
+        guest_access::remove_trace_headers(request.headers_mut());
+    }
+    query
+}
+
+fn client_role(state: &AppState, request: &Request) -> Option<Role> {
+    auth::strongest_credential(request.headers(), request.uri(), &state.client_keys)
+        .map(|credential| credential.role)
 }
 
 /// The agent token vestad injects upstream. Only the raw agent port consumes it, so a
@@ -233,7 +255,7 @@ struct RawAgentTarget {
 }
 
 async fn resolve_raw_agent_target(
-    state: &crate::state::AppState,
+    state: &AppState,
     name: &str,
 ) -> Result<RawAgentTarget, (StatusCode, Json<serde_json::Value>)> {
     docker::validate_name(name).map_err(map_docker_err)?;
@@ -272,12 +294,50 @@ async fn resolve_raw_agent_target(
     })
 }
 
+/// The catch-all: every path under an agent that no named route takes. An `Err` is vestad's own
+/// answer, which in guest mode carries its internal text to the operator alone; an answer of the
+/// upstream passes unchanged.
 pub async fn agent_proxy_handler(
     State(state): State<SharedState>,
     Path((name, path)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let role = client_role(&state, &request);
+    let hides_failures = state.env_config.guest_mode && role != Some(Role::Operator);
+    proxy_to_agent(state, name, path, request, role)
+        .await
+        .map_err(|failure| {
+            if hides_failures && failure.0.is_server_error() {
+                guest_access::guest_failure(failure.0)
+            } else {
+                failure
+            }
+        })
+}
+
+async fn proxy_to_agent(
+    state: SharedState,
+    name: String,
+    path: String,
     mut request: Request,
+    role: Option<Role>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     use axum::extract::FromRequestParts;
+
+    let (first_segment, service_subpath) = split_service_subpath(&path);
+    let resolved = if first_segment.is_empty() {
+        None
+    } else {
+        resolve_service(&state, &name, first_segment).await
+    };
+    // This route sits behind no auth middleware, so guest mode's table is asked here, before
+    // anything about the agent is resolved.
+    if let Some(role) = role.filter(|_| state.env_config.guest_mode && resolved.is_none()) {
+        if !guest_access::may_reach_agent_api(role, request.method(), &path) {
+            tracing::info!(?role, path = %request.uri().path(), "refused in guest mode");
+            return Err(guest_access::refusal());
+        }
+    }
 
     let RawAgentTarget {
         cname,
@@ -286,13 +346,6 @@ pub async fn agent_proxy_handler(
         token: agent_token,
         guard,
     } = resolve_raw_agent_target(&state, &name).await?;
-
-    let (first_segment, service_subpath) = split_service_subpath(&path);
-    let resolved = if first_segment.is_empty() {
-        None
-    } else {
-        resolve_service(&state, &name, first_segment).await
-    };
 
     // A `/k/{key}/` prefix is stripped only when the key actually opens this service, so a
     // wrong key can never reshape the forwarded path: it falls through to normal auth. The
@@ -336,7 +389,7 @@ pub async fn agent_proxy_handler(
     // Both the HTTP and WS branches forward this path and these headers, so the credential
     // removal covers both.
     let mut target_path = stripped_path;
-    if let Some(query) = remove_gateway_credentials(&state.api_key, &mut request) {
+    if let Some(query) = strip_request(&state, role, &mut request) {
         target_path.push('?');
         target_path.push_str(&query);
     }
@@ -418,8 +471,9 @@ async fn forward_raw_agent_http(
         token,
         guard,
     } = resolve_raw_agent_target(&state, &name).await?;
+    let role = client_role(&state, &request);
     let mut target_path = raw_path;
-    if let Some(query) = remove_gateway_credentials(&state.api_key, &mut request) {
+    if let Some(query) = strip_request(&state, role, &mut request) {
         target_path.push('?');
         target_path.push_str(&query);
     }
@@ -570,7 +624,7 @@ async fn pump_agent_to_client<ClientSink, AgentStream, AgentErr>(
 }
 
 async fn forward_http_to_container(
-    state: &crate::state::AppState,
+    state: &AppState,
     cname: &str,
     target: UpstreamTarget<'_>,
     request: Request,
@@ -633,6 +687,9 @@ async fn forward_http_to_container(
             n.as_str(),
             "transfer-encoding" | "connection" | "content-length"
         ) {
+            continue;
+        }
+        if state.env_config.guest_mode && n == SERVICE_WORKER_SCOPE_HEADER {
             continue;
         }
         builder = builder.header(name.as_str(), value.as_bytes());

@@ -18,6 +18,9 @@ mod device_registry;
 mod docker;
 mod egress;
 mod egress_net;
+mod guest_access;
+#[cfg(test)]
+mod guest_access_tests;
 mod guest_mode;
 mod host_settings_cli;
 mod jwt;
@@ -50,6 +53,7 @@ mod user_notifications;
 mod vendored_bin;
 mod vesta_cloud;
 
+use guest_mode::api_key as read_api_key;
 use status::{paint, AgentEntry, Status, TunnelStatus};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
@@ -378,14 +382,6 @@ fn config_dir() -> std::path::PathBuf {
     paths::config_dir().unwrap_or_else(|| {
         die("couldn't find your home directory ($HOME) — vestad stores its config there")
     })
-}
-
-/// Read the stored API key from `<config>/api-key`, if present and non-empty.
-fn read_api_key(config: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(config.join("api-key"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// True iff this VM is managed by the vesta-cloud control plane.
@@ -876,8 +872,11 @@ fn main() {
     settings::check_stored_settings().unwrap_or_else(|e| die(e));
     docker::export_docker_host();
 
-    // `provision` owns stdout for its one result line (the connect link), so its logs go to stderr.
-    let console: BoxMakeWriter = if matches!(cli.command, Some(Command::Provision { .. })) {
+    // These own stdout for their one result line (the connect link), so their logs go to stderr.
+    let console: BoxMakeWriter = if matches!(
+        cli.command,
+        Some(Command::Provision { .. } | Command::GuestMode { .. })
+    ) {
         BoxMakeWriter::new(std::io::stderr)
     } else {
         BoxMakeWriter::new(std::io::stdout)
@@ -1118,8 +1117,9 @@ fn main() {
             }
         }
 
-        Command::GuestMode { action } => match host_settings_cli::run_guest_mode(action) {
-            Ok(line) => println!("{line}"),
+        Command::GuestMode { action } => match host_settings_cli::run_guest_mode(action, &config_dir()) {
+            Ok(Some(line)) => println!("{line}"),
+            Ok(None) => {}
             Err(message) => die(message),
         },
 

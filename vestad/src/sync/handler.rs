@@ -3,13 +3,15 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{RawQuery, State};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast;
 
 use crate::docker::{AgentOperation, AgentStatus, BuildPhase, ListEntry};
+use crate::guest_access;
+use crate::guest_mode::Role;
 use crate::settings::ServiceEntry;
 use crate::device_registry::{DeviceInfo, DeviceRegistry};
 use crate::state::{SharedState, WS_KEEPALIVE_INTERVAL_SECS};
@@ -30,25 +32,27 @@ type Tx = futures_util::stream::SplitSink<WebSocket, Message>;
 pub(crate) async fn sync_ws_handler(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    RawQuery(raw_query): RawQuery,
+    uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // auth_middleware already validated the connect token; capture it to derive the reauth deadline.
-    let token = connect_token(&headers, raw_query.as_deref());
-    ws.on_upgrade(move |socket| sync_session(state, socket, token))
+    // auth_middleware already validated the credential; it fixes what this socket is for its life.
+    let connection = match crate::auth::strongest_credential(&headers, &uri, &state.client_keys) {
+        Some(credential) => Connection {
+            role: credential.role,
+            key: credential.key.to_string(),
+            deadline: token_deadline(credential.token, credential.key),
+        },
+        None => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    ws.on_upgrade(move |socket| sync_session(state, socket, connection))
 }
 
-/// The connect token, from either `Authorization: Bearer` or `?token=` (browser WS connects cannot
-/// set headers, so the query form is the one the app uses).
-fn connect_token(headers: &HeaderMap, raw_query: Option<&str>) -> Option<String> {
-    if let Some(bearer) = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    {
-        return Some(bearer.to_string());
-    }
-    raw_query?.split('&').find_map(|p| p.strip_prefix("token=")).map(str::to_string)
+/// What the connect credential made of this socket. `key` is the one that signed it, so a `reauth`
+/// token of another role does not verify.
+struct Connection {
+    role: Role,
+    key: String,
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// The instant a connection's auth token expires, or None for the non-expiring raw API key. A JWT
@@ -83,7 +87,9 @@ async fn settle_and_notify(state: SharedState, agent: String) {
     }
 }
 
-async fn sync_session(state: SharedState, socket: WebSocket, connect_token: Option<String>) {
+async fn sync_session(state: SharedState, socket: WebSocket, connection: Connection) {
+    let Connection { role, key, mut deadline } = connection;
+    let leaves_no_trace = guest_access::leaves_no_trace(state.env_config.guest_mode, role.into());
     let (mut tx, mut rx) = socket.split();
 
     // Register this connection's presence and a RAII guard that clears it on every break path, then
@@ -131,8 +137,8 @@ async fn sync_session(state: SharedState, socket: WebSocket, connect_token: Opti
     devices_rx.borrow_and_update();
 
     // 2. immediate snapshot: gateway + agents (info + pending sets) + known devices, no tails.
-    let mut last_roster = current_roster(&state);
-    let mut last_gateway = build_gateway_info(&state).await;
+    let mut last_roster = current_roster(&state, role);
+    let mut last_gateway = build_gateway_info(&state, role).await;
     let mut last_pending = state.sync_hub.pending_all();
     let tree = build_tree(&last_gateway, &last_roster, &last_pending, state.device_registry.snapshot());
     if send_frame(&mut tx, &Frame::Snapshot { tree }).await.is_err() {
@@ -144,8 +150,6 @@ async fn sync_session(state: SharedState, socket: WebSocket, connect_token: Opti
     if send_frame(&mut tx, &Frame::Presence { any_focused }).await.is_err() {
         return;
     }
-
-    let mut deadline = connect_token.as_deref().and_then(|t| token_deadline(t, &state.api_key));
 
     // The ping keeps an idle socket alive through the Cloudflare tunnel (reaps ~100s silence), same
     // as the control WS.
@@ -176,12 +180,12 @@ async fn sync_session(state: SharedState, socket: WebSocket, connect_token: Opti
                 if tx.send(Message::Ping(bytes::Bytes::new())).await.is_err() {
                     break;
                 }
-                if emit_roster_and_gateway(&state, &mut tx, &mut last_roster, &mut last_gateway).await.is_err() {
+                if emit_roster_and_gateway(&state, role, &mut tx, &mut last_roster, &mut last_gateway).await.is_err() {
                     break;
                 }
             }
             Wake::Roster => {
-                if emit_roster_and_gateway(&state, &mut tx, &mut last_roster, &mut last_gateway).await.is_err() {
+                if emit_roster_and_gateway(&state, role, &mut tx, &mut last_roster, &mut last_gateway).await.is_err() {
                     break;
                 }
             }
@@ -217,6 +221,7 @@ async fn sync_session(state: SharedState, socket: WebSocket, connect_token: Opti
             }
             Wake::Client(Some(Ok(Message::Text(text)))) => {
                 match serde_json::from_str::<ClientFrame>(text.as_str()) {
+                    Ok(ClientFrame::ClientContext(_)) if leaves_no_trace => {}
                     Ok(ClientFrame::ClientContext(mut ctx)) => {
                         if let Some(device_id) = ctx.device_id.clone() {
                             let first_sighting =
@@ -243,7 +248,7 @@ async fn sync_session(state: SharedState, socket: WebSocket, connect_token: Opti
                         }
                     }
                     Ok(ClientFrame::Reauth { token }) => {
-                        if let ControlFlow::Break(()) = apply_reauth(&token, &state.api_key, &mut deadline) {
+                        if let ControlFlow::Break(()) = apply_reauth(&token, &key, &mut deadline) {
                             break;
                         }
                     }
@@ -299,17 +304,18 @@ async fn send_frame(tx: &mut Tx, frame: &Frame) -> Result<(), ()> {
 /// delta if the host branch changed.
 async fn emit_roster_and_gateway(
     state: &SharedState,
+    role: Role,
     tx: &mut Tx,
     last_roster: &mut BTreeMap<String, AgentInfo>,
     last_gateway: &mut GatewayInfo,
 ) -> Result<(), ()> {
-    let current = current_roster(state);
+    let current = current_roster(state, role);
     for delta in roster_deltas(last_roster, &current) {
         send_frame(tx, &delta).await?;
     }
     *last_roster = current;
 
-    let gateway = build_gateway_info(state).await;
+    let gateway = build_gateway_info(state, role).await;
     if gateway != *last_gateway {
         send_frame(tx, &Frame::State { scope: GatewayScope::Gateway, value: gateway.clone() }).await?;
         *last_gateway = gateway;
@@ -414,7 +420,9 @@ impl Drop for DeviceGuard {
     }
 }
 
-fn current_roster(state: &SharedState) -> BTreeMap<String, AgentInfo> {
+/// The roster as `role` sees it, projected where it is built so no snapshot, delta, or comparison
+/// with the last one ever holds the rest.
+fn current_roster(state: &SharedState, role: Role) -> BTreeMap<String, AgentInfo> {
     let cache = &state.agent_status_cache;
     build_roster(
         &cache.agents(),
@@ -424,6 +432,9 @@ fn current_roster(state: &SharedState) -> BTreeMap<String, AgentInfo> {
         cache.build_phases(),
         &cache.operations(),
     )
+    .into_iter()
+    .map(|(name, info)| (name, info.project_for(role)))
+    .collect()
 }
 
 /// Join the docker-derived roster with the in-flight build phases. A creating agent has no
@@ -537,7 +548,8 @@ fn build_tree(
     Tree { gateway: gateway.clone(), agents, devices }
 }
 
-async fn build_gateway_info(state: &SharedState) -> GatewayInfo {
+/// The gateway branch as `role` sees it, projected here for the same reason as the roster.
+async fn build_gateway_info(state: &SharedState, role: Role) -> GatewayInfo {
     let (update_available, latest_version) = {
         let update = state.update_info.lock().await;
         (
@@ -568,6 +580,7 @@ async fn build_gateway_info(state: &SharedState) -> GatewayInfo {
         last_user_notification_at,
         access: GatewayAccess::Operator,
     }
+    .project_for(role)
 }
 
 #[cfg(test)]
@@ -733,15 +746,6 @@ mod tests {
         cache.clear_build_phase("luna");
         assert!(invalidations.has_changed().expect("sender alive"));
         assert!(cache.build_phases().is_empty());
-    }
-
-    #[test]
-    fn connect_token_reads_bearer_then_query() {
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", "Bearer abc".parse().expect("header"));
-        assert_eq!(connect_token(&headers, None).as_deref(), Some("abc"));
-        assert_eq!(connect_token(&HeaderMap::new(), Some("x=1&token=q2&y=3")).as_deref(), Some("q2"));
-        assert_eq!(connect_token(&HeaderMap::new(), None), None);
     }
 
     #[test]
