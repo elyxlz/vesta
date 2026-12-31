@@ -6009,7 +6009,9 @@ print("sent")
         let v6_prefix = format!("fd00:9e57:{:x}:", pid % 0xffff);
         let created = std::process::Command::new("docker")
             .args(["network", "create", "--ipv6", "--subnet", &format!("{v6_prefix}:/64")])
+            .args(["--gateway", &format!("{v6_prefix}:1")])
             .args(["--subnet", &format!("10.253.{}.0/24", pid % 250)])
+            .args(["--gateway", &format!("10.253.{}.1", pid % 250)])
             .arg(agent_network_name(&guest_name))
             .status()
             .expect("docker network create runs");
