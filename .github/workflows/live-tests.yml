@@ -65,6 +65,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      # GitHub masks the secret as the text it is stored as, and a test can print a token of it in
+      # another JSON layout. The runner takes these commands and does not print them.
+      - name: Mask the Claude tokens
+        env:
+          CLAUDE_CREDENTIALS: ${{ secrets.CLAUDE_CREDENTIALS }}
+        run: |
+          python3 - 2>/dev/null <<'PY' || echo "::warning::CLAUDE_CREDENTIALS has no token to mask"
+          import json, os
+          oauth = json.loads(os.environ["CLAUDE_CREDENTIALS"])["claudeAiOauth"]
+          for key in ("accessToken", "refreshToken"):
+              token = str(oauth.get(key) or "").strip()
+              if token:
+                  print(f"::add-mask::{token}")
+          PY
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}

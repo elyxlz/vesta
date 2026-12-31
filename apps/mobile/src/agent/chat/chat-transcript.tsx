@@ -39,6 +39,7 @@ export const ChatTranscript = memo(function ChatTranscript({
   rows,
   agentName,
   canSpeak,
+  welcome,
   historyLoaded,
   loadingMore,
   composerInset,
@@ -59,6 +60,8 @@ export const ChatTranscript = memo(function ChatTranscript({
   rows: ChatRow[];
   agentName: string;
   canSpeak: boolean;
+  // Whether an empty conversation invites the user to start one.
+  welcome: boolean;
   historyLoaded: boolean;
   loadingMore: boolean;
   composerInset: SharedValue<number>;
@@ -165,7 +168,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           }
         />
       </Reanimated.View>
-      {historyLoaded && empty ? (
+      {historyLoaded && empty && welcome ? (
         <ChatEmptyState
           agentName={agentName}
           composerInset={composerInset}

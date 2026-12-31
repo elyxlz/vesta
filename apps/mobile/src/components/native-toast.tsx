@@ -18,9 +18,10 @@ import { FullWindowOverlay } from "react-native-screens";
 import { Text } from "@/components/ui/Typography";
 import { usePreferences } from "@/preferences/PreferencesProvider";
 import { darkColors, lightColors, type AppColors } from "@/theme/colors";
-import { radii } from "@/theme/layout";
 
-const TOAST_DURATION_MS = 4_500;
+const TOAST_MIN_DURATION_MS = 4_500;
+const TOAST_READING_MS_PER_CHARACTER = 60;
+const TOAST_MIN_HEIGHT = 44;
 const IS_IOS = process.env.EXPO_OS === "ios";
 
 type ToastMessage = {
@@ -60,7 +61,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!toast) return;
-    const timeout = setTimeout(() => dismiss(toast.id), TOAST_DURATION_MS);
+    const timeout = setTimeout(
+      () => dismiss(toast.id),
+      Math.max(
+        TOAST_MIN_DURATION_MS,
+        toast.message.length * TOAST_READING_MS_PER_CHARACTER,
+      ),
+    );
     return () => clearTimeout(timeout);
   }, [dismiss, toast]);
 
@@ -161,8 +168,9 @@ const styles = StyleSheet.create({
   toast: {
     alignSelf: "center",
     maxWidth: 420,
-    minHeight: 44,
-    borderRadius: radii.pill,
+    minHeight: TOAST_MIN_HEIGHT,
+    // A pill for one line, and a plain card for a message of more lines.
+    borderRadius: TOAST_MIN_HEIGHT / 2,
     borderCurve: "continuous",
     paddingHorizontal: 10,
     paddingVertical: 6,

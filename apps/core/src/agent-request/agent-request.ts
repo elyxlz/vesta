@@ -1,13 +1,16 @@
 import {
+  agentNeedsUser,
   agentOperationLabel,
   agentOrbState,
   agentStatusLabel,
+  formatResetTime,
   type OrbVisualState,
 } from "../agent-status/agent-status";
 import type {
   AgentActivityState,
   AgentOperation,
   AgentStatus,
+  GatewayAccess,
   RateLimitedInfo,
 } from "../protocol/tree";
 
@@ -152,12 +155,27 @@ interface AgentVisualStatus {
   orbState: OrbVisualState;
 }
 
+// The words that differ for a guest, who cannot sign an agent in and does not manage its limits, or
+// null where agentStatusLabel's words hold. An operation and a boot outrank a limit, as they do there.
+function guestStatusLabel(agent: AgentVisualSource): string | null {
+  if (agent.operation !== null) return null;
+  if (agentNeedsUser(agent.status)) return "unavailable";
+  const rateLimited = agent.rateLimited ?? null;
+  if (agent.status !== "alive" || agent.booting || rateLimited === null) {
+    return null;
+  }
+  return rateLimited.resetsAt !== null
+    ? `back ${formatResetTime(rateLimited.resetsAt)}`
+    : "paused";
+}
+
 // The one status-to-words-and-orb derivation both apps render: this client's own request outranks
 // the roster, the roster's operation outranks the container's status, then the status itself.
 export function agentVisualStatus(
   agent: AgentVisualSource | null,
   request: AgentRequest,
   activityState: AgentActivityState,
+  access: GatewayAccess = "operator",
 ): AgentVisualStatus {
   if (request !== "idle") {
     return {
@@ -167,14 +185,17 @@ export function agentVisualStatus(
   }
   if (!agent) return { label: "", orbState: "off" };
   const rateLimited = agent.rateLimited ?? null;
+  const guestLabel = access === "guest" ? guestStatusLabel(agent) : null;
   return {
-    label: agentStatusLabel(
-      agent.status,
-      activityState,
-      agent.operation,
-      agent.booting,
-      rateLimited,
-    ),
+    label:
+      guestLabel ??
+      agentStatusLabel(
+        agent.status,
+        activityState,
+        agent.operation,
+        agent.booting,
+        rateLimited,
+      ),
     orbState: agentOrbState(
       agent.status,
       activityState,

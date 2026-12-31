@@ -22,7 +22,7 @@ export interface AgentActionsInput {
   onServices?: () => void;
   onToggle: () => void;
   onRestart: () => void;
-  onBackup: () => void;
+  onBackup?: () => void;
   onAuthenticate?: () => void;
   isAuthenticated?: boolean;
   onAppSettings?: () => void;
@@ -91,15 +91,17 @@ export function buildActionSections(input: AgentActionsInput): ActionSection[] {
       disabled: input.isBusy,
     });
   }
-  controlItems.push({
-    key: "backup",
-    icon: Archive,
-    label: "backups",
-    onClick: input.onBackup,
-    // Only opens the dialog to view and manage snapshots, so it stays reachable during an
-    // operation; the create-backup and restore actions inside the dialog own their own gating.
-    disabled: false,
-  });
+  if (input.onBackup) {
+    controlItems.push({
+      key: "backup",
+      icon: Archive,
+      label: "backups",
+      onClick: input.onBackup,
+      // Only opens the dialog to view and manage snapshots, so it stays reachable during an
+      // operation; the create-backup and restore actions inside the dialog own their own gating.
+      disabled: false,
+    });
+  }
   if (input.onAuthenticate) {
     controlItems.push({
       key: "authenticate",

@@ -8,8 +8,9 @@ import {
   ProviderStepScreen,
 } from "@/agent/settings/provider-steps";
 import { FormSectionSkeleton } from "@/components/ui/form-section-skeleton";
+import { SignInOnly } from "@/session/operator-only";
 
-export default function ProviderChooseScreen() {
+function ProviderChoose() {
   const { resource } = useProviderResource();
   const { start } = useProviderDraft();
   const openStep = useOpenProviderStep();
@@ -28,5 +29,13 @@ export default function ProviderChooseScreen() {
         <FormSectionSkeleton rows={5} label="Loading providers" />
       )}
     </ProviderStepScreen>
+  );
+}
+
+export default function ProviderChooseScreen() {
+  return (
+    <SignInOnly>
+      <ProviderChoose />
+    </SignInOnly>
   );
 }

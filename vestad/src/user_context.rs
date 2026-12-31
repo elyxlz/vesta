@@ -12,10 +12,11 @@ use std::sync::Mutex;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::Json;
+use axum::{Extension, Json};
 
 use crate::agent_notification::{fields, AgentNotification};
 use crate::device_registry::{DeviceContext, DevicePlace, DevicePosition, PositionReport};
+use crate::guest_access::{leaves_no_trace, Caller};
 use crate::state::{err_response, ok_json, SharedState};
 
 /// With no macro place to compare, a position must move at least this far from the last told
@@ -161,11 +162,15 @@ async fn deliver(state: &SharedState, agent: &str, notification: &AgentNotificat
 /// refused: identity is minted by the `/sync` attach alone.
 pub(crate) async fn report_context_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Path(device_id): Path<String>,
     Json(context): Json<DeviceContext>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     if context.is_empty() {
         return Err(err_response(StatusCode::BAD_REQUEST, "a report carries a timezone or a position"));
+    }
+    if leaves_no_trace(state.env_config.guest_mode, caller) {
+        return Ok(ok_json());
     }
     match report_device_context(&state, &device_id, context, UserPresence::AtDevice).await {
         Some(()) => Ok(ok_json()),

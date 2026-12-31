@@ -3,6 +3,7 @@ import { AGENT } from "./agent";
 import { AGENT_SETTINGS } from "./agent-settings";
 import { APP_SETTINGS } from "./app-settings";
 import { CHAT } from "./chat";
+import { GUEST } from "./guest";
 import { HOME } from "./home";
 import { ONBOARDING } from "./onboarding";
 import { PAGES } from "./pages";
@@ -15,6 +16,7 @@ const AREAS: Record<string, Record<string, Scenario>> = {
   "chat.ts": CHAT,
   "agent-settings.ts": AGENT_SETTINGS,
   "app-settings.ts": APP_SETTINGS,
+  "guest.ts": GUEST,
 };
 
 // Every web scenario by id: its initial state and how to reach the screenshot.

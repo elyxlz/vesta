@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { connectWithKey, resumeGatewaySession } from "./auth";
+import { LINK_REFUSED, SESSION_ENDED } from "./connection-link";
 
 describe("gateway connection", () => {
   afterEach(() => {
@@ -78,8 +79,21 @@ describe("gateway connection", () => {
         expiresAt: 0,
         hosted: false,
       }),
-    ).rejects.toThrow(
-      "This saved gateway session has expired. Connect to it again.",
+    ).rejects.toThrow(SESSION_ENDED);
+  });
+
+  it("says that a refused link no longer works", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve(
+          new Response("{}", { status: url.endsWith("/health") ? 200 : 401 }),
+        ),
+      ),
     );
+
+    await expect(
+      connectWithKey("https://gateway.vesta.run", "old-key"),
+    ).rejects.toThrow(LINK_REFUSED);
   });
 });

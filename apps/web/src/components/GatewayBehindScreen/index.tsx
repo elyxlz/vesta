@@ -26,7 +26,7 @@ import {
 // construction: vestad serves this exact bundle, so their versions are always equal.
 export function GatewayBehindScreen() {
   const { disconnect } = useAuth();
-  const { gatewayOperation, updatedTo } = useGateway();
+  const { gatewayOperation, updatedTo, isGuest } = useGateway();
   const [updating, setUpdating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -58,23 +58,28 @@ export function GatewayBehindScreen() {
       <Navbar center={<NavbarLogoText />} />
       <Empty>
         <EmptyHeader className="max-w-lg">
-          <EmptyTitle>gateway is behind</EmptyTitle>
+          <EmptyTitle>
+            {isGuest ? "this gateway needs an update" : "gateway is behind"}
+          </EmptyTitle>
           <EmptyDescription>
-            your app (v{__APP_VERSION__}) is newer than your gateway. update the
-            gateway to reconnect.
+            {isGuest
+              ? "contact the person who gave you your link."
+              : `your app (v${__APP_VERSION__}) is newer than your gateway. update the gateway to reconnect.`}
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent className="relative">
           <div className="flex items-center gap-2">
-            <Button
-              onClick={() => {
-                void handleUpdate();
-              }}
-              disabled={updating}
-            >
-              {updating && <Spinner className="size-4" />}
-              update gateway
-            </Button>
+            {!isGuest && (
+              <Button
+                onClick={() => {
+                  void handleUpdate();
+                }}
+                disabled={updating}
+              >
+                {updating && <Spinner className="size-4" />}
+                update gateway
+              </Button>
+            )}
             <Button
               variant="outline"
               size="icon"

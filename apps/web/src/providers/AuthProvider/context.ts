@@ -1,18 +1,18 @@
 import { createContext, useContext } from "react";
 import type { ConnectionConfig } from "@/lib/connection";
+import type { ConnectNotice } from "./connect-notice";
 
 export interface AuthContextValue {
   loading: boolean;
   initialized: boolean;
   connected: boolean;
-  /** True when the stored session was rejected by vestad (refresh token
-   * expired/revoked) and the user was bounced back to the connect screen. */
-  sessionExpired: boolean;
+  /** Why the user is back at the connect screen: the gateway ended the stored session, or it
+   * refused the link that opened this page. Null when there is nothing to say. */
+  notice: ConnectNotice | null;
   setLoading: (loading: boolean) => void;
   connect: (url: string, apiKey: string) => Promise<void>;
   connectSavedGateway: (connection: ConnectionConfig) => void;
   disconnect: () => void;
-  expireSession: () => void;
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null);

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { parseConnectLink } from "./connection-link";
+import {
+  LINK_REFUSED,
+  parseConnectLink,
+  SESSION_ENDED,
+} from "./connection-link";
 
 describe("parseConnectLink", () => {
   it("accepts a trusted HTTPS tunnel link", () => {
@@ -19,10 +23,25 @@ describe("parseConnectLink", () => {
     expect(parseConnectLink(link).ok).toBe(false);
   });
 
-  it("rejects a link without a key", () => {
-    expect(parseConnectLink("https://agent.example.com/app")).toEqual({
-      ok: false,
-      message: "This connection link has no key",
-    });
+  it.each(["https://agent.example.com/app", "agent.example", ""])(
+    "asks for the whole link when only %j was pasted",
+    (link) => {
+      expect(parseConnectLink(link)).toEqual({
+        ok: false,
+        message:
+          "This link is not complete. Copy all of it and paste it again.",
+      });
+    },
+  );
+
+  it("tells a guest and an owner where a new link comes from", () => {
+    for (const text of [LINK_REFUSED, SESSION_ENDED]) {
+      expect(text).toContain("no longer works");
+      expect(text).toContain(
+        "If someone gave it to you, ask them for a new one.",
+      );
+      expect(text).toContain("If the gateway is yours,");
+      expect(text).not.toMatch(/vestad|session/i);
+    }
   });
 });

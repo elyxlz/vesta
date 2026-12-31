@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { mintConnection } from "@vesta/core";
+import { sessionEnded } from "@/api/client";
 import {
   clearConnection,
   getConnection,
@@ -9,6 +10,8 @@ import {
   type ConnectionConfig,
 } from "@/lib/connection";
 import { rememberGatewayAfterConnect } from "@/lib/recent-gateways";
+import { usePreferences } from "@/stores/use-preferences";
+import { isRejectedLink, type ConnectNotice } from "./connect-notice";
 import { AuthContext } from "./context";
 
 function hasStoredConnection(): boolean {
@@ -38,6 +41,8 @@ async function connectToServer(url: string, apiKey: string): Promise<void> {
     url,
     apiKey,
   );
+  // A new link can make the user someone else on the same gateway.
+  usePreferences.getState().update({ gatewayAccess: null });
   restoreConnection(connection);
   await rememberGatewayAfterConnect(connection);
 }
@@ -46,7 +51,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [initialized, setInitialized] = useState(false);
   const [connected, setConnected] = useState(false);
-  const [sessionExpired, setSessionExpired] = useState(false);
+  const [notice, setNotice] = useState<ConnectNotice | null>(null);
 
   useEffect(() => {
     const init = async () => {
@@ -62,8 +67,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setConnected(true);
           setInitialized(true);
           return;
-        } catch {
-          // Stale or wrong key: fall back to any stored session / manual entry.
+        } catch (error) {
+          // Fall back to a stored session. Without one, the connect screen says why.
+          if (isRejectedLink(error)) setNotice("link_rejected");
         }
       }
 
@@ -79,39 +85,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const connect = async (url: string, apiKey: string) => {
     await connectToServer(url, apiKey);
-    setSessionExpired(false);
+    setNotice(null);
     setConnected(true);
   };
 
   const connectSavedGateway = useCallback((connection: ConnectionConfig) => {
     restoreConnection(connection);
-    setSessionExpired(false);
+    setNotice(null);
     setConnected(true);
   }, []);
 
   const disconnect = () => {
     clearConnection();
-    setSessionExpired(false);
+    setNotice(null);
     setConnected(false);
   };
 
-  // Stable (useCallback) so the gateway connect effect can list it as a dep.
-  const expireSession = useCallback(() => {
-    clearConnection();
-    setSessionExpired(true);
-    setConnected(false);
+  useEffect(() => {
+    const onEnded = () => {
+      clearConnection();
+      setNotice("session_ended");
+      setConnected(false);
+    };
+    sessionEnded.addEventListener("ended", onEnded);
+    return () => sessionEnded.removeEventListener("ended", onEnded);
   }, []);
 
   const value = {
     loading,
     initialized,
     connected,
-    sessionExpired,
+    notice,
     setLoading,
     connect,
     connectSavedGateway,
     disconnect,
-    expireSession,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

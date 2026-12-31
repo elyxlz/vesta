@@ -18,6 +18,10 @@ Routes:
 
   Prefs writes apply on the caller's next restart; notification_rules apply live (monitor_loop
   re-reads them from the store each tick), so the rules editor and the skill need no restart.
+
+  In guest mode (someone other than the user runs the gateway) GET /usage, /providers/*,
+  DELETE /provider, and `thinking` in PATCH /provider answer 403. PUT /provider stays open, because
+  the operator's sign-in arrives there.
 """
 
 import asyncio
@@ -35,6 +39,7 @@ from aiohttp import web
 
 from . import claude_models, provider_setup
 from .config import (
+    CLAUDE_TOKEN_HELD_BY_GATEWAY,
     ClaudeConfig,
     KeyProviderKind,
     VestaConfig,
@@ -393,6 +398,8 @@ async def _provider_patch_handler(request: web.Request) -> web.Response:
         prefs = _ProviderPrefs.model_validate(raw)
     except pyd.ValidationError as e:
         return web.json_response({"error": f"invalid provider prefs: {validation_problems(e)}"}, status=400)
+    if config.guest_mode and "thinking" in prefs.model_fields_set:
+        return _operator_managed()
     patch = prefs.model_dump(exclude_unset=True)
     if not patch:
         return web.json_response({"error": "no provider fields provided"}, status=400)
@@ -429,13 +436,17 @@ async def _personalities_handler(_request: web.Request) -> web.Response:
     return web.json_response(catalog)
 
 
-async def _provider_models_handler(_request: web.Request) -> web.Response:
+async def _provider_models_handler(request: web.Request) -> web.Response:
     """The signed-in Claude account's live model catalog, for the settings model picker."""
     token = await asyncio.to_thread(claude_models.read_claude_access_token)
     if token is None:
         return web.json_response({"error": "no claude credentials"}, status=409)
+    state: State = request.app["state"]
+    if token == CLAUDE_TOKEN_HELD_BY_GATEWAY and state.claude_relay_url is None:
+        return web.json_response({"error": "restart the agent to use its new sign-in"}, status=409)
+    relay_url = state.claude_relay_url if token == CLAUDE_TOKEN_HELD_BY_GATEWAY else None
     try:
-        models = await claude_models.fetch_claude_models(token)
+        models = await claude_models.fetch_claude_models(token, relay_url=relay_url)
     # ValueError covers a malformed 200 body: pydantic ValidationError and json.JSONDecodeError.
     except (_aiohttp.ClientError, TimeoutError, ValueError) as exc:
         logger.error("claude models fetch failed: %s", exc)
@@ -477,6 +488,19 @@ async def _auth_middleware(request: web.Request, handler):
     return await handler(request)
 
 
+def _operator_managed() -> web.Response:
+    return web.json_response({"error": "the operator of this gateway manages this"}, status=403)
+
+
+@web.middleware
+async def _guest_mode_middleware(request: web.Request, handler):
+    config: VestaConfig = request.app["config"]
+    managed = request.path == "/usage" or request.path.startswith("/providers/") or (request.method == "DELETE" and request.path == "/provider")
+    if config.guest_mode and managed:
+        return _operator_managed()
+    return await handler(request)
+
+
 _SHUTDOWN_TIMEOUT_S = 5.0  # bound the WS server drain on shutdown
 
 
@@ -491,7 +515,7 @@ async def start_ws_server(
     # and this container; AGENT_TOKEN auth (_auth_middleware) is the real gate.
     host: str = "0.0.0.0",
 ) -> web.AppRunner:
-    app = web.Application(middlewares=[_auth_middleware])
+    app = web.Application(middlewares=[_auth_middleware, _guest_mode_middleware])
     app["event_bus"] = event_bus
     app["agent_token"] = config.agent_token.get_secret_value() if config.agent_token is not None else None
     app["config"] = config

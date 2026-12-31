@@ -1,6 +1,7 @@
 import { type Page } from "@playwright/test";
 import type { DeviceInfo } from "@vesta/core";
 import { AGENT, type RouteFixture } from "../harness/http-fixtures";
+import { VISUAL_CONNECTION } from "../harness/storage";
 import {
   FIXED_TIME,
   type Scenario,
@@ -309,6 +310,26 @@ export const APP_SETTINGS: Record<string, Scenario> = {
   },
   "connect-error": {
     state: { ...SIGNED_OUT, routes: [{ path: "/health", status: 503 }] },
+    drive: submitLink,
+  },
+  "connect-session-ended": {
+    state: {
+      route: "/",
+      storage: {
+        "vesta-connection": JSON.stringify({
+          ...VISUAL_CONNECTION,
+          expiresAt: 0,
+        }),
+      },
+      routes: [{ path: "/auth/refresh", method: "POST", status: 401 }],
+    },
+    drive: (page) => page.getByText(/no longer works on this device/).waitFor(),
+  },
+  "connect-link-refused": {
+    state: {
+      ...SIGNED_OUT,
+      routes: [{ path: "/auth/session", status: 401 }],
+    },
     drive: submitLink,
   },
   "disconnected-overlay": {

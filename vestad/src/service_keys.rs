@@ -14,6 +14,9 @@ const SERVICE_KEY_ID_BYTES: usize = 8;
 /// Lifetime of a minted key when the caller does not ask for one, so a key the agent
 /// mints and forgets ages out instead of living forever.
 pub(crate) const DEFAULT_KEY_TTL_SECS: u64 = 30 * 86_400;
+/// The most live keys one agent may hold. The apps mint one for each page they open, so a real
+/// agent stays in the hundreds.
+pub(crate) const KEYS_PER_AGENT_MAX: usize = 10_000;
 /// Permissions for the store file on disk.
 const OWNER_ONLY_FILE_MODE: u32 = 0o600;
 
@@ -99,6 +102,11 @@ impl ServiceKeyStore {
         (info, secret)
     }
 
+    /// How many keys the agent holds over all its services.
+    pub(crate) fn count(&self, agent: &str) -> usize {
+        self.by_agent.get(agent).map_or(0, |services| services.values().map(Vec::len).sum())
+    }
+
     /// Drop the key with this id. False when no such key exists, so revoke is idempotent.
     pub(crate) fn revoke(&mut self, agent: &str, service: &str, id: &str) -> bool {
         let Some(keys) = self
@@ -160,14 +168,14 @@ impl ServiceKeyStore {
     }
 }
 
-fn store_file() -> std::path::PathBuf {
-    crate::paths::config_dir_or_relative().join("service-keys.json")
+pub(crate) fn store_file(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join("service-keys.json")
 }
 
 /// Read the store, dropping anything already expired. A missing or corrupt file is an
 /// empty store: keys are re-mintable, so refusing to start over them would be worse.
-pub(crate) fn load_store() -> ServiceKeyStore {
-    load_store_at(&store_file())
+pub(crate) fn load_store(config_dir: &std::path::Path) -> ServiceKeyStore {
+    load_store_at(&store_file(config_dir))
 }
 
 fn load_store_at(path: &std::path::Path) -> ServiceKeyStore {
@@ -193,8 +201,8 @@ fn load_store_at(path: &std::path::Path) -> ServiceKeyStore {
     store
 }
 
-pub(crate) fn save_store(store: &ServiceKeyStore) {
-    save_store_at(&store_file(), store);
+pub(crate) fn save_store(config_dir: &std::path::Path, store: &ServiceKeyStore) {
+    save_store_at(&store_file(config_dir), store);
 }
 
 /// Owner-only at rest: the file holds the key hashes.

@@ -21,13 +21,20 @@ import {
 } from "@/agent/settings/provider-model";
 import { ModelList, ProviderStepScreen } from "@/agent/settings/provider-steps";
 import { FormSectionSkeleton } from "@/components/ui/form-section-skeleton";
+import { RouteExit } from "@/session/operator-only";
+import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
 
 // Setup picks the model into the draft and moves on; `change` applies it to the signed-in agent.
+// A guest never sets a provider up, nor does the operator of a gateway set up for guests, so there
+// every link is a change.
 export default function ProviderModelScreen() {
   const { api } = useSession();
   const { name } = useAgent();
-  const change = useLocalSearchParams<{ change?: string }>().change === "1";
+  const { access, servesGuests } = useRoster();
+  const changeOnly = access === "guest" || servesGuests;
+  const parameters = useLocalSearchParams<{ change?: string }>();
+  const change = changeOnly || parameters.change === "1";
   const { resource, signedInKind } = useProviderResource();
   const { draft, update } = useProviderDraft();
   const openStep = useOpenProviderStep();
@@ -50,8 +57,17 @@ export default function ProviderModelScreen() {
     staleTime: 60 * 60 * 1000,
   });
 
-  if (kind === null) {
+  if (access === undefined || (changeOnly && resource.isLoading)) {
     return (
+      <ProviderStepScreen title="Model">
+        <FormSectionSkeleton rows={4} label="Loading models" />
+      </ProviderStepScreen>
+    );
+  }
+  if (kind === null) {
+    return changeOnly ? (
+      <RouteExit />
+    ) : (
       <Redirect
         href={{ pathname: "/agent/[name]/provider/choose", params: { name } }}
       />

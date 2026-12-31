@@ -17,7 +17,10 @@ import {
   scenarioInputs,
   shotFingerprint,
 } from "./harness/freshness";
-import { installGatewayMocks } from "./harness/http-fixtures";
+import {
+  installGatewayMocks,
+  installGuestRefusals,
+} from "./harness/http-fixtures";
 import { installNativeStub } from "./harness/native-stub";
 import { installReadiness, waitForReadiness } from "./harness/readiness";
 import { preparePageScroll, scrollPage } from "./harness/page-scroll";
@@ -105,7 +108,7 @@ async function installState(
   page: Page,
   state: ScenarioState,
   desktop: boolean,
-): Promise<void> {
+): Promise<string[]> {
   if (desktop) {
     await installNativeStub(page, {
       platform: state.native?.platform,
@@ -121,6 +124,10 @@ async function installState(
   await installReadiness(page);
   await installSyncSocket(page, state.sync);
   await installGatewayMocks(page, state.routes ?? []);
+  const refused =
+    state.sync?.gateway?.access === "guest"
+      ? await installGuestRefusals(page)
+      : [];
   if (state.chatSocket) {
     await installChatSocket(
       page,
@@ -128,6 +135,7 @@ async function installState(
       state.chatSocket.events,
     );
   }
+  return refused;
 }
 
 // Reduced motion and stable pixels gate capture, not assertions on the UI.
@@ -148,7 +156,11 @@ for (const scenario of registry.scenarios) {
     const darkWanted = dark !== null && scenarioOnPlatform(scenario, dark);
     const inputs = await scenarioInputs(scenario.id, scenario);
     const state = definition.state ?? {};
-    await installState(page, state, platform.frame === "desktop-window");
+    const refused = await installState(
+      page,
+      state,
+      platform.frame === "desktop-window",
+    );
     await page.coverage.startJSCoverage({ resetOnNavigation: false });
     await page.goto(state.route ?? "/new");
     await waitForReadiness(page);
@@ -172,6 +184,7 @@ for (const scenario of registry.scenarios) {
         await shoot(page, dark, name);
       }
     }
+    expect(refused, "a guest page asked for a refused route").toEqual([]);
     const coverage = await page.coverage.stopJSCoverage();
     const executed = coverageSources(coverage);
     await putShotRecord(testInfo.project.name, scenario.screenshot, {

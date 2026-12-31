@@ -4,9 +4,10 @@ import { AuthSheet } from "@/components/auth-sheet";
 import { Button } from "@/components/ui/Button";
 import { Text } from "@/components/ui/Typography";
 import { usePreferences } from "@/preferences/PreferencesProvider";
+import { OperatorOnly } from "@/session/operator-only";
 import { useSession } from "@/session/SessionProvider";
 
-export default function NewAgentScreen() {
+function NewAgent() {
   const { connection } = useSession();
   const { colors } = usePreferences();
   const webUrl = connection
@@ -35,6 +36,14 @@ export default function NewAgentScreen() {
         </Button>
       </View>
     </AuthSheet>
+  );
+}
+
+export default function NewAgentScreen() {
+  return (
+    <OperatorOnly>
+      <NewAgent />
+    </OperatorOnly>
   );
 }
 

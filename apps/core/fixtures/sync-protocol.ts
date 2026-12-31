@@ -76,8 +76,10 @@ export const syncProtocolFixtures = {
       "scope": "gateway",
       "type": "state",
       "value": {
+        "access": "operator",
         "autoUpdate": true,
         "channel": "stable",
+        "guestMode": true,
         "lan": {
           "exposed": false,
           "url": null
@@ -178,8 +180,10 @@ export const syncProtocolFixtures = {
         }
       ],
       "gateway": {
+        "access": "operator",
         "autoUpdate": true,
         "channel": "stable",
+        "guestMode": true,
         "lan": {
           "exposed": false,
           "url": null

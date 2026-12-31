@@ -85,6 +85,9 @@ export interface GatewayOperation {
   error: string | null;
 }
 
+// Who this client's credential acts as: the operator manages the gateway, a guest uses its agents.
+export type GatewayAccess = "operator" | "guest";
+
 export interface GatewayInfo {
   version: string;
   channel: ReleaseChannel;
@@ -102,6 +105,11 @@ export interface GatewayInfo {
   // older gateways, so readers treat undefined as 0 / null.
   userNotificationsSeenAt?: number;
   lastUserNotificationAt?: number | null;
+  // Absent on older gateways, so readers treat undefined as "operator".
+  access?: GatewayAccess;
+  // Whether the gateway runs in guest mode, told to the operator: to a guest, `access` says it.
+  // Sent only when true, so readers treat undefined as false.
+  guestMode?: boolean;
 }
 
 export interface AgentNode {

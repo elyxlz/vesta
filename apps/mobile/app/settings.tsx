@@ -94,6 +94,7 @@ export default function SettingsScreen() {
   const queryClient = useQueryClient();
   const session = useSession();
   const roster = useRoster();
+  const operator = roster.access === "operator";
   const controller = use(ControllerContext);
   const { self: thisDevice, others: otherDevices } = splitSelfDevice(
     roster.devices,
@@ -116,7 +117,7 @@ export default function SettingsScreen() {
       ]);
       return { info, settings };
     },
-    enabled: session.status === "connected",
+    enabled: session.status === "connected" && operator,
   });
   // The check just asks vestad to refresh; the fresh updateAvailable/latestVersion land in the
   // replica (roster) as a /sync gateway delta, so the UI reads them from there, never the POST body.
@@ -345,48 +346,54 @@ export default function SettingsScreen() {
               label="Status"
               value={roster.reachable ? "connected" : "reconnecting"}
             />
-            <FormRow
-              label="Host"
-              value={
-                session.connection
-                  ? new URL(session.connection.url).hostname
-                  : ""
-              }
-            />
+            {operator ? (
+              <FormRow
+                label="Host"
+                value={
+                  session.connection
+                    ? new URL(session.connection.url).hostname
+                    : ""
+                }
+              />
+            ) : null}
             <FormRow
               label="Version"
               value={roster.gatewayVersion ?? "unknown"}
             />
-            <FormRow
-              label="Release channel"
-              detail="Choose Stable releases or opt into prerelease builds."
-              value={titleCaseChannel(gateway.data?.settings.channel)}
-              trailing={
-                gatewaySettings.isPending &&
-                gatewaySettings.variables?.channel ? (
-                  <LoadingSpinner size="small" />
-                ) : undefined
-              }
-              onPress={
-                gatewayControlsDisabled
-                  ? undefined
-                  : () => setActivePicker("channel")
-              }
-            />
-            <SwitchRow
-              label="Automatic updates"
-              detail="Install new gateway releases automatically in the background."
-              value={gateway.data?.settings.auto_update ?? false}
-              disabled={gatewayControlsDisabled}
-              onValueChange={(auto_update) =>
-                gatewaySettings.mutate({ auto_update })
-              }
-            />
+            {operator ? (
+              <>
+                <FormRow
+                  label="Release channel"
+                  detail="Choose Stable releases or opt into prerelease builds."
+                  value={titleCaseChannel(gateway.data?.settings.channel)}
+                  trailing={
+                    gatewaySettings.isPending &&
+                    gatewaySettings.variables?.channel ? (
+                      <LoadingSpinner size="small" />
+                    ) : undefined
+                  }
+                  onPress={
+                    gatewayControlsDisabled
+                      ? undefined
+                      : () => setActivePicker("channel")
+                  }
+                />
+                <SwitchRow
+                  label="Automatic updates"
+                  detail="Install new gateway releases automatically in the background."
+                  value={gateway.data?.settings.auto_update ?? false}
+                  disabled={gatewayControlsDisabled}
+                  onValueChange={(auto_update) =>
+                    gatewaySettings.mutate({ auto_update })
+                  }
+                />
+              </>
+            ) : null}
           </FormSection>
           <FormSection
             actions={
               <ButtonGroup>
-                {updateAvailable ? (
+                {!operator ? null : updateAvailable ? (
                   <Card style={styles.updateCard}>
                     <View style={styles.updateCardText}>
                       <Text
@@ -435,25 +442,29 @@ export default function SettingsScreen() {
                           : "Check for updates"}
                   </Button>
                 )}
-                <Button
-                  variant="card"
-                  onPress={() => router.push("/gateway-logs")}
-                >
-                  View gateway logs
-                </Button>
+                {operator ? (
+                  <Button
+                    variant="card"
+                    onPress={() => router.push("/gateway-logs")}
+                  >
+                    View gateway logs
+                  </Button>
+                ) : null}
                 <Button
                   variant="card"
                   onPress={() => router.push("/switch-gateway")}
                 >
                   Switch gateway
                 </Button>
-                <Button
-                  variant="card"
-                  loading={gatewayRestart.isPending}
-                  onPress={confirmGatewayRestart}
-                >
-                  Restart gateway
-                </Button>
+                {operator ? (
+                  <Button
+                    variant="card"
+                    loading={gatewayRestart.isPending}
+                    onPress={confirmGatewayRestart}
+                  >
+                    Restart gateway
+                  </Button>
+                ) : null}
               </ButtonGroup>
             }
           />

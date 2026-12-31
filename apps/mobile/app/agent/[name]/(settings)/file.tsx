@@ -14,6 +14,7 @@ import { Card } from "@/components/ui/Card";
 import { ErrorState, LoadingState } from "@/components/ui/States";
 import { Text, TextInput } from "@/components/ui/Typography";
 import { usePreferences } from "@/preferences/PreferencesProvider";
+import { OperatorOnly } from "@/session/operator-only";
 import { useSession } from "@/session/SessionProvider";
 
 function fileName(path: string): string {
@@ -134,7 +135,7 @@ export default function AgentFileScreen() {
   const parameters = useLocalSearchParams<{ path?: string }>();
   const path = typeof parameters.path === "string" ? parameters.path : "";
   return (
-    <>
+    <OperatorOnly>
       {process.env.EXPO_OS === "ios" ? (
         <>
           <SheetTitle>{fileName(path)}</SheetTitle>
@@ -143,7 +144,7 @@ export default function AgentFileScreen() {
       ) : null}
       <SheetChrome title={fileName(path)} closeLabel="Close file" />
       <AgentFileContent />
-    </>
+    </OperatorOnly>
   );
 }
 

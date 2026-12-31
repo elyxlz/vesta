@@ -27,6 +27,7 @@ export type {
   DeviceKind,
   DevicePlace,
   DevicePosition,
+  GatewayAccess,
   GatewayInfo,
   GatewayOperation,
   RateLimitedInfo,
@@ -276,6 +277,10 @@ export {
   agentStatusKind,
   agentStatusLabel,
   formatResetTime,
+  guestChatLine,
+  hostSignInLine,
+  isGuestGateway,
+  selectServesGuests,
 } from "./agent-status/agent-status";
 export type { OrbVisualState } from "./agent-status/agent-status";
 

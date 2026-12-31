@@ -345,6 +345,38 @@ async function installRoute(page: Page, fixture: RouteFixture): Promise<void> {
   });
 }
 
+// What a gateway answers a guest; every other gateway route is refused. The Rust gate owns the
+// policy, and this list only has to notice a page that asks for more.
+const GUEST_ROUTES = [
+  /^(GET|HEAD) \/(health|notifications|gateway\/(info|settings))$/,
+  /^POST \/(auth\/\w+|notifications\/seen)$/,
+  /^PUT \/devices\/[^/]+\/context$/,
+  /^GET \/agents\/[^/]+(\/(provider|provider\/models|config|history))?$/,
+  /^POST \/agents\/[^/]+\/(start|stop|restart|services\/[^/]+\/keys)$/,
+  /^PATCH \/agents\/[^/]+\/provider$/,
+  /^PUT \/agents\/[^/]+\/config$/,
+  /^\w+ \/agents\/[^/]+\/(app-chat|voice|dashboard)(\/|$)/,
+];
+
+// Refuses a guest's other requests as the gateway does, over any fixture for them, and returns the
+// list of what it refused, which the capture requires to stay empty.
+export async function installGuestRefusals(page: Page): Promise<string[]> {
+  const refused: string[] = [];
+  await page.route(`${GATEWAY_ORIGIN}/**`, (route) => {
+    const request = route.request();
+    const call = `${request.method()} ${new URL(request.url()).pathname}`;
+    if (GUEST_ROUTES.some((allowed) => allowed.test(call))) {
+      return route.fallback();
+    }
+    refused.push(call);
+    return route.fulfill({
+      status: 403,
+      json: { error: "not available to a guest" },
+    });
+  });
+  return refused;
+}
+
 export async function installGatewayMocks(
   page: Page,
   routes: RouteFixture[],

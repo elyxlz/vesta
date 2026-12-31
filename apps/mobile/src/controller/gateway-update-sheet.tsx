@@ -2,7 +2,6 @@ import { useState } from "react";
 import { StyleSheet, View } from "react-native";
 import {
   dismissGatewayUpdate,
-  gatewayOperationLabel,
   triggerGatewayUpdate,
   type GatewayOperation,
 } from "@vesta/core";
@@ -13,32 +12,28 @@ import { Button } from "@/components/ui/Button";
 import { Text } from "@/components/ui/Typography";
 import { unregisterCurrentMobileDevice } from "@/notifications/PushCoordinator";
 import { usePreferences } from "@/preferences/PreferencesProvider";
+import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
 import { useGatewayOperation } from "./gateway-operation-context";
+import { landingCopy, operationCopy } from "./gateway-operation-model";
 
 // One sheet over the brand hero for everything the gateway does to itself: the update it needs,
 // the operation while it runs, and the moment it lands. The gate keeps it presented throughout.
 export function GatewayUpdateSheet() {
   const { operation, updatedTo, restarted } = useGatewayOperation();
+  const { access } = useRoster();
   if (operation !== null) return <OperationBody operation={operation} />;
   if (updatedTo !== null || restarted) {
     return (
-      <LandingBody
-        title={
-          updatedTo === null ? "Gateway restarted" : `Updated to v${updatedTo}`
-        }
-        detail={
-          updatedTo === null
-            ? "Everything is back and your agents are connected."
-            : "Your gateway is running the new version."
-        }
-      />
+      <AuthSheet gap={20}>
+        <SheetCopy {...landingCopy(updatedTo, access)} />
+      </AuthSheet>
     );
   }
   return <UpdateNeededBody />;
 }
 
-function SheetCopy({ title, detail }: { title: string; detail: string }) {
+function SheetCopy({ title, detail }: { title: string; detail?: string }) {
   const { colors } = usePreferences();
   return (
     <View style={styles.copy}>
@@ -49,43 +44,22 @@ function SheetCopy({ title, detail }: { title: string; detail: string }) {
       >
         {title}
       </Text>
-      <Text style={[styles.detail, { color: colors.secondaryText }]}>
-        {detail}
-      </Text>
+      {detail ? (
+        <Text style={[styles.detail, { color: colors.secondaryText }]}>
+          {detail}
+        </Text>
+      ) : null}
     </View>
   );
-}
-
-function operationCopy(operation: GatewayOperation): {
-  title: string;
-  detail: string;
-} {
-  if (operation.phase === "failed") {
-    return {
-      title: "Update didn’t finish",
-      detail:
-        operation.error ??
-        "Something stopped the update. Your agents are untouched.",
-    };
-  }
-  if (operation.kind === "restart") {
-    return {
-      title: "Restarting gateway",
-      detail: "Your agents keep running. This takes a few seconds.",
-    };
-  }
-  return {
-    title: `Updating to v${operation.targetVersion ?? ""}`,
-    detail: "Each agent is backed up first, so this can take a few minutes.",
-  };
 }
 
 function OperationBody({ operation }: { operation: GatewayOperation }) {
   const { colors } = usePreferences();
   const { api } = useSession();
+  const { access } = useRoster();
   const [retrying, setRetrying] = useState(false);
   const failed = operation.phase === "failed";
-  const { title, detail } = operationCopy(operation);
+  const { title, detail, progress } = operationCopy(operation, access);
 
   // The flag covers only the request itself; once vestad answers, the operation's phase owns this
   // sheet. A granted retry that kept the flag would leave a second failure's retry stuck.
@@ -127,7 +101,7 @@ function OperationBody({ operation }: { operation: GatewayOperation }) {
         >
           <LoadingSpinner size="small" color={colors.interactive} />
           <Text style={[styles.statusText, { color: colors.tertiaryText }]}>
-            {gatewayOperationLabel(operation)}
+            {progress}
           </Text>
         </View>
       )}
@@ -135,19 +109,14 @@ function OperationBody({ operation }: { operation: GatewayOperation }) {
   );
 }
 
-function LandingBody({ title, detail }: { title: string; detail: string }) {
-  return (
-    <AuthSheet gap={20}>
-      <SheetCopy title={title} detail={detail} />
-    </AuthSheet>
-  );
-}
-
 // The gateway update is complete when the sync socket reconnects and accepts the app version.
 // The socket's reconnect backoff is the retry cadence, so the update action does not reconnect it.
+// A guest cannot update the gateway, so their way on is the operator or another gateway.
 function UpdateNeededBody() {
   const { colors } = usePreferences();
   const { api, disconnect } = useSession();
+  const { access } = useRoster();
+  const operator = access === "operator";
   const [updating, setUpdating] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
@@ -170,19 +139,32 @@ function UpdateNeededBody() {
 
   return (
     <AuthSheet gap={20}>
-      <SheetCopy
-        title="Update your gateway"
-        detail="This version of the app needs a newer gateway. The update takes a few minutes and keeps your agents as they are."
-      />
+      {operator ? (
+        <SheetCopy
+          title="Update your gateway"
+          detail="This version of the app needs a newer gateway. The update takes a few minutes and keeps your agents as they are."
+        />
+      ) : (
+        <SheetCopy
+          title="This gateway needs an update."
+          detail={
+            access === "guest"
+              ? "Contact the person who gave you your link."
+              : undefined
+          }
+        />
+      )}
       <View style={styles.actions}>
-        <Button
-          loading={updating}
-          loadingLabel="Updating…"
-          disabled={disconnecting}
-          onPress={handleUpdate}
-        >
-          Update gateway
-        </Button>
+        {operator ? (
+          <Button
+            loading={updating}
+            loadingLabel="Updating…"
+            disabled={disconnecting}
+            onPress={handleUpdate}
+          >
+            Update gateway
+          </Button>
+        ) : null}
         {/* Keep disconnect available after an update starts. The gateway may return success when
             it is already current, which leaves this sheet open and the connection reachable. */}
         <Button
@@ -200,7 +182,11 @@ function UpdateNeededBody() {
       <ConfirmDialog
         visible={confirmingDisconnect}
         title="Disconnect from gateway?"
-        message="You can reconnect using your account or tunnel link."
+        message={
+          operator
+            ? "You can reconnect using your account or tunnel link."
+            : "You can reconnect with your gateway link at any time."
+        }
         confirmLabel="Disconnect"
         destructive
         onConfirm={performDisconnect}

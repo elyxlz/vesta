@@ -2,6 +2,7 @@ import { SheetTitle } from "@/components/sheet-title";
 import LogsPage from "@/agent/LogsPage";
 import { NativeSheetCloseButton } from "@/components/native-sheet-close-button";
 import { SheetChrome } from "@/components/sheet-chrome";
+import { OperatorOnly } from "@/session/operator-only";
 
 function LogsContent() {
   return (
@@ -19,5 +20,9 @@ function LogsContent() {
 }
 
 export default function LogsScreen() {
-  return <LogsContent />;
+  return (
+    <OperatorOnly>
+      <LogsContent />
+    </OperatorOnly>
+  );
 }

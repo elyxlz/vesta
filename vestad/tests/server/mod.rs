@@ -11,6 +11,7 @@ mod auth;
 mod backup;
 mod egress;
 mod gateway_update;
+mod guest_mode;
 mod health;
 mod layout;
 mod lifecycle;

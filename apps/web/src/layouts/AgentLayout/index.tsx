@@ -66,6 +66,7 @@ function AgentLayoutInner() {
   const isMobile = useIsMobile();
   const chatCollapsedAgents = usePreferences((s) => s.chatCollapsed);
   const { name } = useSelectedAgent();
+  const { isGuest } = useGateway();
   // The user's collapse choice persists per agent; the mobile swipe view forces
   // collapsed without storing it, so a phone-sized window never overwrites the
   // desktop preference. The choice made in this session is keyed by agent, so a
@@ -122,11 +123,13 @@ function AgentLayoutInner() {
                 />
               )}
             </div>
-            <Activity mode={subpage === "logs" ? "visible" : "hidden"}>
-              <div className="absolute inset-0 flex flex-col">
-                <Console fullscreen />
-              </div>
-            </Activity>
+            {!isGuest && (
+              <Activity mode={subpage === "logs" ? "visible" : "hidden"}>
+                <div className="absolute inset-0 flex flex-col">
+                  <Console fullscreen />
+                </div>
+              </Activity>
+            )}
             <Activity mode={subpage === "settings" ? "visible" : "hidden"}>
               <div className="absolute inset-0 flex flex-col">
                 <div className="flex min-h-0 flex-1 flex-col">
@@ -136,7 +139,7 @@ function AgentLayoutInner() {
             </Activity>
           </div>
         </AgentLogStreamProvider>
-        <AgentIslandModals />
+        {!isGuest && <AgentIslandModals />}
       </AgentSocketProvider>
     </VoiceStoreEffects>
   );

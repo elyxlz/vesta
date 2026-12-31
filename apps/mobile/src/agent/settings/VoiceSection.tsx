@@ -15,6 +15,7 @@ import { FormRow, SwitchRow } from "@/components/ui/Form";
 import { EmptyState, ErrorState, LoadingState } from "@/components/ui/States";
 import { Quote, Text } from "@/components/ui/Typography";
 import { usePreferences } from "@/preferences/PreferencesProvider";
+import { useRoster } from "@/session/RosterProvider";
 
 const DOMAIN_TITLES: Record<VoiceDomain, string> = {
   stt: "Speech to text",
@@ -45,6 +46,7 @@ function DomainCard({
   domain,
   status,
   about,
+  guest,
   onChange,
   busy,
 }: {
@@ -52,6 +54,8 @@ function DomainCard({
   status: VoiceStatus;
   // What the role does, for a role the user must choose with care.
   about?: ReactNode;
+  // A guest neither switches the provider nor sees its usage, and gets no card to set one up.
+  guest: boolean;
   onChange: (change: VoiceChange, onSettled?: () => void) => void;
   busy: boolean;
 }) {
@@ -59,6 +63,7 @@ function DomainCard({
   const title = DOMAIN_TITLES[domain];
   const connected = status.connected ?? [];
   const live = status.configured && status.enabled !== false;
+  if (guest && !status.configured) return null;
   // With two or more providers connected to the role, the card offers the switch.
   const chooseProvider = () => {
     Alert.alert("Provider", `Choose who does ${title.toLowerCase()}.`, [
@@ -95,14 +100,14 @@ function DomainCard({
         disabled={!status.configured || busy}
         onValueChange={(value) => onChange({ type: "enabled", domain, value })}
       />
-      {live && connected.length > 1 ? (
+      {live && !guest && connected.length > 1 ? (
         <FormRow
           label="Provider"
           value={status.provider ?? undefined}
           onPress={chooseProvider}
         />
       ) : null}
-      {live && domain !== "judge" ? (
+      {live && !guest && domain !== "judge" ? (
         <UsageRow domain={domain} provider={status.provider} />
       ) : null}
       {live
@@ -130,10 +135,18 @@ export function VoiceSection() {
   const { settings, hasVoiceService } = useVoiceSettings();
   const change = useVoiceChange();
   const { colors } = usePreferences();
+  const guest = useRoster().access === "guest";
   const apply = (next: VoiceChange, onSettled?: () => void) =>
     change.mutate(next, { onSettled });
 
-  if (!hasVoiceService) {
+  const roles = settings.data;
+  const noneForGuest =
+    guest &&
+    roles !== undefined &&
+    !roles.stt.configured &&
+    !roles.tts.configured &&
+    !roles.judge?.configured;
+  if (!hasVoiceService || noneForGuest) {
     return (
       <EmptyState
         title="Voice is not set up yet"
@@ -170,12 +183,14 @@ export function VoiceSection() {
       <DomainCard
         domain="stt"
         status={stt}
+        guest={guest}
         busy={change.isPending}
         onChange={apply}
       />
       <DomainCard
         domain="tts"
         status={tts}
+        guest={guest}
         busy={change.isPending}
         onChange={apply}
       />
@@ -183,6 +198,7 @@ export function VoiceSection() {
         <DomainCard
           domain="judge"
           status={judge}
+          guest={guest}
           about={
             <>
               While a reply plays, the judge decides who your words are for: a

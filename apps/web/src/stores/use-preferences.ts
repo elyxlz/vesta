@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import type { GatewayAccess } from "@vesta/core";
 
 // How the mic is triggered. Both dictate; "hold" confirms on release, "toggle" waits for
 // the confirm button.
@@ -27,6 +28,9 @@ export interface Preferences {
   lastAgent: string | null;
   // The gateway version whose release notes this browser has seen.
   whatsNewLastSeen: string | null;
+  // Who the user is on the gateway this device last reached, so an operator keeps their screen
+  // while it is down. A new connect link clears it.
+  gatewayAccess: { url: string; access: GatewayAccess } | null;
 }
 
 interface PreferencesState extends Preferences {
@@ -44,6 +48,7 @@ const DEFAULTS: Preferences = {
   dashboardView: [],
   lastAgent: null,
   whatsNewLastSeen: null,
+  gatewayAccess: null,
 };
 
 // LEGACY(remove-when: MIN_SUPPORTED_CLIENT_VERSION is above 0.2.17): the values a device stored
@@ -87,6 +92,7 @@ function legacyPreferences(): Preferences {
     dashboardView: [],
     lastAgent: localStorage.getItem("vesta:last-agent"),
     whatsNewLastSeen: localStorage.getItem("vesta:whats-new-last-seen"),
+    gatewayAccess: null,
   };
 }
 

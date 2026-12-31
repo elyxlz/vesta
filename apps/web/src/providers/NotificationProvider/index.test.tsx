@@ -195,6 +195,33 @@ const toastCases: ToastCase[] = [
     expected: [],
   },
   {
+    name: "gives an agent status its server title and its body",
+    kind: "agent_status",
+    focused: false,
+    chatting: "ada",
+    title: "ada is paused",
+    body: "You do not need to do anything.",
+    expected: [
+      { title: "ada is paused", body: "You do not need to do anything." },
+    ],
+  },
+  {
+    name: "gives an agent status its title when the body is empty",
+    kind: "agent_status",
+    focused: false,
+    title: "ada is available again",
+    body: "",
+    expected: [{ title: "ada is available again", body: "" }],
+  },
+  {
+    name: "does not toast an agent status while focused",
+    kind: "agent_status",
+    focused: true,
+    title: "ada is paused",
+    body: "",
+    expected: [],
+  },
+  {
     name: "toasts a needs-user alert with the server title even while focused",
     kind: "needs_user",
     focused: true,

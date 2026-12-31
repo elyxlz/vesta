@@ -14,10 +14,26 @@ mod app_static;
 mod auth;
 mod backup;
 mod channel;
+mod claude_account;
+mod claude_credential;
+mod claude_errors;
+mod claude_guard;
+mod claude_relay;
+#[cfg(test)]
+mod claude_relay_tests;
+mod claude_residue;
 mod device_registry;
 mod docker;
 mod egress;
 mod egress_net;
+mod guest_access;
+#[cfg(test)]
+mod guest_access_tests;
+#[cfg(test)]
+mod fake_docker;
+mod guest_mode;
+mod guest_net;
+mod guest_report;
 mod host_settings_cli;
 mod jwt;
 mod lifecycle;
@@ -38,6 +54,7 @@ mod state;
 mod status;
 mod sync;
 mod systemd;
+mod text;
 mod time_utils;
 mod tunnel;
 mod types;
@@ -49,6 +66,7 @@ mod user_notifications;
 mod vendored_bin;
 mod vesta_cloud;
 
+use guest_mode::api_key as read_api_key;
 use status::{paint, AgentEntry, Status, TunnelStatus};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
@@ -132,6 +150,11 @@ enum Command {
     DockerSocket {
         #[command(subcommand)]
         action: host_settings_cli::HostSettingAction,
+    },
+    /// Show or change guest mode, for a gateway you run on your machine for someone else
+    GuestMode {
+        #[command(subcommand)]
+        action: host_settings_cli::GuestModeAction,
     },
     /// Export an agent to a portable bundle file (credentials are stripped)
     Export {
@@ -251,6 +274,7 @@ fn import_from_file(
         vestad_port: read_port_file(config).unwrap_or(0),
         vestad_tunnel: tunnel::get_tunnel_config(config).map(|tc| tc.url()),
         vestad_lan_url: Status::load(config).and_then(|s| s.lan_url),
+        guest_mode: guest_mode::enabled(),
     };
     let code_dir =
         agent_code::ensure_agent_code(config).map_err(|e| format!("failed to populate agent code: {e}"))?;
@@ -271,12 +295,13 @@ fn import_from_file(
         ))
         .map_err(|e| format!("import failed: {e}"))?;
 
-    let mut settings = settings::load_settings();
-    let entry = settings.agents.entry(outcome.name.clone()).or_default();
-    if let Some(manifest) = &outcome.manifest {
-        entry.user_desired = manifest.user_desired;
+    let wish = outcome.manifest.as_ref().map_or_default(|manifest| manifest.user_desired);
+    // A running gateway owns the settings, and its next save drops what another process wrote.
+    if !provision::tell_gateway_wish(config, &outcome.name, wish)? {
+        let mut settings = settings::load_settings();
+        settings.agents.entry(outcome.name.clone()).or_default().user_desired = wish;
+        settings::save_settings(&settings);
     }
-    settings::save_settings(&settings);
     Ok(Some(outcome))
 }
 
@@ -371,14 +396,6 @@ fn config_dir() -> std::path::PathBuf {
     paths::config_dir().unwrap_or_else(|| {
         die("couldn't find your home directory ($HOME) — vestad stores its config there")
     })
-}
-
-/// Read the stored API key from `<config>/api-key`, if present and non-empty.
-fn read_api_key(config: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(config.join("api-key"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// True iff this VM is managed by the vesta-cloud control plane.
@@ -643,6 +660,7 @@ fn run_server_foreground(port: Option<u16>, no_tunnel: bool, expose_lan: bool, f
                 port,
                 tunnel_url.as_deref(),
                 lan_url.as_deref(),
+                guest_mode::enabled(),
             );
             let user = std::env::var("USER")
                 .or_else(|_| std::env::var("LOGNAME"))
@@ -670,7 +688,7 @@ fn run_server_foreground(port: Option<u16>, no_tunnel: bool, expose_lan: bool, f
                 pid: std::process::id(),
             };
             status.persist(&config);
-            status.print_banner(&api_key);
+            status.print_banner(&config, &api_key);
 
             // Keep status.json honest: on a SUSTAINED tunnel outage the supervisor
             // flips the tunnel field to an error and back to enabled on recovery.
@@ -805,7 +823,11 @@ fn run_server_systemd(port: Option<u16>, no_tunnel: bool, expose_lan: bool, forc
         env!("CARGO_PKG_VERSION")
     );
     status::print_status_banner(&config, read_api_key(&config).as_deref());
-    eprintln!("scan the QR or open the link to create your first agent. manage with vestad status | logs | restart.");
+    // Guest mode has no QR, and the banner already says who uses which link.
+    if !guest_mode::enabled() {
+        eprintln!("scan the QR or open the link to create your first agent.");
+    }
+    eprintln!("manage with vestad status | logs | restart.");
 }
 
 /// Check Docker and install (or refresh) the systemd user unit. Asks nothing.
@@ -868,8 +890,11 @@ fn main() {
     settings::check_stored_settings().unwrap_or_else(|e| die(e));
     docker::export_docker_host();
 
-    // `provision` owns stdout for its one result line (the connect link), so its logs go to stderr.
-    let console: BoxMakeWriter = if matches!(cli.command, Some(Command::Provision { .. })) {
+    // These own stdout for their one result line (the connect link), so their logs go to stderr.
+    let console: BoxMakeWriter = if matches!(
+        cli.command,
+        Some(Command::Provision { .. } | Command::GuestMode { .. })
+    ) {
         BoxMakeWriter::new(std::io::stderr)
     } else {
         BoxMakeWriter::new(std::io::stdout)
@@ -1109,6 +1134,12 @@ fn main() {
                 Err(message) => die(message),
             }
         }
+
+        Command::GuestMode { action } => match host_settings_cli::run_guest_mode(action, &config_dir()) {
+            Ok(Some(line)) => println!("{line}"),
+            Ok(None) => {}
+            Err(message) => die(message),
+        },
 
         Command::Update => {
             let outcome = update::update_from_cli(channel::Channel::effective())

@@ -12,6 +12,7 @@ import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { useLayout } from "@/stores/use-layout";
 import { cn } from "@/lib/utils";
 import { ActionsCard } from "./ActionsCard";
@@ -34,7 +35,13 @@ import {
   TtsCard,
 } from "./VoiceSection";
 
-const NAV_ITEMS: { value: string; label: string; Icon: LucideIcon }[] = [
+interface NavItem {
+  value: string;
+  label: string;
+  Icon: LucideIcon;
+}
+
+const NAV_ITEMS: NavItem[] = [
   { value: "general", label: "general", Icon: Settings2 },
   { value: "provider", label: "provider", Icon: Cpu },
   { value: "voice", label: "voice", Icon: Mic },
@@ -43,6 +50,13 @@ const NAV_ITEMS: { value: string; label: string; Icon: LucideIcon }[] = [
   { value: "logs", label: "logs", Icon: ScrollText },
 ];
 
+// A guest has no files and no logs, and the provider tab holds the model alone.
+const GUEST_NAV_ITEMS: NavItem[] = NAV_ITEMS.filter(
+  ({ value }) => value !== "files" && value !== "logs",
+).map((item) =>
+  item.value === "provider" ? { ...item, label: "model" } : item,
+);
+
 // Filled active item, no bar/shadow/ring; subtle fill on hover.
 const NAV_ACTIVE =
   "hover:bg-accent/50 data-active:bg-accent data-active:text-accent-foreground data-active:shadow-none data-active:ring-0";
@@ -50,6 +64,8 @@ const NAV_ACTIVE =
 export function AgentSettings() {
   const navbarHeight = useLayout((s) => s.navbarHeight);
   const isMobile = useIsMobile();
+  const { isGuest } = useGateway();
+  const navItems = isGuest ? GUEST_NAV_ITEMS : NAV_ITEMS;
 
   // Keep a tab mounted once visited so its fetched state survives tab switches,
   // while staying lazy: a tab isn't mounted until first opened.
@@ -71,9 +87,13 @@ export function AgentSettings() {
         <ActionsCard />
         <ChatCard />
         <ServicesCard />
-        <BackupsCard />
-        <RenameCard />
-        <DeleteCard />
+        {!isGuest && (
+          <>
+            <BackupsCard />
+            <RenameCard />
+            <DeleteCard />
+          </>
+        )}
       </TabsContent>
 
       <TabsContent
@@ -106,21 +126,25 @@ export function AgentSettings() {
         <NotificationsCard />
       </TabsContent>
 
-      <TabsContent
-        value="files"
-        forceMount={keepAlive("files")}
-        className="data-[state=inactive]:hidden"
-      >
-        <FilesTab />
-      </TabsContent>
+      {!isGuest && (
+        <>
+          <TabsContent
+            value="files"
+            forceMount={keepAlive("files")}
+            className="data-[state=inactive]:hidden"
+          >
+            <FilesTab />
+          </TabsContent>
 
-      <TabsContent
-        value="logs"
-        forceMount={keepAlive("logs")}
-        className="data-[state=inactive]:hidden"
-      >
-        <LogsTab />
-      </TabsContent>
+          <TabsContent
+            value="logs"
+            forceMount={keepAlive("logs")}
+            className="data-[state=inactive]:hidden"
+          >
+            <LogsTab />
+          </TabsContent>
+        </>
+      )}
     </>
   );
 
@@ -154,7 +178,7 @@ export function AgentSettings() {
           >
             <Card size="sm" className="py-2.5">
               <TabsList className="w-full gap-0.5 bg-transparent p-0 px-2.5">
-                {NAV_ITEMS.map(({ value, label, Icon }) => (
+                {navItems.map(({ value, label, Icon }) => (
                   <TabsTrigger
                     key={value}
                     value={value}
@@ -185,7 +209,7 @@ export function AgentSettings() {
       {isMobile && (
         <div className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center px-4 pt-2 pb-[calc(1.75rem+env(safe-area-inset-bottom))]">
           <TabsList className="pointer-events-auto flex h-auto gap-1 rounded-3xl border border-border bg-popover p-1.5 shadow-md group-data-horizontal/tabs:h-auto">
-            {NAV_ITEMS.map(({ value, label, Icon }) => (
+            {navItems.map(({ value, label, Icon }) => (
               <TabsTrigger
                 key={value}
                 value={value}

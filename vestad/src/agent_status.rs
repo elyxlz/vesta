@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +16,7 @@ use crate::docker::{self, ListEntry};
 use crate::settings::ServiceEntry;
 use crate::state::{agent_write_guard, err_response, ok_json, SharedState};
 use crate::sync::{activity_state, notification_change, SyncHub};
+use crate::text::{truncate_chars, REPORTED_TEXT_MAX_CHARS};
 
 const POLL_INTERVAL_SECS: u64 = 3;
 
@@ -473,7 +475,7 @@ impl AgentStatusCache {
         operated: &HashSet<String>,
         gateway_operation_running: bool,
     ) -> Vec<(String, docker::AgentStatus)> {
-        if !self.observing.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.is_observing() {
             return Vec::new();
         }
         let mut stable = self
@@ -510,7 +512,7 @@ impl AgentStatusCache {
         operated: &HashSet<String>,
         gateway_operation_running: bool,
     ) -> Vec<(String, docker::RateLimitedWindow)> {
-        if !self.observing.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.is_observing() {
             return Vec::new();
         }
         let mut seen = self
@@ -543,6 +545,10 @@ impl AgentStatusCache {
             }
         }
         binding
+    }
+
+    fn is_observing(&self) -> bool {
+        self.observing.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn begin_observing(&self) {
@@ -618,6 +624,10 @@ impl AgentStatusCache {
 
     /// Notify subscribers that services changed for an agent.
     pub fn update_services(&self, all_services: &HashMap<String, HashMap<String, ServiceEntry>>) {
+        self.revs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|agent, revs| {
+            revs.retain(|service, _| all_services.get(agent).is_some_and(|services| services.contains_key(service)));
+            !revs.is_empty()
+        });
         self.services_tx.send_if_modified(|current| {
             if *current == *all_services {
                 return false;
@@ -739,6 +749,11 @@ impl AgentStatusCache {
             .cloned()
     }
 
+    /// Whether an agent is at rest. One that reports no activity is.
+    pub fn is_idle(&self, name: &str) -> bool {
+        self.subscribe_activity().borrow().get(name).is_none_or(|activity| activity == "idle")
+    }
+
     /// Drop the cached bridge IP (agent removed, or a resolve failed and the caller wants a
     /// clean retry next time rather than an indefinitely stale address).
     pub fn clear_bridge_ip(&self, agent: &str) {
@@ -798,8 +813,23 @@ fn tappable_agents(agents: &[ListEntry]) -> HashMap<String, u16> {
         .collect()
 }
 
-/// Repairs each proxied agent's sidecar-crash namespace drift. Lives in the poll, never a read
-/// path: the tap has no heartbeat for a sidecar-only restart, and a GET must never restart a
+/// True when a guest agent found down belongs up. Never during vestad's own boot or shutdown,
+/// which start and stop every agent themselves.
+async fn guest_agent_should_run(state: &SharedState, cache: &AgentStatusCache, name: &str) -> bool {
+    state.env_config.guest_mode
+        && cache.is_observing()
+        && state
+            .settings
+            .read()
+            .await
+            .agents
+            .get(name)
+            .is_none_or(|agent| agent.user_desired == crate::settings::UserDesired::Running)
+}
+
+/// Repairs the sidecar-crash namespace drift of each agent with a sidecar, and starts a guest agent
+/// that a restart of Docker left down. Lives in the poll,
+/// never a read path: the tap has no heartbeat for a sidecar-only restart, and a GET must never restart a
 /// container. The operation is registered before the repair is spawned, so the next poll's
 /// `cache.operation` check is the single-flight guard against restarting an agent twice.
 async fn repair_egress_drift(
@@ -810,15 +840,17 @@ async fn repair_egress_drift(
     agents: &[ListEntry],
     state: &SharedState,
 ) {
+    let guest_mode = state.env_config.guest_mode;
     for entry in agents {
-        if !crate::egress::proxy_configured(agents_dir, &entry.name)
+        if !(guest_mode || crate::egress::proxy_configured(agents_dir, &entry.name))
             || cache.operation(&entry.name).is_some()
             || rebuilding.is_rebuilding(&entry.name)
         {
             continue;
         }
         let cname = docker::container_name(&entry.name);
-        if !docker::egress_repair_needed(docker, &cname).await {
+        let should_run = guest_agent_should_run(state, cache, &entry.name).await;
+        if !docker::egress_repair_needed(docker, &cname, should_run).await {
             continue;
         }
         let operation = PublishedOperation::new(
@@ -835,7 +867,8 @@ async fn repair_egress_drift(
             // A user stop racing this repair must win: take the agent's write lock and
             // re-decide under it, so a stop that lands first is never undone by a restart.
             let _guard = agent_write_guard(&state, &agent_name).await;
-            if !docker::egress_repair_needed(&docker, &cname).await {
+            let should_run = guest_agent_should_run(&state, &cache, &agent_name).await;
+            if !docker::egress_repair_needed(&docker, &cname, should_run).await {
                 return;
             }
             docker::restart_into_sidecar(&docker, &agent_name, &cname).await;
@@ -843,6 +876,37 @@ async fn repair_egress_drift(
             // resolve picks it up instead of dialing the dead one indefinitely.
             cache.clear_bridge_ip(&agent_name);
         });
+    }
+}
+
+/// Tells each running guest sidecar the host's public addresses when they changed. `applied` holds
+/// what each filter has; a sidecar that starts takes the present ones by itself.
+async fn refresh_guest_filters(state: &SharedState, agents: &[ListEntry], applied: &mut HashMap<String, BTreeSet<Ipv4Addr>>) {
+    if !state.env_config.guest_mode {
+        return;
+    }
+    let addresses = match docker::host_public_addresses() {
+        Ok(addresses) => addresses,
+        Err(e) => {
+            tracing::warn!(error = %e, "the guest filters keep the host addresses they have");
+            return;
+        }
+    };
+    applied.retain(|name, _| agents.iter().any(|entry| entry.name == *name));
+    for entry in agents {
+        let sidecar = crate::egress::sidecar_name(&entry.name);
+        if applied.get(&entry.name) == Some(&addresses)
+            || state.rebuilding.is_rebuilding(&entry.name)
+            || docker::container_status(&state.docker, &sidecar).await != docker::ContainerStatus::Running
+        {
+            continue;
+        }
+        match docker::refuse_host_addresses(&sidecar, &addresses).await {
+            Ok(()) => {
+                applied.insert(entry.name.clone(), addresses.clone());
+            }
+            Err(e) => tracing::warn!(agent = %entry.name, error = %e, "the guest filter keeps the host addresses it has"),
+        }
     }
 }
 
@@ -862,6 +926,7 @@ pub fn spawn_agent_status_task(deps: AgentStatusTaskDeps) {
     let sync_hub = state.sync_hub.clone();
     tokio::spawn(async move {
         let mut agent_ws_handles: HashMap<String, AgentWsHandle> = HashMap::new();
+        let mut filter_addresses = HashMap::new();
         let (activity_event_tx, mut activity_event_rx) =
             tokio::sync::mpsc::channel::<(String, AgentUpdate)>(64);
 
@@ -870,6 +935,7 @@ pub fn spawn_agent_status_task(deps: AgentStatusTaskDeps) {
             let agents = list_agents(&docker, &http_client, &cache, &agents_dir, &rebuilding).await;
 
             repair_egress_drift(&docker, &cache, &agents_dir, &rebuilding, &agents, &state).await;
+            refresh_guest_filters(&state, &agents, &mut filter_addresses).await;
 
             // Lifecycle notifications come from vestad's authoritative agent list, never the
             // agent EventBus's thinking/idle activity. Each observed transition is routed into
@@ -1000,6 +1066,17 @@ fn apply_agent_update(cache: &AgentStatusCache, name: String, update: AgentUpdat
     }
 }
 
+/// The largest message an agent's tap may bring. The connect snapshot lists every pending
+/// notification by its id, so this has room for about 80,000 of them. A larger event ends the
+/// connection, and the snapshot of the next one lists it.
+const TAP_MESSAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn tap_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(TAP_MESSAGE_MAX_BYTES))
+        .max_frame_size(Some(TAP_MESSAGE_MAX_BYTES))
+}
+
 /// Connects to a single agent's WebSocket as a read-only tap, relays activity/timezone to the cache,
 /// and feeds the sync hub's notifications projection. Reconnects on failure.
 async fn agent_event_listener(
@@ -1040,7 +1117,7 @@ async fn agent_event_listener(
             None => format!("ws://{host}:{ws_port}/ws"),
         };
 
-        match tokio_tungstenite::connect_async(&url).await {
+        match tokio_tungstenite::connect_async_with_config(&url, Some(tap_config()), false).await {
             Ok((ws, _)) => {
                 delay_ms = RECONNECT_BASE_MS;
                 cache.set_tap_connected(&name, true);
@@ -1071,7 +1148,7 @@ async fn agent_event_listener(
                             .and_then(|config| config.get("timezone"))
                             .and_then(|value| value.as_str())
                         {
-                            let _ = tx.send((name.clone(), AgentUpdate::Timezone(zone.to_string()))).await;
+                            let _ = tx.send((name.clone(), AgentUpdate::Timezone(truncate_chars(zone, REPORTED_TEXT_MAX_CHARS)))).await;
                         }
                         if let Some(enabled) = parsed
                             .get("config")
@@ -1368,6 +1445,40 @@ mod tests {
         let cache = AgentStatusCache::new();
         cache.invalidate_service("agent1", "dashboard");
         assert_eq!(cache.service_revs()["agent1"]["dashboard"], 1);
+    }
+
+    #[tokio::test]
+    async fn the_tap_serves_an_agent_with_many_pending_notifications() {
+        const PENDING: usize = 50_000;
+        let ids: Vec<String> = (0..PENDING).map(|index| format!("1767225600000000-whatsapp-message-{index}")).collect();
+        let snapshot = serde_json::json!({"type": "snapshot", "state": "s".repeat(10_000), "notifications": {"pending": ids}});
+        let agent = axum::Router::new().fallback(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
+            ws.on_upgrade(|mut socket| async move {
+                let _ = socket.send(axum::extract::ws::Message::Text(snapshot.to_string().into())).await;
+                std::future::pending::<()>().await;
+            })
+        });
+        let port = crate::guest_access_tests::listen(agent).await;
+        let (hub, cache) = (Arc::new(SyncHub::new()), Arc::new(AgentStatusCache::new()));
+        cache.set_bridge_ip("ada", "127.0.0.1".into());
+        let mut pending = hub.subscribe_notifications();
+        let (updates, mut received) = tokio::sync::mpsc::channel(8);
+        let home = tempfile::tempdir().expect("tempdir");
+        let tap = tokio::spawn(agent_event_listener("ada".into(), port, home.path().into(), updates, hub.clone(), cache.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(20), pending.changed()).await.expect("a snapshot").expect("open");
+        assert!(cache.tap_connected("ada"));
+        assert_eq!(hub.pending_all()["ada"].len(), 1000);
+        let Some((_, AgentUpdate::Activity(state))) = received.recv().await else { panic!("the first update is the state") };
+        assert!(state.len() < 300);
+        tap.abort();
+    }
+
+    #[test]
+    fn the_rev_of_a_service_goes_with_the_service() {
+        let cache = AgentStatusCache::new();
+        cache.invalidate_service("agent1", "dashboard");
+        cache.update_services(&HashMap::new());
+        assert!(cache.service_revs().is_empty());
     }
 
     #[test]

@@ -19,14 +19,21 @@ export function UpdatesCard() {
     updateAvailable,
     gatewayOperation,
     checkForUpdate,
+    isOperator,
   } = useGateway();
   const appUpdate = useAppUpdate();
   const [checking, setChecking] = useState(false);
 
+  // A guest updates their own app and never the gateway, so in a browser nothing is left to show.
+  if (!isOperator && !appUpdate.supported) return null;
+
   const onCheck = async () => {
     setChecking(true);
     try {
-      await Promise.all([appUpdate.check(), checkForUpdate()]);
+      await Promise.all([
+        appUpdate.check(),
+        isOperator ? checkForUpdate() : undefined,
+      ]);
     } finally {
       setChecking(false);
     }
@@ -61,7 +68,7 @@ export function UpdatesCard() {
               <DesktopAction appUpdate={appUpdate} />
             </UpdateRow>
           )}
-          {reachable && (
+          {reachable && isOperator && (
             <UpdateRow label="Vesta gateway" version={gatewayVersion}>
               {updateAvailable || gatewayOperation !== null ? (
                 <UpdatePill />

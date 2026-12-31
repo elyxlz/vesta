@@ -31,7 +31,7 @@ from claude_agent_sdk.types import (
 from . import config as cfg
 from . import diagnostics, logger, sdk_parsing, state_store
 from . import models as vm
-from .helpers import get_constitution_path, get_memory_path
+from .helpers import get_constitution_path, get_memory_path, load_prompt
 from .provider import (
     OPENROUTER_SMALL_FAST_MODEL,
     is_terminal_provider_error,
@@ -658,9 +658,18 @@ def _openai_sdk_settings(provider: cfg.OpenAIConfig, state: vm.State) -> _SDKSet
     return env, _adaptive_thinking()
 
 
-def _claude_sdk_settings(provider: cfg.ClaudeConfig) -> _SDKSettings:
+def _claude_sdk_settings(provider: cfg.ClaudeConfig, state: vm.State) -> _SDKSettings:
     chosen = provider.max_context_tokens
     env = _context_cap_env(chosen) if chosen is not None else {}
+    if cfg.claude_token_held_by_gateway():
+        if state.claude_relay_url is None:
+            raise RuntimeError("Claude relay not started before building client options")
+        env["ANTHROPIC_BASE_URL"] = state.claude_relay_url
+        # With a base URL of its own, the CLI runs its background calls on the main model unless told.
+        auxiliary_model = cfg.provider_auxiliary_model(provider.kind)
+        if auxiliary_model is None:
+            raise RuntimeError(f"provider catalog has no auxiliary model for {provider.kind}")
+        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = auxiliary_model
     return env, provider.thinking
 
 
@@ -674,7 +683,7 @@ def _provider_sdk_settings(provider: cfg.Provider, state: vm.State) -> _SDKSetti
         return _kimi_sdk_settings(provider)
     if isinstance(provider, cfg.OpenAIConfig):
         return _openai_sdk_settings(provider, state)
-    return _claude_sdk_settings(provider)
+    return _claude_sdk_settings(provider, state)
 
 
 def _harness_model(provider: cfg.Provider) -> str:
@@ -690,13 +699,20 @@ def build_client_options(config: cfg.VestaConfig, state: vm.State) -> ClaudeAgen
         raise FileNotFoundError(f"MEMORY.md not found at {memory_path}, cannot start agent without it")
     system_prompt = memory_path.read_text()
 
-    # Constitution: a user-authored charter set from vestad and bind-mounted read-only,
-    # so the agent cannot edit it. Prepend it ahead of MEMORY.md when non-empty.
+    if config.guest_mode:
+        guest_prompt = load_prompt("guest_mode", config)
+        if guest_prompt is None:
+            raise FileNotFoundError(f"guest_mode.md not found in {config.core_prompts_dir}")
+        system_prompt = f"{guest_prompt.strip()}\n\n{system_prompt}"
+
+    # Constitution: a charter set from vestad and bind-mounted read-only, so the agent cannot
+    # edit it. In guest mode only the operator of the gateway can write it. Prepend it ahead of MEMORY.md when non-empty.
     constitution_path = get_constitution_path(config)
     if constitution_path.exists():
         constitution = constitution_path.read_text().strip()
         if constitution:
-            header = "# Constitution\n\nThe following was set by your user and is immutable. You cannot edit it.\n\n"
+            author = "the operator of this gateway" if config.guest_mode else "your user"
+            header = f"# Constitution\n\nThe following was set by {author} and is immutable. You cannot edit it.\n\n"
             system_prompt = f"{header}{constitution}\n\n{system_prompt}"
 
     # Personality voice: the shared rules + the active preset live in the personality skill

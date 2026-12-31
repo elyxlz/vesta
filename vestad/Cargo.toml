@@ -57,7 +57,7 @@ serde_yaml = "0.9"
 rand = "0.10"
 self-replace = "1"
 libc = "0.2"
-nix = { version = "0.31", features = ["fs"] }
+nix = { version = "0.31", features = ["fs", "net"] }
 futures-core = "0.3"
 futures-util = "0.3"
 async-stream = "0.3"

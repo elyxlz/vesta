@@ -174,3 +174,83 @@ describe("agentVisualStatus", () => {
     });
   });
 });
+
+describe("agentVisualStatus for a guest", () => {
+  const limited = { window: null, resetsAt: null };
+
+  it.each<{
+    name: string;
+    roster: Parameters<typeof agentVisualStatus>[0];
+    label: string;
+    orbState: string;
+  }>([
+    {
+      name: "an expired sign-in asks nothing of the guest",
+      roster: { status: "not_authenticated", operation: null },
+      label: "unavailable",
+      orbState: "attention",
+    },
+    {
+      name: "a missing sign-in reads the same",
+      roster: { status: "unprovisioned", operation: null },
+      label: "unavailable",
+      orbState: "attention",
+    },
+    {
+      name: "a rate limit with no reset time reads as paused",
+      roster: { status: "alive", operation: null, rateLimited: limited },
+      label: "paused",
+      orbState: "limited",
+    },
+    {
+      name: "an operation outranks the guest words",
+      roster: { status: "not_authenticated", operation: "backing_up" },
+      label: "backing up...",
+      orbState: "busy",
+    },
+    {
+      name: "a boot outranks a rate limit",
+      roster: {
+        status: "alive",
+        operation: null,
+        booting: true,
+        rateLimited: limited,
+      },
+      label: "waking up...",
+      orbState: "busy",
+    },
+    {
+      name: "every other status keeps its words",
+      roster: { status: "stopped", operation: null },
+      label: "stopped",
+      orbState: "off",
+    },
+  ])("$name", ({ roster, label, orbState }) => {
+    expect(agentVisualStatus(roster, "idle", "idle", "guest")).toEqual({
+      label,
+      orbState,
+    });
+  });
+
+  it("says when a rate-limited agent is back", () => {
+    const resetsAt = Math.round(Date.now() / 1000) + 2 * 3600;
+    const roster = {
+      status: "alive" as const,
+      operation: null,
+      rateLimited: { window: null, resetsAt },
+    };
+    expect(agentVisualStatus(roster, "idle", "idle", "guest").label).toBe(
+      "back in 2h",
+    );
+    expect(agentVisualStatus(roster, "idle", "idle", "operator")).toEqual(
+      agentVisualStatus(roster, "idle", "idle"),
+    );
+  });
+
+  it("keeps this client's own request above the guest words", () => {
+    const roster = { status: "not_authenticated" as const, operation: null };
+    expect(agentVisualStatus(roster, "starting", "idle", "guest").label).toBe(
+      "starting...",
+    );
+  });
+});

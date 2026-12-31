@@ -5,6 +5,10 @@ import type { AgentRow } from "@vesta/core";
 import type { LogEvent } from "@/lib/types";
 import { SelectedAgentProvider } from "@/providers/SelectedAgentProvider";
 import { ControllerContext } from "@/providers/ControllerProvider/context";
+import {
+  GatewayContext,
+  disconnectedValue,
+} from "@/providers/GatewayProvider/context";
 import { fakeAgentRow, fakeController } from "@/test/fake-controller";
 import { AgentLogStreamProvider } from "./index";
 import { useAgentLogSession } from "./context";
@@ -33,15 +37,17 @@ function Probe() {
 
 const { controller } = fakeController(null);
 
-function tree(agent: AgentRow, probe: boolean) {
+function tree(agent: AgentRow, probe: boolean, isGuest = false) {
   return (
-    <ControllerContext.Provider value={controller}>
-      <SelectedAgentProvider agent={agent}>
-        <AgentLogStreamProvider>
-          {probe ? <Probe /> : null}
-        </AgentLogStreamProvider>
-      </SelectedAgentProvider>
-    </ControllerContext.Provider>
+    <GatewayContext.Provider value={{ ...disconnectedValue, isGuest }}>
+      <ControllerContext.Provider value={controller}>
+        <SelectedAgentProvider agent={agent}>
+          <AgentLogStreamProvider>
+            {probe ? <Probe /> : null}
+          </AgentLogStreamProvider>
+        </SelectedAgentProvider>
+      </ControllerContext.Provider>
+    </GatewayContext.Provider>
   );
 }
 
@@ -65,6 +71,11 @@ describe("AgentLogStreamProvider", () => {
     expect(streamLogsMock).not.toHaveBeenCalled();
     rerender(tree(agentInfo("ada", "stopped"), true));
     expect(streamLogsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens no stream for a guest", () => {
+    render(tree(agentInfo("ada", "alive"), false, true));
+    expect(streamLogsMock).not.toHaveBeenCalled();
   });
 
   it("keeps the stream open after the consumer unmounts", () => {

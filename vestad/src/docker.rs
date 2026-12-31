@@ -10,7 +10,7 @@ use bollard::Docker;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub enum DockerError {
@@ -54,6 +54,12 @@ impl From<bollard::errors::Error> for DockerError {
     }
 }
 
+impl From<crate::claude_credential::CredentialError> for DockerError {
+    fn from(e: crate::claude_credential::CredentialError) -> Self {
+        DockerError::Failed(e.to_string())
+    }
+}
+
 /// The agent image registry repository. The tag is vestad's own version (see
 /// [`vesta_image`]), not a floating `:latest`, so the running agent image always
 /// matches the vestad binary and its embedded agent core. This keeps the channel a
@@ -82,6 +88,12 @@ const DOCKER_DAEMON_PING_RETRIES: usize = 10;
 const LABEL_MANAGED: &str = "vesta.managed";
 const LABEL_USER: &str = "vesta.user";
 const LABEL_AGENT_NAME: &str = "vesta.agent_name";
+/// The most a credentials file may take as a tar archive; a real one is under 2 KB.
+const CREDENTIAL_ARCHIVE_MAX_BYTES: usize = 64 * 1024;
+/// The most each place of `claude_account.rs` may take. The CLI keeps a few copies of its file.
+const ACCOUNT_ARCHIVE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const AGENT_CONFIG_PATH: &str = "/root/agent/data/config.json";
+const AGENT_CONFIG_ARCHIVE_MAX_BYTES: usize = 1024 * 1024;
 
 // --- Expected container config (single source of truth) ---
 
@@ -110,6 +122,19 @@ fn host_docker_internal_mapping() -> String {
 /// Marks an agent's egress sidecar and names the agent it serves. Deliberately not
 /// `LABEL_MANAGED`, so `list_managed_agents` never lists a sidecar as an agent.
 const LABEL_EGRESS_FOR: &str = "vesta.egress_for";
+/// Marks a sidecar that carries a guest agent's filter (`guest_net.rs`).
+const LABEL_GUEST_FILTER: &str = "vesta.guest_filter";
+/// What a FUSE mount inside an agent needs. A guest agent goes without it: it is enough to load a
+/// kernel program that sends packets around the filter.
+const FUSE_CAPABILITY: &str = "SYS_ADMIN";
+const GUEST_DROPPED_CAPABILITY: &str = "NET_RAW";
+/// Processes and threads of a guest agent. An agent at work (a CLI with subagents, two browsers, its
+/// daemons, a build that starts a thread for each core) stays in the low thousands.
+const GUEST_PIDS_LIMIT: i64 = 8192;
+/// The share of the host's memory a guest agent may take, in quarters. The rest keeps the host up.
+const GUEST_MEMORY_QUARTERS: i64 = 3;
+const FILTER_READY_TIMEOUT_SECS: u64 = 15;
+const FILTER_READY_POLL_MS: u64 = 100;
 /// Where the sidecar's TUN device comes from. A host without it cannot run the sidecar.
 pub(crate) const TUN_DEVICE: &str = "/dev/net/tun";
 /// Docker's network mode for a container that joins another container's network namespace.
@@ -160,18 +185,26 @@ pub(crate) async fn ensure_agent_network(
 /// other machines on the LAN can reach vestad), so agent-initiated calls (`register-service`,
 /// `user-notification`, health checks) always have a reachable address from inside a container.
 pub async fn resolve_docker_bridge_gateway(docker: &Docker) -> Result<std::net::Ipv4Addr, DockerError> {
+    resolve_network_gateway(docker, "bridge").await
+}
+
+/// The host's IPv4 address on a bridge network.
+async fn resolve_network_gateway(
+    docker: &Docker,
+    network: &str,
+) -> Result<std::net::Ipv4Addr, DockerError> {
     let inspect_opts = InspectNetworkOptionsBuilder::default().build();
-    let network = docker.inspect_network("bridge", Some(inspect_opts)).await?;
-    let gateway = network
+    docker
+        .inspect_network(network, Some(inspect_opts))
+        .await?
         .ipam
         .and_then(|ipam| ipam.config)
-        .and_then(|configs| configs.into_iter().find_map(|c| c.gateway))
-        .ok_or_else(|| {
-            DockerError::Failed("default bridge network has no gateway configured".to_string())
-        })?;
-    gateway.parse().map_err(|e| {
-        DockerError::Failed(format!("invalid default bridge gateway address {gateway}: {e}"))
-    })
+        .and_then(|configs| {
+            configs
+                .into_iter()
+                .find_map(|config| config.gateway?.parse().ok())
+        })
+        .ok_or_else(|| DockerError::Failed(format!("network {network} has no IPv4 gateway")))
 }
 
 /// The container's IP on its own agent network, as seen by `docker inspect`. An agent that
@@ -272,15 +305,16 @@ pub(crate) fn agent_container_cmd() -> Vec<String> {
 }
 
 const CONTAINER_STOP_TIMEOUT_SECS: i32 = 10;
+/// How long after its create a container that never started still belongs to what made it.
+const CONTAINER_MAKING_TIME: time::Duration = time::Duration::minutes(5);
 const CONTAINER_RESTART_TIMEOUT_SECS: i32 = 10;
 /// `docker rm --force` can return before the container name is actually released, and a transient
 /// daemon error can leave it present; poll-and-retry until it's gone so a follow-up create under the
 /// same name (`rebuild_agent`) can't collide. Bounded so a genuinely stuck removal fails loudly.
 const CONTAINER_REMOVE_MAX_ATTEMPTS: u32 = 5;
 const CONTAINER_REMOVE_POLL_MS: u64 = 200;
-/// Free space the Docker storage filesystem must have before vestad will rebuild or
-/// restart agent containers at startup. Below this, reconcile is skipped entirely so a
-/// full disk can't corrupt a container's writable layer (events.db, session) mid-restart.
+/// Free space the Docker storage filesystem keeps beside the new image of a rebuild, so a full
+/// disk can't corrupt a container's writable layer (events.db, session).
 const MIN_RECONCILE_DISK_BYTES: u64 = 500_000_000; // 500 MB
 const LOADED_IMAGE_PREFIX: &str = "Loaded image: ";
 
@@ -443,6 +477,7 @@ pub struct StatusJson {
 /// neither the window name nor the reset instant.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitedWindow {
+    #[serde(default, deserialize_with = "crate::text::reported")]
     pub window: Option<String>,
     pub resets_at: Option<i64>,
 }
@@ -662,6 +697,9 @@ pub async fn upload_to_container(
     Ok(())
 }
 
+/// The largest file vestad reads whole from a container; the agent rotates its log at 10 MB.
+const CONTAINER_FILE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 pub async fn download_from_container(
     docker: &Docker,
     cname: &str,
@@ -684,6 +722,10 @@ pub async fn download_from_container(
                 return None;
             }
         }
+        if bytes.len() > CONTAINER_FILE_MAX_BYTES {
+            tracing::warn!(container = %cname, path = %container_path, "the file is too large to read");
+            return None;
+        }
     }
 
     let mut archive = tar::Archive::new(bytes.as_slice());
@@ -698,6 +740,288 @@ pub async fn download_from_container(
     } else {
         Some(trimmed)
     }
+}
+
+/// What Docker gives for a path in a container, as a tar archive.
+enum Archive {
+    Missing,
+    /// Past the reader's limit, so that a file somebody filled inside the container cannot fill
+    /// vestad's memory.
+    TooLarge,
+    Read(Vec<u8>),
+}
+
+async fn read_archive(docker: &Docker, cname: &str, container_path: &str, max_bytes: usize) -> Result<Archive, DockerError> {
+    let options = DownloadFromContainerOptions { path: container_path.to_string() };
+    let mut stream = std::pin::pin!(docker.download_from_container(cname, Some(options)));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk.map_err(DockerError::from) {
+            Ok(data) => bytes.extend_from_slice(&data),
+            Err(DockerError::NotFound(_)) => return Ok(Archive::Missing),
+            Err(e) => return Err(e),
+        }
+        if bytes.len() > max_bytes {
+            return Ok(Archive::TooLarge);
+        }
+    }
+    Ok(Archive::Read(bytes))
+}
+
+/// Read a small text file of a container, `None` when it has none. One past `max_bytes` reads as
+/// empty text.
+async fn read_small_file(
+    docker: &Docker,
+    cname: &str,
+    container_path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, DockerError> {
+    let bytes = match read_archive(docker, cname, container_path, max_bytes).await? {
+        Archive::Missing => return Ok(None),
+        Archive::TooLarge => return Ok(Some(String::new())),
+        Archive::Read(bytes) => bytes,
+    };
+    let mut content = String::new();
+    let mut archive = tar::Archive::new(bytes.as_slice());
+    if let Some(Ok(mut entry)) = archive.entries().ok().and_then(|mut entries| entries.next()) {
+        if std::io::Read::read_to_string(&mut entry, &mut content).is_err() {
+            content.clear();
+        }
+    }
+    Ok(Some(content))
+}
+
+/// The agent's own config store, `None` when it has none yet.
+pub(crate) async fn read_agent_config(docker: &Docker, cname: &str) -> Result<Option<String>, DockerError> {
+    read_small_file(docker, cname, AGENT_CONFIG_PATH, AGENT_CONFIG_ARCHIVE_MAX_BYTES).await
+}
+
+/// The Claude sign-in in a container's credentials file, if it is a real one.
+pub(crate) async fn container_credential(
+    docker: &Docker,
+    cname: &str,
+) -> Result<Option<crate::claude_credential::ClaudeCredential>, DockerError> {
+    let file = read_container_credential(docker, cname).await?;
+    Ok(file.as_deref().and_then(crate::claude_credential::ClaudeCredential::in_container))
+}
+
+async fn read_container_credential(docker: &Docker, cname: &str) -> Result<Option<String>, DockerError> {
+    use crate::claude_credential::{CONTAINER_CREDENTIAL_DIR, CONTAINER_CREDENTIAL_FILE};
+    let path = format!("{CONTAINER_CREDENTIAL_DIR}/{CONTAINER_CREDENTIAL_FILE}");
+    read_small_file(docker, cname, &path, CREDENTIAL_ARCHIVE_MAX_BYTES).await
+}
+
+/// Whether a file of the CLI names the account of a sign-in.
+async fn container_names_account(docker: &Docker, cname: &str) -> Result<bool, DockerError> {
+    for place in crate::claude_account::places() {
+        match read_archive(docker, cname, &place, ACCOUNT_ARCHIVE_MAX_BYTES).await? {
+            Archive::TooLarge => return Ok(true),
+            Archive::Read(archive) if crate::claude_account::is_named_in(&archive) => return Ok(true),
+            Archive::Missing | Archive::Read(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a container holds any part of a Claude sign-in: the credential, or the account's name.
+async fn container_holds_sign_in(docker: &Docker, cname: &str) -> Result<bool, DockerError> {
+    Ok(container_credential(docker, cname).await?.is_some() || container_names_account(docker, cname).await?)
+}
+
+async fn remove_account(docker: &Docker, cname: &str) -> Result<(), DockerError> {
+    use crate::claude_account::{clean_archive, without_account, CONFIG_FILE, HOME};
+    let path = format!("{HOME}/{CONFIG_FILE}");
+    let config = read_small_file(docker, cname, &path, ACCOUNT_ARCHIVE_MAX_BYTES).await?.unwrap_or_default();
+    let archive = clean_archive(&without_account(&config))
+        .map_err(|e| DockerError::Failed(format!("tar of the clean claude files: {e}")))?;
+    let options = UploadToContainerOptions { path: HOME.to_string(), ..Default::default() };
+    docker.upload_to_container(cname, Some(options), bollard::body_full(Bytes::from(archive))).await?;
+    Ok(())
+}
+
+/// What a run of `seal_claude_credential` did.
+#[derive(Debug)]
+pub(crate) enum Seal {
+    /// The container held no part of a real sign-in.
+    Unchanged,
+    /// A real sign-in left the container. `claude_residue.rs` has what else still holds it.
+    Removed,
+    /// The container holds a real sign-in, and the move failed.
+    StillInside(DockerError),
+}
+
+/// Take the Claude sign-in of an agent out of its container: the credential goes to the gateway's
+/// own file and leaves the placeholder, and what the CLI wrote about the account goes. An error
+/// means that the container could not be read or checked.
+pub(crate) async fn seal_claude_credential(
+    docker: &Docker,
+    agents_dir: &std::path::Path,
+    name: &str,
+    cname: &str,
+) -> Result<Seal, DockerError> {
+    let in_container = read_container_credential(docker, cname).await?;
+    let is_real = in_container.as_deref().is_some_and(|file| crate::claude_credential::ClaudeCredential::in_container(file).is_some());
+    let holds_sign_in = is_real || container_names_account(docker, cname).await?;
+    match move_claude_sign_in(docker, agents_dir, name, cname, in_container.as_deref(), holds_sign_in).await {
+        Ok(true) => Ok(Seal::Removed),
+        Ok(false) => Ok(Seal::Unchanged),
+        Err(e) if holds_sign_in => Ok(Seal::StillInside(e)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Do what `claude_credential.rs` decides. The host writes come first and are durable, so a crash
+/// leaves both copies and the next run finishes the move. Returns whether a real sign-in left.
+async fn move_claude_sign_in(
+    docker: &Docker,
+    agents_dir: &std::path::Path,
+    name: &str,
+    cname: &str,
+    in_container: Option<&str>,
+    holds_sign_in: bool,
+) -> Result<bool, DockerError> {
+    use crate::claude_credential::{self as credential, SealPlan};
+    let held = credential::held(agents_dir, name)?;
+    let (new_file, leaves) = match credential::plan_seal(in_container, &held) {
+        SealPlan::Nothing => (None, holds_sign_in),
+        SealPlan::Move(found) => {
+            if let Some(advice) = found.advice(crate::time_utils::now_epoch_millis()) {
+                tracing::warn!(agent = %name, "{advice}");
+            }
+            let placeholder = found.placeholder_in(in_container.unwrap_or_default());
+            credential::store(agents_dir, name, &credential::Held::Credential(found))?;
+            (Some(placeholder), true)
+        }
+        SealPlan::Replace { file, removes_credential } => (Some(file), removes_credential || holds_sign_in),
+    };
+    if leaves {
+        let info = docker.inspect_container(cname, None).await?;
+        // A rebuild that stopped halfway can leave a snapshot that no container uses.
+        let snapshots = rebuild_snapshots_by_agent(docker).await.remove(name).unwrap_or_default();
+        let (Some(id), Some(image)) = (info.id, info.image) else {
+            return Err(DockerError::Failed("docker names no image for the container".into()));
+        };
+        let images = std::iter::once(image).chain(snapshots.into_iter().map(|(_, tag)| tag));
+        crate::claude_residue::add(agents_dir, name, &id, images)?;
+    }
+    if let Some(new_file) = new_file {
+        upload_to_container(
+            docker,
+            cname,
+            credential::CONTAINER_CREDENTIAL_DIR,
+            credential::CONTAINER_CREDENTIAL_FILE,
+            new_file.as_bytes(),
+        )
+        .await?;
+    }
+    if leaves {
+        remove_account(docker, cname).await?;
+        tracing::info!(agent = %name, "the claude sign-in is out of the container");
+    }
+    Ok(leaves)
+}
+
+/// The id of a container, `None` when there is none.
+async fn container_id(docker: &Docker, cname: &str) -> Result<Option<String>, DockerError> {
+    match docker.inspect_container(cname, None).await.map_err(DockerError::from) {
+        Ok(info) => Ok(info.id),
+        Err(DockerError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the agent still has the container that held its credential. A write hides nothing of the
+/// image below it, nor of the container's log, so only a rebuild finishes the move.
+pub(crate) async fn container_awaits_rebuild(
+    docker: &Docker,
+    agents_dir: &std::path::Path,
+    name: &str,
+) -> Result<bool, DockerError> {
+    let Some(residue) = crate::claude_residue::load(agents_dir, name)? else {
+        return Ok(false);
+    };
+    Ok(container_id(docker, &container_name(name)).await?.is_some_and(|id| id == residue.container))
+}
+
+/// Remove the images that still hold the credential of an agent, once it no longer runs on them.
+/// One that stays keeps its place in the record, so a later call tries it again.
+pub(crate) async fn remove_credential_images(
+    docker: &Docker,
+    agents_dir: &std::path::Path,
+    name: &str,
+) -> Result<(), DockerError> {
+    let Some(mut residue) = crate::claude_residue::load(agents_dir, name)? else {
+        return Ok(());
+    };
+    if container_awaits_rebuild(docker, agents_dir, name).await? {
+        return Ok(());
+    }
+    let mut last_error = None;
+    for image in residue.images.clone() {
+        match remove_if_it_holds_credential(docker, &image).await {
+            Ok(()) => {
+                residue.images.remove(&image);
+            }
+            Err(e) => last_error = Some(e),
+        }
+    }
+    crate::claude_residue::store(agents_dir, name, &residue)?;
+    last_error.map_or(Ok(()), Err)
+}
+
+/// The image is read through a container that never starts. The removal is not forced: Docker then
+/// refuses for an image that a container uses, while a forced one only takes its name away.
+async fn remove_if_it_holds_credential(docker: &Docker, image: &str) -> Result<(), DockerError> {
+    let probe = format!("vesta-credential-probe-{}", crate::paths::current_user());
+    ensure_container_removed(docker, &probe).await?;
+    let options = CreateContainerOptions { name: Some(probe.clone()), ..Default::default() };
+    let body = ContainerCreateBody {
+        image: Some(image.to_string()),
+        // An imported image has no command, and Docker creates no container without one.
+        cmd: Some(vec!["true".to_string()]),
+        labels: Some(HashMap::from([(LABEL_MANAGED.to_string(), "false".to_string())])),
+        ..Default::default()
+    };
+    match docker.create_container(Some(options), body).await.map_err(DockerError::from) {
+        Ok(_) => {}
+        Err(DockerError::NotFound(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let holds = container_holds_sign_in(docker, &probe).await;
+    remove_container_force(docker, &probe).await?;
+    if holds? {
+        docker.remove_image(image, None::<RemoveImageOptions>, None).await?;
+        tracing::info!(%image, "removed an old image that held a claude sign-in");
+    }
+    Ok(())
+}
+
+/// In guest mode, seal a container just created from an image that came from outside this run (a
+/// backup, a bundle), and rebuild one that held a credential before the agent's first start.
+pub(crate) async fn seal_new_container(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    name: &str,
+    user_mounts: &[crate::mounts::HostMount],
+) -> Result<(), DockerError> {
+    if !env_config.guest_mode {
+        return Ok(());
+    }
+    match seal_claude_credential(docker, &env_config.agents_dir, name, &container_name(name)).await? {
+        Seal::Unchanged => return Ok(()),
+        Seal::Removed => {}
+        Seal::StillInside(e) => return Err(e),
+    }
+    // The container is sealed already, so a failure here must not cost the user the restore. The
+    // daemon's watch (`claude_guard.rs`) removes the image, and tries a failed rebuild again.
+    let rebuilt = match rebuild_room(docker, name).await {
+        room if room.is_too_small() => Err(room.refusal()),
+        _ => Box::pin(rebuild_agent(docker, name, env_config, user_mounts, &RebuildTracker::default())).await,
+    };
+    if let Err(e) = rebuilt {
+        tracing::error!(agent = %name, error = %e, "an image on this host still holds the agent's claude sign-in");
+    }
+    Ok(())
 }
 
 // --- Container query operations ---
@@ -1051,17 +1375,7 @@ pub async fn resolve_image(
             rm: true,
             ..Default::default()
         };
-        let mut stream = docker.build_image(opts, None, Some(bollard::body_full(tar_body)));
-        while let Some(msg) = stream.next().await {
-            match msg {
-                Err(e) => return Err(DockerError::Failed(format!("image build failed: {e}"))),
-                Ok(info) => {
-                    if let Some(err) = info.error_detail.and_then(|d| d.message) {
-                        return Err(DockerError::Failed(format!("image build failed: {err}")));
-                    }
-                }
-            }
-        }
+        run_image_build(docker, opts, tar_body).await?;
         verify_image_runnable(LOCAL_IMAGE_TAG).await?;
         Ok(LOCAL_IMAGE_TAG.to_string())
     } else {
@@ -1166,11 +1480,12 @@ pub struct AgentEnvConfig {
     /// LAN (`--expose-lan`) and an IP was resolvable; a LAN URL written without that
     /// bind would be unreachable.
     pub vestad_lan_url: Option<String>,
+    pub guest_mode: bool,
 }
 
 /// The user-facing base URL of the gateway, one value for scripts: the tunnel when one
 /// exists, else the LAN URL. Written as `VESTAD_PUBLIC_URL`; this is its one owner.
-fn vestad_public_url<'a>(
+pub(crate) fn vestad_public_url<'a>(
     vestad_tunnel: Option<&'a str>,
     vestad_lan_url: Option<&'a str>,
 ) -> Option<&'a str> {
@@ -1240,7 +1555,7 @@ pub fn write_agent_env_file(
          export BOX_HOST={AGENT_BOX_HOST}\n\
          export VESTAD_HOSTNAME={}\n",
         env_config.vestad_port,
-        crate::tunnel::gethostname(),
+        crate::guest_mode::agent_hostname(env_config.guest_mode),
     );
     let mut append_optional = |key: &str, value: Option<&str>| {
         if let Some(v) = value {
@@ -1248,6 +1563,7 @@ pub fn write_agent_env_file(
             let _ = writeln!(content, "export {key}={v}");
         }
     };
+    append_optional("VESTA_GUEST_MODE", env_config.guest_mode.then_some("1"));
     append_optional("VESTAD_TUNNEL", env_config.vestad_tunnel.as_deref());
     append_optional(
         "VESTAD_PUBLIC_URL",
@@ -1343,8 +1659,8 @@ fn delete_constitution_file(agents_dir: &std::path::Path, agent_name: &str) {
     std::fs::remove_file(constitution_host_path(agents_dir, agent_name)).ok();
 }
 
-/// Update `VESTAD_PORT`, `VESTAD_TUNNEL`, `BOX_HOST`, `VESTAD_HOSTNAME`, and
-/// `VESTAD_PUBLIC_URL` in all existing per-agent env files. Called at vestad startup so
+/// Update `VESTAD_PORT`, `VESTAD_TUNNEL`, `BOX_HOST`, `VESTAD_HOSTNAME`,
+/// `VESTAD_PUBLIC_URL`, and `VESTA_GUEST_MODE` in all existing per-agent env files. Called at vestad startup so
 /// running containers pick up the current values on restart; this is how an agent
 /// created before one of these vars existed converges onto it, with no separate
 /// migration needed.
@@ -1353,8 +1669,9 @@ pub fn update_all_agent_env_files(
     vestad_port: u16,
     vestad_tunnel: Option<&str>,
     vestad_lan_url: Option<&str>,
+    guest_mode: bool,
 ) {
-    let hostname = crate::tunnel::gethostname();
+    let hostname = crate::guest_mode::agent_hostname(guest_mode);
     for name in env_file_names(agents_dir) {
         let path = agents_dir.join(format!("{name}.env"));
         let Ok(content) = std::fs::read_to_string(&path) else {
@@ -1369,6 +1686,7 @@ pub fn update_all_agent_env_files(
                     || stripped.starts_with("BOX_HOST=")
                     || stripped.starts_with("VESTAD_HOSTNAME=")
                     || stripped.starts_with("VESTAD_PUBLIC_URL=")
+                    || stripped.starts_with("VESTA_GUEST_MODE=")
                 {
                     return None; // re-appended below with the current values
                 }
@@ -1383,6 +1701,9 @@ pub fn update_all_agent_env_files(
         new_lines.push(format!("export VESTAD_HOSTNAME={hostname}"));
         if let Some(url) = vestad_public_url(vestad_tunnel, vestad_lan_url) {
             new_lines.push(format!("export VESTAD_PUBLIC_URL={url}"));
+        }
+        if guest_mode {
+            new_lines.push("export VESTA_GUEST_MODE=1".to_string());
         }
         new_lines.push(String::new());
         let new_content = new_lines.join("\n");
@@ -1514,16 +1835,35 @@ pub async fn stop_container_with_timeout(
 
 /// Start a container, first starting the container whose network namespace it joins: Docker
 /// refuses to start a joined container while that one is down (after a host reboot, both are).
-pub async fn start_container(docker: &Docker, cname: &str) -> bool {
-    if let Ok(info) = docker.inspect_container(cname, None).await {
+pub async fn start_container(docker: &Docker, cname: &str) -> Result<(), DockerError> {
+    let inspected = docker.inspect_container(cname, None).await;
+    // A container keeps its binds and its network until it is recreated, and a disk without room
+    // defers the recreate.
+    if crate::guest_mode::enabled() && !inspected.as_ref().is_ok_and(isolated_from_host) {
+        return Err(DockerError::Failed("its container was made without the isolation of guest mode, so it waits for its rebuild".into()));
+    }
+    if let Ok(info) = inspected {
         if let Some(holder) = network_holder_of(&info) {
-            if let Err(e) = start_if_stopped(docker, &holder).await {
-                tracing::warn!(container = %cname, error = %e, "failed to start the network holder");
-                return false;
+            start_sidecar(docker, &holder, cname)
+                .await
+                .map_err(|e| DockerError::Failed(format!("its network did not start: {e}")))?;
+        }
+        // After the sidecar, whose start stops an agent that still runs and could write the file again.
+        if crate::guest_mode::enabled() {
+            let agent = info
+                .config
+                .as_ref()
+                .and_then(|config| config.labels.as_ref())
+                .and_then(|labels| labels.get(LABEL_AGENT_NAME));
+            let agents_dir = crate::paths::config_dir_or_relative().join("agents");
+            if let Some(name) = agent {
+                if let Ok(Seal::StillInside(e)) | Err(e) = seal_claude_credential(docker, &agents_dir, name, cname).await {
+                    return Err(DockerError::Failed(format!("its container may still hold a claude sign-in: {e}")));
+                }
             }
         }
     }
-    docker.start_container(cname, None).await.is_ok()
+    Ok(docker.start_container(cname, None).await?)
 }
 
 async fn start_if_stopped(docker: &Docker, container: &str) -> Result<(), DockerError> {
@@ -1718,49 +2058,75 @@ async fn rebuild_snapshots_by_agent(docker: &Docker) -> HashMap<String, Vec<(u64
 ///
 /// Only this user's namespace is scanned, so every tag here is ours and a missing env file means
 /// the agent was destroyed rather than that it belongs to someone else.
+///
+/// Returns the agents that still have no container, each with the reason.
 async fn resume_interrupted_rebuilds(
     docker: &Docker,
     env_config: &AgentEnvConfig,
     mounts_for: &(dyn Fn(&str) -> Vec<crate::mounts::HostMount> + Send + Sync),
-) {
+) -> BTreeMap<String, String> {
+    let mut unresumed = BTreeMap::new();
     for (name, snapshots) in rebuild_snapshots_by_agent(docker).await {
-        let cname = container_name(&name);
-        if container_status(docker, &cname).await != ContainerStatus::NotFound {
+        if container_status(docker, &container_name(&name)).await != ContainerStatus::NotFound {
             continue;
         }
-        let Some((_, newest)) = snapshots.last() else {
-            continue;
-        };
         if !env_config.agents_dir.join(format!("{name}.env")).is_file() {
             tracing::info!(agent = %name, "snapshots left by a destroyed agent, collecting");
             remove_snapshots(docker, snapshots.iter().map(|(_, tag)| tag.as_str())).await;
             continue;
         }
-        let Some(port) = read_env_value(&env_config.agents_dir, &name, "WS_PORT")
-            .and_then(|value| value.parse::<u16>().ok())
-        else {
-            tracing::error!(agent = %name, "interrupted rebuild has no port in its env file, leaving the snapshot in place");
-            continue;
-        };
-        tracing::info!(agent = %name, image = %newest, "resuming interrupted rebuild from snapshot");
-        let spec = ContainerSpec {
-            cname: &cname,
-            image: newest,
-            port,
-            agent_name: &name,
-            user_mounts: &mounts_for(&name),
-        };
-        match create_container(docker, env_config, spec).await {
-            Ok(()) => {
-                tracing::info!(agent = %name, "interrupted rebuild resumed");
-                let superseded = snapshots.iter().rev().skip(1).map(|(_, tag)| tag.as_str());
-                remove_snapshots(docker, superseded).await;
-            }
-            Err(e) => {
-                tracing::error!(agent = %name, error = %e, "could not resume interrupted rebuild; snapshot kept for the next boot");
-            }
+        if let Err(e) = resume_rebuild(docker, env_config, &name, &mounts_for(&name)).await {
+            tracing::error!(agent = %name, error = %e, "could not resume interrupted rebuild; vestad keeps the snapshot and tries again");
+            unresumed.insert(name, e.to_string());
         }
     }
+    unresumed
+}
+
+fn outdated_snapshots_path(agents_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    agents_dir.join(format!("{name}.snapshots-outdated-until"))
+}
+
+/// Record that no rebuild snapshot taken until now is the agent's present state. A restore calls it
+/// before it removes the container, since the agent's last snapshot can be weeks old.
+pub(crate) fn outdate_snapshots(agents_dir: &std::path::Path, name: &str) -> Result<(), DockerError> {
+    let now = crate::time_utils::now_epoch_secs().to_string();
+    crate::claude_credential::write_host_file(&outdated_snapshots_path(agents_dir, name), &now)
+        .map_err(|e| DockerError::Failed(e.to_string()))
+}
+
+fn snapshots_outdated_until(agents_dir: &std::path::Path, name: &str) -> Result<u64, DockerError> {
+    let stored = crate::claude_credential::read_host_file(&outdated_snapshots_path(agents_dir, name))
+        .map_err(|e| DockerError::Failed(e.to_string()))?;
+    let Some(stored) = stored else { return Ok(0) };
+    stored.parse().map_err(|_| DockerError::Failed("the time of its last restore is unreadable; restore a backup".into()))
+}
+
+/// Make the container again of an agent whose rebuild removed the old one and then failed.
+pub(crate) async fn resume_rebuild(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    name: &str,
+    user_mounts: &[crate::mounts::HostMount],
+) -> Result<(), DockerError> {
+    let mut snapshots = rebuild_snapshots_by_agent(docker).await.remove(name).unwrap_or_default();
+    let outdated_until = snapshots_outdated_until(&env_config.agents_dir, name)?;
+    snapshots.retain(|(taken_at, _)| *taken_at > outdated_until);
+    let Some((_, newest)) = snapshots.last() else {
+        return Err(DockerError::Failed("it has no container, and no image of its own to make one from; restore a backup".into()));
+    };
+    let port = read_env_value(&env_config.agents_dir, name, "WS_PORT")
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| DockerError::Failed("its env file has no port".into()))?;
+    tracing::info!(agent = %name, image = %newest, "resuming interrupted rebuild from snapshot");
+    let spec = ContainerSpec { cname: &container_name(name), image: newest, port, agent_name: name, user_mounts };
+    create_container(docker, env_config, spec)
+        .await
+        .map_err(|e| DockerError::Failed(format!("its rebuild stopped halfway: {e}")))?;
+    tracing::info!(agent = %name, "interrupted rebuild resumed");
+    let superseded = snapshots.iter().rev().skip(1).map(|(_, tag)| tag.as_str());
+    remove_snapshots(docker, superseded).await;
+    Ok(())
 }
 
 async fn remove_snapshots<'a>(docker: &Docker, tags: impl Iterator<Item = &'a str>) {
@@ -2021,21 +2387,192 @@ async fn import_image_tar(tar: Vec<u8>, tag: &str) -> Result<(), DockerError> {
     finish_import_output(&output)
 }
 
-/// The id of `agent_name`'s sidecar when it exists on the pinned image. A sidecar on another
-/// image (a pin bump) counts as absent, so its agent is rebuilt onto a fresh one.
-async fn current_sidecar_id(docker: &Docker, agent_name: &str) -> Option<String> {
+/// Run a build whose context is already packed, reading its output to the end.
+async fn run_image_build(
+    docker: &Docker,
+    options: BuildImageOptions,
+    context: Bytes,
+) -> Result<(), DockerError> {
+    let mut stream = docker.build_image(options, None, Some(bollard::body_full(context)));
+    while let Some(message) = stream.next().await {
+        let info = message.map_err(|e| DockerError::Failed(format!("image build failed: {e}")))?;
+        if let Some(error) = info.error_detail.and_then(|detail| detail.message) {
+            return Err(DockerError::Failed(format!("image build failed: {error}")));
+        }
+    }
+    Ok(())
+}
+
+/// Make sure the guest sidecar's image exists locally, building it on first use.
+async fn ensure_guest_image(docker: &Docker) -> Result<(), DockerError> {
+    let tag = crate::egress_net::guest_image_tag();
+    if docker.inspect_image(&tag).await.is_ok() {
+        return Ok(());
+    }
+    tracing::info!(image = %tag, "building the guest network image");
+    let context = crate::egress_net::fetch_guest_build_context(&reqwest::Client::new())
+        .await
+        .map_err(egress_failed)?;
+    let options = BuildImageOptions {
+        t: Some(tag),
+        dockerfile: crate::egress_net::GUEST_DOCKERFILE.to_string(),
+        q: true,
+        rm: true,
+        ..Default::default()
+    };
+    run_image_build(docker, options, context.into()).await
+}
+
+/// The public IPv4 addresses this host holds now.
+pub(crate) fn host_public_addresses() -> Result<BTreeSet<std::net::Ipv4Addr>, DockerError> {
+    let interfaces = nix::ifaddrs::getifaddrs()
+        .map_err(|e| DockerError::Failed(format!("cannot list the host's addresses: {e}")))?;
+    Ok(crate::guest_net::public_addresses(
+        interfaces.filter_map(|interface| Some(interface.address?.as_sockaddr_in()?.ip())),
+    ))
+}
+
+async fn run_in_sidecar<Arg: AsRef<std::ffi::OsStr>>(
+    sidecar: &str,
+    command: impl IntoIterator<Item = Arg>,
+) -> Result<std::process::Output, DockerError> {
+    let limit = std::time::Duration::from_secs(FILTER_READY_TIMEOUT_SECS);
+    answer_within(limit, tokio::process::Command::new("docker").args(["exec", sidecar]).args(command)).await
+}
+
+/// A Docker that does not answer is an error, so the start of a guest agent never waits forever.
+async fn answer_within(
+    limit: std::time::Duration,
+    command: &mut tokio::process::Command,
+) -> Result<std::process::Output, DockerError> {
+    tokio::time::timeout(limit, command.kill_on_drop(true).output())
+        .await
+        .map_err(|_| DockerError::Failed("the guest network filter did not answer in time".into()))?
+        .map_err(|e| DockerError::Failed(format!("failed to run docker exec: {e}")))
+}
+
+/// Make the filter in a running guest `sidecar` refuse the host's public `addresses`.
+pub(crate) async fn refuse_host_addresses(
+    sidecar: &str,
+    addresses: &BTreeSet<std::net::Ipv4Addr>,
+) -> Result<(), DockerError> {
+    let output = run_in_sidecar(sidecar, crate::guest_net::host_addresses_command(addresses)).await?;
+    if !output.status.success() {
+        return Err(DockerError::Failed(format!(
+            "the guest network filter did not take the host's addresses: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// What `agent_name`'s sidecar must look like now: its image and its command, which carries a
+/// guest agent's filter rules. One that differs counts as absent, so its agent is rebuilt.
+struct SidecarLayout {
+    image: String,
+    command: Vec<String>,
+}
+
+/// The layout for `egress`, or `None` when the agent needs no sidecar and joins its own network.
+async fn sidecar_layout(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    agent_name: &str,
+    egress: Egress,
+) -> Result<Option<SidecarLayout>, DockerError> {
+    let busybox = crate::egress::BUSYBOX_IN_IMAGE;
+    let program = match egress {
+        // Busybox first drops the shared namespace's direct default route into a table only
+        // sing-box's own marked sockets can reach, then execs sing-box (see egress::init_script).
+        Egress::Proxied => vec![busybox, "sh", crate::egress::EGRESS_INIT_IN_IMAGE],
+        Egress::Direct if env_config.guest_mode => vec![busybox, "sleep", "infinity"],
+        Egress::Direct => return Ok(None),
+    };
+    let program: Vec<String> = program.into_iter().map(str::to_string).collect();
+    if !env_config.guest_mode {
+        return Ok(Some(SidecarLayout {
+            image: crate::egress_net::image_tag(),
+            command: program,
+        }));
+    }
+    let network = ensure_agent_network(docker, agent_name).await?;
+    let vestad = std::net::SocketAddrV4::new(
+        resolve_docker_bridge_gateway(docker).await?,
+        env_config.vestad_port,
+    );
+    let rules = crate::guest_net::filter_rules(
+        vestad,
+        resolve_network_gateway(docker, &network).await?,
+    );
+    Ok(Some(SidecarLayout {
+        image: crate::egress_net::guest_image_tag(),
+        command: crate::guest_net::filtered_command(&rules, &program),
+    }))
+}
+
+fn carries_guest_filter(info: &bollard::models::ContainerInspectResponse) -> bool {
+    info.config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref())
+        .is_some_and(|labels| labels.contains_key(LABEL_GUEST_FILTER))
+}
+
+/// Start `sidecar` if it is down. A guest sidecar's fresh namespace is open until its own script
+/// loads the filter, so the agent `cname` is stopped first (which also ends a retry by Docker) and
+/// this returns only once the filter is in force and refuses the host's own addresses. Docker never restarts such a sidecar by itself,
+/// so no other path opens that gap.
+async fn start_sidecar(docker: &Docker, sidecar: &str, cname: &str) -> Result<(), DockerError> {
+    let info = docker.inspect_container(sidecar, None).await?;
+    if !carries_guest_filter(&info) {
+        return start_if_stopped(docker, sidecar).await;
+    }
+    if info.state.and_then(|state| state.running) != Some(true) {
+        if container_status(docker, cname).await != ContainerStatus::NotFound {
+            stop_container_with_timeout(docker, cname, CONTAINER_STOP_TIMEOUT_SECS).await?;
+        }
+        docker.start_container(sidecar, None).await?;
+    }
+    wait_for_guest_filter(docker, sidecar).await?;
+    refuse_host_addresses(sidecar, &host_public_addresses()?).await
+}
+
+async fn wait_for_guest_filter(docker: &Docker, sidecar: &str) -> Result<(), DockerError> {
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(FILTER_READY_TIMEOUT_SECS);
+    loop {
+        let probe = run_in_sidecar(sidecar, crate::guest_net::FILTER_PROBE).await?;
+        if probe.status.success() {
+            return Ok(());
+        }
+        let status = container_status(docker, sidecar).await;
+        if status != ContainerStatus::Running || tokio::time::Instant::now() >= deadline {
+            return Err(DockerError::Failed(format!(
+                "the guest network filter did not load: {}",
+                String::from_utf8_lossy(&probe.stderr).trim()
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(FILTER_READY_POLL_MS)).await;
+    }
+}
+
+/// The id of `agent_name`'s sidecar when it exists with `layout`.
+async fn current_sidecar_id(
+    docker: &Docker,
+    agent_name: &str,
+    layout: &SidecarLayout,
+) -> Option<String> {
     let info = docker
         .inspect_container(&crate::egress::sidecar_name(agent_name), None)
         .await
         .ok()?;
-    let image = info.config.as_ref()?.image.as_deref()?;
-    if image != crate::egress_net::image_tag() {
-        return None;
-    }
-    info.id
+    let config = info.config.as_ref()?;
+    let current = config.image.as_deref() == Some(layout.image.as_str())
+        && config.cmd.as_ref() == Some(&layout.command);
+    info.id.filter(|_| current)
 }
 
-/// Bring `agent_name`'s sidecar in line with `proxy` and leave it running, returning its id.
+/// Bring `agent_name`'s sidecar in line with `layout` and `proxy` and leave it running, returning
+/// its id. Only a guest agent's sidecar goes without a proxy.
 /// When the config changes on an already-running sidecar, `running_agent` (the agent's own
 /// container name) is the one owner of the reload decision for that case: with it `Some`, the
 /// agent is stopped before the sidecar reloads and started again after, so its traffic is never
@@ -2043,17 +2580,21 @@ async fn current_sidecar_id(docker: &Docker, agent_name: &str) -> Option<String>
 /// the fresh ones coming up; `None` means no running agent rides on this sidecar right now.
 async fn ensure_sidecar(
     docker: &Docker,
-    agents_dir: &std::path::Path,
+    env_config: &AgentEnvConfig,
     agent_name: &str,
-    proxy: &crate::egress::ProxyUrl,
+    layout: SidecarLayout,
+    proxy: Option<&crate::egress::ProxyUrl>,
     running_agent: Option<&str>,
 ) -> Result<String, DockerError> {
-    let image = ensure_egress_image(docker).await?;
-    let config =
-        crate::egress::write_config(agents_dir, agent_name, proxy).map_err(egress_failed)?;
-    if let Some(id) = current_sidecar_id(docker, agent_name).await {
+    ensure_sidecar_image(docker, env_config.guest_mode).await?;
+    let config = proxy
+        .map(|proxy| crate::egress::write_config(&env_config.agents_dir, agent_name, proxy))
+        .transpose()
+        .map_err(egress_failed)?;
+    let cname = container_name(agent_name);
+    if let Some(id) = current_sidecar_id(docker, agent_name, &layout).await {
         let running = container_status(docker, &id).await == ContainerStatus::Running;
-        if running && config.changed {
+        if running && config.as_ref().is_some_and(|config| config.changed) {
             let reason = &crate::lifecycle::CONTAINER_UPDATE;
             if let Some(cname) = running_agent {
                 handoff_shutdown_reason(docker, agent_name, cname, reason).await;
@@ -2077,7 +2618,7 @@ async fn ensure_sidecar(
             }
             return Ok(id);
         }
-        start_if_stopped(docker, &id).await?;
+        start_sidecar(docker, &id, &cname).await?;
         return Ok(id);
     }
 
@@ -2087,37 +2628,42 @@ async fn ensure_sidecar(
     let mut labels = HashMap::new();
     labels.insert(LABEL_USER.to_string(), crate::paths::current_user());
     labels.insert(LABEL_EGRESS_FOR.to_string(), agent_name.to_string());
+    if env_config.guest_mode {
+        labels.insert(LABEL_GUEST_FILTER.to_string(), "true".to_string());
+    }
     let host_config = bollard::models::HostConfig {
-        binds: Some(vec![format!(
-            "{}:{}:ro,z",
-            config.path.display(),
-            crate::egress::CONFIG_MOUNT_PATH
-        )]),
+        binds: config.as_ref().map(|config| {
+            vec![format!(
+                "{}:{}:ro,z",
+                config.path.display(),
+                crate::egress::CONFIG_MOUNT_PATH
+            )]
+        }),
+        // The filter's shell becomes a program that ignores SIGTERM when it is PID 1.
+        init: env_config.guest_mode.then_some(true),
         network_mode: Some(network),
         extra_hosts: Some(vec![host_docker_internal_mapping()]),
         dns: Some(vec![crate::egress::SIDECAR_DNS.to_string()]),
+        dns_search: crate::guest_mode::dns_search(env_config.guest_mode),
         cap_add: Some(vec!["NET_ADMIN".to_string()]),
-        devices: Some(vec![bollard::models::DeviceMapping {
-            path_on_host: Some(TUN_DEVICE.to_string()),
-            path_in_container: Some(TUN_DEVICE.to_string()),
-            cgroup_permissions: Some("rwm".to_string()),
-        }]),
-        restart_policy: Some(bollard::models::RestartPolicy {
+        devices: proxy.map(|_| {
+            vec![bollard::models::DeviceMapping {
+                path_on_host: Some(TUN_DEVICE.to_string()),
+                path_in_container: Some(TUN_DEVICE.to_string()),
+                cgroup_permissions: Some("rwm".to_string()),
+            }]
+        }),
+        // Only `start_sidecar` may start a guest sidecar, so Docker gets no policy for it.
+        restart_policy: (!env_config.guest_mode).then_some(bollard::models::RestartPolicy {
             name: Some(bollard::models::RestartPolicyNameEnum::ON_FAILURE),
             maximum_retry_count: Some(RESTART_MAX_RETRIES),
         }),
         ..Default::default()
     };
     let body = ContainerCreateBody {
-        image: Some(image),
+        image: Some(layout.image),
         labels: Some(labels),
-        // Busybox first drops the shared namespace's direct default route into a table only
-        // sing-box's own marked sockets can reach, then execs sing-box (see egress::init_script).
-        cmd: Some(vec![
-            crate::egress::BUSYBOX_IN_IMAGE.to_string(),
-            "sh".to_string(),
-            crate::egress::EGRESS_INIT_IN_IMAGE.to_string(),
-        ]),
+        cmd: Some(layout.command),
         host_config: Some(host_config),
         ..Default::default()
     };
@@ -2130,7 +2676,7 @@ async fn ensure_sidecar(
             body,
         )
         .await?;
-    start_if_stopped(docker, &created.id).await?;
+    start_sidecar(docker, &created.id, &cname).await?;
     Ok(created.id)
 }
 
@@ -2153,8 +2699,8 @@ fn sidecar_network_mode(sidecar_id: &str) -> String {
     format!("{CONTAINER_NETWORK_PREFIX}{sidecar_id}")
 }
 
-/// Whether an agent's network should be its own or a sidecar's, the input `network_mode_for`
-/// decides on.
+/// Whether an agent's traffic goes out through a proxy. With guest mode it decides the agent's
+/// network layout (`sidecar_layout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Egress {
     Direct,
@@ -2162,46 +2708,63 @@ enum Egress {
 }
 
 /// The `network_mode` `create_container` would give `agent_name` for `egress`: its own network
-/// with `Direct`, its current sidecar's namespace (or the missing-sidecar sentinel) with `Proxied`.
+/// when it needs no sidecar, else its current sidecar's namespace (or the missing-sidecar
+/// sentinel, also when the layout cannot be told, so a doubt never reads as "no drift").
 /// The one owner of that decision, shared by `expected_network_mode` (reconcile, from the stored
 /// proxy) and `apply_egress_change` (an in-flight change, before it is stored).
-async fn network_mode_for(docker: &Docker, agent_name: &str, egress: Egress) -> String {
-    match egress {
-        Egress::Direct => agent_network_name(agent_name),
-        Egress::Proxied => match current_sidecar_id(docker, agent_name).await {
-            Some(id) => sidecar_network_mode(&id),
-            None => SIDECAR_MISSING_NETWORK_MODE.to_string(),
-        },
+async fn network_mode_for(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    agent_name: &str,
+    egress: Egress,
+) -> String {
+    let layout = match sidecar_layout(docker, env_config, agent_name, egress).await {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return agent_network_name(agent_name),
+        Err(e) => {
+            tracing::error!(agent = %agent_name, error = %e, "cannot tell the agent's network layout");
+            return SIDECAR_MISSING_NETWORK_MODE.to_string();
+        }
+    };
+    match current_sidecar_id(docker, agent_name, &layout).await {
+        Some(id) => sidecar_network_mode(&id),
+        None => SIDECAR_MISSING_NETWORK_MODE.to_string(),
     }
 }
 
-/// The `network_mode` `create_container` would give `agent_name` now: its own network without a
-/// proxy, its current sidecar's namespace with one.
+/// The `network_mode` `create_container` would give `agent_name` now, from its stored proxy.
 pub(crate) async fn expected_network_mode(
     docker: &Docker,
-    agents_dir: &std::path::Path,
+    env_config: &AgentEnvConfig,
     agent_name: &str,
 ) -> String {
-    let egress = if crate::egress::proxy_configured(agents_dir, agent_name) {
+    let egress = if crate::egress::proxy_configured(&env_config.agents_dir, agent_name) {
         Egress::Proxied
     } else {
         Egress::Direct
     };
-    network_mode_for(docker, agent_name, egress).await
+    network_mode_for(docker, env_config, agent_name, egress).await
 }
 
-/// Install the egress image before a recreate removes anything, so a host that cannot download
+async fn ensure_sidecar_image(docker: &Docker, guest_mode: bool) -> Result<(), DockerError> {
+    if guest_mode {
+        ensure_guest_image(docker).await
+    } else {
+        ensure_egress_image(docker).await.map(|_| ())
+    }
+}
+
+/// Install the sidecar's image before a recreate removes anything, so a host that cannot download
 /// it keeps the agent on its old container instead of stranding it with none.
 pub(crate) async fn prepare_egress(
     docker: &Docker,
-    agents_dir: &std::path::Path,
+    env_config: &AgentEnvConfig,
     agent_name: &str,
 ) -> Result<(), DockerError> {
-    if crate::egress::load_proxy(agents_dir, agent_name)
-        .map_err(egress_failed)?
-        .is_some()
-    {
-        ensure_egress_image(docker).await?;
+    let proxy =
+        crate::egress::load_proxy(&env_config.agents_dir, agent_name).map_err(egress_failed)?;
+    if proxy.is_some() || env_config.guest_mode {
+        ensure_sidecar_image(docker, env_config.guest_mode).await?;
     }
     Ok(())
 }
@@ -2215,27 +2778,49 @@ fn started_after(later: Option<&str>, earlier: Option<&str>) -> bool {
     matches!((parse(later), parse(earlier)), (Some(later), Some(earlier)) if later > earlier)
 }
 
+/// False for a container between its create and its first start, which its creator owns.
+fn has_started(info: &bollard::models::ContainerInspectResponse) -> bool {
+    info.state
+        .as_ref()
+        .and_then(|state| state.started_at.as_deref())
+        .is_some_and(|stamp| !stamp.is_empty() && stamp != NEVER_STARTED_AT)
+}
+
 /// True when `cname`'s sidecar restarted on its own after the agent last started (a crash that
 /// Docker's `on-failure` recovered): the restart gave the sidecar a fresh namespace and left the
 /// agent joined to the old, empty one. A stopped sidecar is started first, so a merely-stopped one
-/// doesn't read as drifted.
-pub(crate) async fn egress_repair_needed(docker: &Docker, cname: &str) -> bool {
+/// doesn't read as drifted. A stopped guest sidecar is drift by itself: starting it means stopping
+/// the agent, which only `restart_into_sidecar` does.
+/// A down agent needs it only as a guest that `should_run`: a restart of Docker leaves its sidecar
+/// down. One that ran on this sidecar and then went down does not, so a crash stays a crash.
+pub(crate) async fn egress_repair_needed(docker: &Docker, cname: &str, should_run: bool) -> bool {
     let Ok(info) = docker.inspect_container(cname, None).await else {
         return false;
     };
-    if info.state.as_ref().and_then(|s| s.running) != Some(true) {
+    let running = info.state.as_ref().and_then(|s| s.running) == Some(true);
+    let left_down = should_run && isolated_from_host(&info) && has_started(&info);
+    if !running && !left_down {
         return false;
     }
     let Some(sidecar_id) = network_holder_of(&info) else {
         return false;
     };
-    if let Err(e) = start_if_stopped(docker, &sidecar_id).await {
-        tracing::warn!(container = %cname, error = %e, "failed to start the egress sidecar");
-        return false;
-    }
-    let Ok(sidecar) = docker.inspect_container(&sidecar_id, None).await else {
+    let Ok(mut sidecar) = docker.inspect_container(&sidecar_id, None).await else {
         return false;
     };
+    if sidecar.state.as_ref().and_then(|s| s.running) != Some(true) {
+        if carries_guest_filter(&sidecar) {
+            return true;
+        }
+        if let Err(e) = docker.start_container(&sidecar_id, None).await {
+            tracing::warn!(container = %cname, error = %e, "failed to start the egress sidecar");
+            return false;
+        }
+        let Ok(started) = docker.inspect_container(&sidecar_id, None).await else {
+            return false;
+        };
+        sidecar = started;
+    }
     let agent_started_at = info.state.as_ref().and_then(|s| s.started_at.as_deref());
     let sidecar_started_at = sidecar.state.as_ref().and_then(|s| s.started_at.as_deref());
     started_after(sidecar_started_at, agent_started_at)
@@ -2243,21 +2828,17 @@ pub(crate) async fn egress_repair_needed(docker: &Docker, cname: &str) -> bool {
 
 /// Restart the agent so it rejoins its sidecar's fresh network namespace.
 pub(crate) async fn restart_into_sidecar(docker: &Docker, agent_name: &str, cname: &str) {
-    tracing::info!(agent = %agent_name, "egress sidecar restarted; restarting the agent to rejoin its network");
+    tracing::info!(agent = %agent_name, "the agent is not on its sidecar's live network; restarting it there");
     let reason = &crate::lifecycle::CONTAINER_UPDATE;
     handoff_shutdown_reason(docker, agent_name, cname, reason).await;
     handoff_boot_reason(docker, agent_name, cname, reason).await;
-    if let Err(e) = docker
-        .restart_container(
-            cname,
-            Some(RestartContainerOptions {
-                t: Some(CONTAINER_RESTART_TIMEOUT_SECS),
-                signal: None,
-            }),
-        )
-        .await
+    if let Err(e) = stop_container_with_timeout(docker, cname, CONTAINER_RESTART_TIMEOUT_SECS).await
     {
-        tracing::warn!(agent = %agent_name, error = %e, "failed to restart the agent onto its sidecar");
+        tracing::warn!(agent = %agent_name, error = %e, "failed to stop the agent for its sidecar");
+        return;
+    }
+    if let Err(e) = start_container(docker, cname).await {
+        tracing::warn!(agent = %agent_name, error = %e, "failed to start the agent onto its sidecar");
     }
 }
 
@@ -2297,12 +2878,15 @@ pub async fn apply_egress_change(
         EgressChange::Set(_) => Egress::Proxied,
         EgressChange::Clear => Egress::Direct,
     };
-    let expected = network_mode_for(docker, name, egress).await;
+    let expected = network_mode_for(docker, env_config, name, egress).await;
     let needs_rebuild = actual != expected;
-    if needs_rebuild && reconcile_blocked_by_disk(docker_storage_available_bytes(docker).await) {
-        return Err(DockerError::Failed(format!(
-            "cannot apply the proxy change for '{name}': disk is critically low (a recreate needs free space); free space and retry"
-        )));
+    if needs_rebuild {
+        let room = rebuild_room(docker, name).await;
+        if room.is_too_small() {
+            return Err(DockerError::Failed(format!(
+                "cannot apply the proxy change for '{name}': {room}; free space and retry"
+            )));
+        }
     }
     match change {
         EgressChange::Set(proxy) => {
@@ -2312,14 +2896,17 @@ pub async fn apply_egress_change(
     }
     if !needs_rebuild {
         if let EgressChange::Set(proxy) = change {
-            ensure_sidecar(
-                docker,
-                agents_dir,
-                name,
-                proxy,
-                was_running.then_some(cname.as_str()),
-            )
-            .await?;
+            if let Some(layout) = sidecar_layout(docker, env_config, name, egress).await? {
+                ensure_sidecar(
+                    docker,
+                    env_config,
+                    name,
+                    layout,
+                    Some(proxy),
+                    was_running.then_some(cname.as_str()),
+                )
+                .await?;
+            }
         }
         return Ok(());
     }
@@ -2394,7 +2981,6 @@ pub async fn compact_agent(
     env_config: &AgentEnvConfig,
     user_mounts: &[crate::mounts::HostMount],
     live_bytes: u64,
-    target: CompactionTarget,
     rebuilding: &RebuildTracker,
 ) -> Result<(), DockerError> {
     validate_name(name)?;
@@ -2403,27 +2989,164 @@ pub async fn compact_agent(
             "cannot compact '{name}': the disk has no room for a {live_bytes}-byte image beside the current one"
         )));
     }
-    let recreated = recreate_agent(
-        docker,
-        name,
-        env_config,
-        user_mounts,
-        rebuilding,
-        &crate::lifecycle::DISK_COMPACTION,
-    )
-    .await;
-    if recreated.is_err() && target.running {
+    recreate_or_resume(docker, name, env_config, user_mounts, rebuilding, &crate::lifecycle::DISK_COMPACTION).await
+}
+
+/// Recreate an agent, and start one that ran again when that fails.
+async fn recreate_or_resume(
+    docker: &Docker,
+    name: &str,
+    env_config: &AgentEnvConfig,
+    user_mounts: &[crate::mounts::HostMount],
+    rebuilding: &RebuildTracker,
+    reason: &crate::lifecycle::LifecycleReason,
+) -> Result<(), DockerError> {
+    let was_running = container_status(docker, &container_name(name)).await == ContainerStatus::Running;
+    let recreated = recreate_agent(docker, name, env_config, user_mounts, rebuilding, reason).await;
+    if recreated.is_err() && was_running {
         if let Err(start_error) = start_agent(docker, name, None).await {
-            tracing::error!(agent = %name, error = %start_error, "could not start the agent after a failed compaction");
+            tracing::error!(agent = %name, error = %start_error, "could not start the agent after a failed recreate");
         }
     }
     recreated
 }
 
+/// Rebuild an agent outside a boot: one whose container held a sign-in, so that its old image and
+/// log can go, or one whose rebuild waited for room. The caller has checked the room.
+pub(crate) async fn replace_container(
+    docker: &Docker,
+    name: &str,
+    env_config: &AgentEnvConfig,
+    user_mounts: &[crate::mounts::HostMount],
+    rebuilding: &RebuildTracker,
+) -> Result<(), DockerError> {
+    crate::agent_code::ensure_agent_code(&env_config.config_dir)
+        .map_err(|e| DockerError::Failed(format!("failed to ensure agent code: {e}")))?;
+    recreate_or_resume(docker, name, env_config, user_mounts, rebuilding, &crate::lifecycle::CONTAINER_UPDATE).await
+}
+
+/// What the rebuild of an agent asks of the disk, `None` for a fact that cannot be read. The size is
+/// the most the new image can take.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RebuildRoom {
+    size: Option<u64>,
+    available: Option<u64>,
+}
+
+pub(crate) async fn rebuild_room(docker: &Docker, name: &str) -> RebuildRoom {
+    RebuildRoom {
+        size: container_size_root_fs(docker, &container_name(name)).await,
+        available: docker_storage_available_bytes(docker).await,
+    }
+}
+
+impl RebuildRoom {
+    /// The disk is known to hold the new image beside the old one.
+    pub(crate) fn is_enough(self) -> bool {
+        self.size.is_some_and(|size| compaction_has_room(self.available, size))
+    }
+
+    /// The disk is known not to. A fact that cannot be read never blocks a rebuild an agent needs.
+    pub(crate) fn is_too_small(self) -> bool {
+        self.available.is_some() && !compaction_has_room(self.available, self.size.unwrap_or(0))
+    }
+
+    fn refusal(self) -> DockerError {
+        DockerError::Failed(self.to_string())
+    }
+}
+
+impl std::fmt::Display for RebuildRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let show = |bytes: Option<u64>| bytes.map_or_else(|| "an unknown size".to_string(), crate::agent_bundle::human_size);
+        let needed = self.size.map(room_for);
+        write!(f, "its rebuild needs {} of free disk space, and the disk has {}", show(needed), show(self.available))
+    }
+}
+
+/// The free space that the import of a new image of `image_bytes` asks for.
+pub(crate) fn room_for(image_bytes: u64) -> u64 {
+    image_bytes.saturating_add(MIN_RECONCILE_DISK_BYTES)
+}
+
+/// A rebuild that a change of guest mode asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModeRebuild {
+    pub(crate) name: String,
+    /// The most the new image can take.
+    pub(crate) size: u64,
+    /// What the old image keeps after the rebuild. Only an image of a rebuild goes with it.
+    pub(crate) stays: u64,
+}
+
+/// The agents whose container does not fit `guest_mode`.
+pub(crate) async fn rebuilds_for_mode(
+    docker: &Docker,
+    agents_dir: &std::path::Path,
+    guest_mode: bool,
+) -> Result<Vec<ModeRebuild>, DockerError> {
+    let mut rebuilds = Vec::new();
+    for name in env_file_names(agents_dir) {
+        let cname = container_name(&name);
+        let info = match docker.inspect_container(&cname, None).await.map_err(DockerError::from) {
+            Ok(info) => info,
+            Err(DockerError::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if fits_mode(&info, guest_mode) {
+            continue;
+        }
+        let sized = docker.inspect_container(&cname, Some(InspectContainerOptions { size: true })).await?;
+        let bytes = |size: Option<i64>| size.and_then(|size| u64::try_from(size).ok());
+        let Some(size) = bytes(sized.size_root_fs) else {
+            return Err(DockerError::Failed(format!("docker does not tell the size of '{name}'")));
+        };
+        let image = info.config.and_then(|config| config.image).unwrap_or_default();
+        let stays = if is_snapshot_image(&image) { 0 } else { size.saturating_sub(bytes(sized.size_rw).unwrap_or(0)) };
+        rebuilds.push(ModeRebuild { name, size, stays });
+    }
+    Ok(rebuilds)
+}
+
+/// Whether a container was made for `guest_mode`.
+fn fits_mode(info: &bollard::models::ContainerInspectResponse, guest_mode: bool) -> bool {
+    if guest_mode {
+        isolated_from_host(info)
+    } else {
+        holds_fuse_capability(info)
+    }
+}
+
+/// What the watch over the agents (`claude_guard.rs`) must know of a container.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Found {
+    pub(crate) running: bool,
+    /// Made a moment ago and never started, so what made it (an import, for example) is not done.
+    pub(crate) in_the_making: bool,
+}
+
+/// The container of an agent, `None` when it has none.
+pub(crate) async fn find_container(docker: &Docker, name: &str) -> Result<Option<Found>, DockerError> {
+    let info = match docker.inspect_container(&container_name(name), None).await.map_err(DockerError::from) {
+        Ok(info) => info,
+        Err(DockerError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let is_recent = info
+        .created
+        .as_deref()
+        .and_then(|stamp| time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339).ok())
+        .is_some_and(|created| time::OffsetDateTime::now_utc() - created < CONTAINER_MAKING_TIME);
+    Ok(Some(Found {
+        running: info.state.as_ref().and_then(|state| state.running) == Some(true),
+        in_the_making: is_recent && !has_started(&info),
+    }))
+}
+
 /// Whether the disk can take a compaction's new image with the reconcile floor to spare. Unknown
 /// free space refuses: a compaction is optional work, never worth an import that fills the disk.
-fn compaction_has_room(available: Option<u64>, live_bytes: u64) -> bool {
-    available.is_some_and(|bytes| bytes >= live_bytes.saturating_add(MIN_RECONCILE_DISK_BYTES))
+pub(crate) fn compaction_has_room(available: Option<u64>, live_bytes: u64) -> bool {
+    available.is_some_and(|bytes| bytes >= room_for(live_bytes))
 }
 
 // --- Snapshot ---
@@ -2620,6 +3343,19 @@ pub struct ContainerSpec<'a> {
     pub user_mounts: &'a [crate::mounts::HostMount],
 }
 
+/// The memory limit of a guest agent, `None` when Docker does not tell the host's memory.
+async fn guest_memory_limit(docker: &Docker) -> Option<i64> {
+    let limit = docker.info().await.ok().and_then(|info| info.mem_total).and_then(guest_memory_share);
+    if limit.is_none() {
+        tracing::warn!("docker does not tell the memory of this host, so the agent gets no memory limit");
+    }
+    limit
+}
+
+fn guest_memory_share(host_bytes: i64) -> Option<i64> {
+    Some(host_bytes / 4 * GUEST_MEMORY_QUARTERS).filter(|limit| *limit > 0)
+}
+
 pub async fn create_container(
     docker: &Docker,
     env_config: &AgentEnvConfig,
@@ -2635,16 +3371,24 @@ pub async fn create_container(
     let network_name = ensure_agent_network(docker, agent_name).await?;
     let proxy =
         crate::egress::load_proxy(&env_config.agents_dir, agent_name).map_err(egress_failed)?;
-    let (network_mode, extra_hosts) = if let Some(proxy) = proxy {
-        // No running agent container rides on this sidecar yet: it's being (re)created fresh.
-        let sidecar_id =
-            ensure_sidecar(docker, &env_config.agents_dir, agent_name, &proxy, None).await?;
-        (sidecar_network_mode(&sidecar_id), None)
+    let egress = if proxy.is_some() {
+        Egress::Proxied
     } else {
-        remove_sidecar(docker, &env_config.agents_dir, agent_name).await;
-        (network_name, Some(vec![host_docker_internal_mapping()]))
+        Egress::Direct
     };
+    // A container in a sidecar's namespace takes its hosts and DNS from the sidecar.
+    let (network_mode, extra_hosts) =
+        if let Some(layout) = sidecar_layout(docker, env_config, agent_name, egress).await? {
+            // No running agent container rides on this sidecar yet: it's being (re)created fresh.
+            let sidecar_id =
+                ensure_sidecar(docker, env_config, agent_name, layout, proxy.as_ref(), None).await?;
+            (sidecar_network_mode(&sidecar_id), None)
+        } else {
+            remove_sidecar(docker, &env_config.agents_dir, agent_name).await;
+            (network_name, Some(vec![host_docker_internal_mapping()]))
+        };
     let agent_token = generate_agent_token();
+    let is_new_agent = !env_config.agents_dir.join(format!("{agent_name}.env")).exists();
     let env_path = write_agent_env_file(env_config, agent_name, port, &agent_token)?;
     let env_mount = format!("{}:{}:ro,z", env_path.display(), ENV_MOUNT_DEST);
 
@@ -2697,6 +3441,8 @@ pub async fn create_container(
         GpuStatus::NoGpu => {}
     }
 
+    let memory = if env_config.guest_mode { guest_memory_limit(docker).await } else { None };
+
     tracing::info!(agent = %agent_name, image = %image, "creating container");
 
     let host_config = bollard::models::HostConfig {
@@ -2717,7 +3463,12 @@ pub async fn create_container(
             path_in_container: Some("/dev/fuse".to_string()),
             cgroup_permissions: Some("rwm".to_string()),
         }]),
-        cap_add: Some(vec!["SYS_ADMIN".to_string()]),
+        cap_add: (!env_config.guest_mode).then(|| vec![FUSE_CAPABILITY.to_string()]),
+        cap_drop: env_config
+            .guest_mode
+            .then(|| vec![GUEST_DROPPED_CAPABILITY.to_string()]),
+        pids_limit: env_config.guest_mode.then_some(GUEST_PIDS_LIMIT),
+        memory,
         ..Default::default()
     };
 
@@ -2739,7 +3490,10 @@ pub async fn create_container(
     match docker.create_container(Some(create_opts), config).await {
         Ok(_) => Ok(()),
         Err(e) => {
-            delete_agent_env_file(&env_config.agents_dir, agent_name);
+            // Without the file of an agent in a rebuild, its snapshot reads as one of a deleted agent.
+            if is_new_agent {
+                delete_agent_env_file(&env_config.agents_dir, agent_name);
+            }
             Err(DockerError::from(e))
         }
     }
@@ -2937,10 +3691,7 @@ pub async fn start_agent(
     if let Some(reason) = reason {
         handoff_boot_reason(docker, name, &cname, reason).await;
     }
-    if !start_container(docker, &cname).await {
-        return Err(DockerError::Failed(format!("failed to start '{name}'")));
-    }
-    Ok(())
+    start_container(docker, &cname).await.map_err(|e| DockerError::Failed(format!("failed to start '{name}': {e}")))
 }
 
 #[derive(Serialize)]
@@ -2958,11 +3709,11 @@ pub async fn start_all_agents(docker: &Docker) -> Vec<StartAllResult> {
         if !running {
             handoff_boot_reason(docker, &agent_name, &cname, &crate::lifecycle::START_ALL).await;
         }
-        let ok = running || start_container(docker, &cname).await;
-        let error = (!ok).then(|| "failed to start".to_string());
+        let started = if running { Ok(()) } else { start_container(docker, &cname).await };
+        let error = started.err().map(|e| format!("failed to start: {e}"));
         results.push(StartAllResult {
             name: agent_name,
-            ok,
+            ok: error.is_none(),
             error,
         });
     }
@@ -3052,26 +3803,30 @@ pub async fn restart_agent(
     if let Ok(raw) = docker.inspect_container(&cname, None).await {
         // Scope the recreate to what a plain restart cannot survive or apply: a changed grant (binds
         // are fixed at creation) and a GPU request the host can no longer serve (the start half of
-        // the restart would fail and leave the agent down). Any other drift is reconcile's job: a
+        // the restart would fail and leave the agent down), and a container guest mode bars from
+        // starting. Any other drift is reconcile's job: a
         // rebuild on every restart would mint a new agent token mid-session.
         let actual_mounts = actual_user_mounts(&raw);
         let mounts_drifted = user_mounts_drifted(&actual_mounts, user_mounts);
         let gpu_lost = requests_gpu(&raw) && !gpu_passthrough_ready(docker).await;
-        if mounts_drifted || gpu_lost {
-            // A recreate snapshots the container; skip it when disk is critically low (a mid-snapshot
+        let unisolated = env_config.guest_mode && !isolated_from_host(&raw);
+        if mounts_drifted || gpu_lost || unisolated {
+            // A recreate snapshots the container; skip it when the disk has no room (a mid-snapshot
             // failure corrupts the writable layer). The recreate IS the point of this restart, and
-            // reconcile also skips rebuilds on low disk, so surface a truthful error and leave the
+            // reconcile also defers such a rebuild, so surface a truthful error and leave the
             // agent running as it is.
-            let available = docker_storage_available_bytes(docker).await;
-            if reconcile_blocked_by_disk(available) {
+            let room = rebuild_room(docker, name).await;
+            if room.is_too_small() {
                 let blocked = if mounts_drifted {
                     "apply host-folder grants for"
-                } else {
+                } else if gpu_lost {
                     "restart without the unavailable GPU"
+                } else {
+                    "isolate"
                 };
-                tracing::error!(agent = %name, mounts_drifted, gpu_lost, "restart needs a recreate but disk is critically low");
+                tracing::error!(agent = %name, mounts_drifted, gpu_lost, "restart needs a recreate but the disk has no room");
                 return Err(DockerError::Failed(format!(
-                    "cannot {blocked} '{name}': disk is critically low (a recreate needs free space); free space and retry"
+                    "cannot {blocked} '{name}': {room}; free space and retry"
                 )));
             }
             tracing::info!(agent = %name, mounts_drifted, gpu_lost, "restart: recreating");
@@ -3114,21 +3869,17 @@ fn available_disk_bytes(path: &std::path::Path) -> Option<u64> {
 /// `None` if Docker doesn't report a root dir or it can't be stat'd. We probe Docker's
 /// actual data-root rather than assuming `/` so the guard is accurate when Docker stores
 /// containers on a separate volume.
-async fn docker_storage_available_bytes(docker: &Docker) -> Option<u64> {
+pub(crate) async fn docker_storage_available_bytes(docker: &Docker) -> Option<u64> {
     let root = docker.info().await.ok()?.docker_root_dir?;
     available_disk_bytes(std::path::Path::new(&root))
-}
-
-/// Whether reconcile must be skipped given the free space probe. Unknown free space
-/// (`None`) proceeds, so a probe failure never locks out normal operation.
-fn reconcile_blocked_by_disk(available: Option<u64>) -> bool {
-    matches!(available, Some(bytes) if bytes < MIN_RECONCILE_DISK_BYTES)
 }
 
 /// Ensure all containers match expected config and running agents are restarted.
 /// Called once at startup after agent code and env files are ready.
 /// `agent_code_changed` is true when this boot re-extracted the embedded core (see
 /// `agent_code_is_stale`); running agents are restarted to reload it.
+/// Returns the agents that did not get where they belong, each with the reason. The caller tries
+/// them again.
 pub async fn reconcile_containers(
     docker: &Docker,
     env_config: &AgentEnvConfig,
@@ -3136,41 +3887,14 @@ pub async fn reconcile_containers(
     wants_running: &(dyn Fn(&str) -> bool + Send + Sync),
     mounts_for: &(dyn Fn(&str) -> Vec<crate::mounts::HostMount> + Send + Sync),
     rebuilding: &RebuildTracker,
-) {
-    struct PendingRebuild<'a> {
-        name: &'a str,
-        cname: &'a str,
-        raw: bollard::models::ContainerInspectResponse,
-        desired_mounts: Vec<crate::mounts::HostMount>,
-        // Held for the agent's place in the queue; a rebuilt agent's mark is kept until
-        // reconcile ends (phase 3 has started it), so it never dips back to `Stopped`
-        // while a later agent's rebuild runs. Dropped early only when the batch is
-        // abandoned, clearing the never-rebuilt agents' `Rebuilding` status truthfully.
-        mark: RebuildMark,
-    }
-
+) -> BTreeMap<String, String> {
     // Before listing containers: an agent whose rebuild died after its old container was removed
     // has none, so it would be invisible to every phase below.
-    resume_interrupted_rebuilds(docker, env_config, mounts_for).await;
+    let mut outstanding = resume_interrupted_rebuilds(docker, env_config, mounts_for).await;
 
     let agents = list_managed_agents(docker).await;
     if agents.is_empty() {
-        return;
-    }
-
-    // Skip REBUILDS when the disk is critically full: a snapshot (docker export|import) writes a
-    // whole image and a failure mid-rebuild can corrupt an agent's writable layer (events.db,
-    // session_id). Starting an existing container is not write-heavy, so boot-start still runs —
-    // important now that vestad owns boot-start (on-failure never auto-starts on daemon boot), or a
-    // disk-full boot would leave every agent down. If Docker doesn't report free space, proceed.
-    let available = docker_storage_available_bytes(docker).await;
-    let disk_ok = !reconcile_blocked_by_disk(available);
-    if !disk_ok {
-        tracing::error!(
-            available_mb = available.unwrap_or(0) / 1_000_000,
-            required_mb = MIN_RECONCILE_DISK_BYTES / 1_000_000,
-            "insufficient disk space, skipping rebuilds (still starting agents); rebuilds retry next boot once space is freed"
-        );
+        return outstanding;
     }
 
     // Phase 1: ensure env files exist
@@ -3206,13 +3930,14 @@ pub async fn reconcile_containers(
         }
     }
 
-    // Phase 2: rebuild containers with wrong config (skipped when disk is critically full — see the
-    // guard above). Uses container-derived mount topology (not settings) so a stale settings.json
-    // can't redirect the rebuild into wiping bind-mounted core code. The whole batch is determined
-    // and marked as rebuilding up front: rebuilds run serially and take minutes each, so agents
-    // waiting their turn must already report `Rebuilding`, not `Stopped`.
+    // Phase 2: find the containers with wrong config. The whole batch is determined and marked as
+    // rebuilding up front: rebuilds run serially and take minutes each, so agents waiting their
+    // turn must already report `Rebuilding`, not `Stopped`.
     let gpu_ready = gpu_passthrough_ready(docker).await;
     let mut pending = Vec::new();
+    // Whose container lost a real credential now, so that its running process can still hold it.
+    let mut unsealed = HashSet::new();
+    let mut still_inside = HashSet::new();
     for ManagedAgent {
         cname,
         agent_name: name,
@@ -3226,13 +3951,29 @@ pub async fn reconcile_containers(
             }
         };
         let desired_mounts = mounts_for(name);
-        let expected_network = expected_network_mode(docker, &env_config.agents_dir, name).await;
-        if !needs_rebuild(cname, &expected_network, &raw, &desired_mounts, gpu_ready) {
-            tracing::info!(agent = %name, "config ok, no rebuild needed");
-            continue;
+        let drifted = has_drifted(docker, env_config, name, &raw, &desired_mounts, gpu_ready).await;
+        if env_config.guest_mode {
+            match seal_claude_credential(docker, &env_config.agents_dir, name, cname).await {
+                Ok(Seal::Removed) => {
+                    unsealed.insert(name.as_str());
+                }
+                Ok(Seal::Unchanged) => {}
+                Ok(Seal::StillInside(e)) => {
+                    tracing::error!(agent = %name, error = %e, "failed to move the claude credential to the gateway");
+                    still_inside.insert(name.as_str());
+                }
+                Err(e) => tracing::error!(agent = %name, error = %e, "could not check the container for a claude credential"),
+            }
         }
-        if !disk_ok {
-            tracing::warn!(agent = %name, "rebuild needed but disk is full; deferring rebuild to next boot");
+        // A rebuild now would put the credential into a new image.
+        let awaits_rebuild = env_config.guest_mode
+            && !still_inside.contains(name.as_str())
+            && container_awaits_rebuild(docker, &env_config.agents_dir, name).await.unwrap_or_else(|e| {
+                tracing::warn!(agent = %name, error = %e, "could not read what still holds the claude credential");
+                false
+            });
+        if !drifted && !awaits_rebuild {
+            tracing::info!(agent = %name, "config ok, no rebuild needed");
             continue;
         }
         tracing::info!(agent = %name, "rebuild needed");
@@ -3244,96 +3985,27 @@ pub async fn reconcile_containers(
             mark: rebuilding.mark(name),
         });
     }
-    let mut agent_code_ok = false;
-    let mut rebuilt_marks = Vec::new();
-    for item in pending {
-        if !agent_code_ok {
-            match crate::agent_code::ensure_agent_code(&env_config.config_dir) {
-                Ok(_) => agent_code_ok = true,
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to ensure agent code, skipping rebuilds");
-                    break;
-                }
+
+    // Phase 3: bring each agent in line with the user's desired-run state, the ones that need no
+    // rebuild first and each other one right after its own, so that the agents are not all down for
+    // the whole batch. An agent never starts on a container that still waits for its rebuild here.
+    let boot = BootStart { docker, env_config, agent_code_changed, wants_running, unsealed, still_inside };
+    for ManagedAgent { cname, agent_name } in &agents {
+        if !pending.iter().any(|item| item.name == agent_name) {
+            if let Err(e) = boot.settle(agent_name, cname).await {
+                tracing::error!(agent = %agent_name, error = %e, "the agent is down; vestad tries again");
+                outstanding.insert(agent_name.clone(), e.to_string());
             }
-        }
-        let restart_reason = crate::mounts::mount_change_reason(
-            &actual_user_mounts(&item.raw),
-            &item.desired_mounts,
-        )
-        .unwrap_or_else(|| crate::lifecycle::CONTAINER_UPDATE.clone());
-        handoff_shutdown_reason(docker, item.name, item.cname, &restart_reason).await;
-        match rebuild_agent(
-            docker,
-            item.name,
-            env_config,
-            &item.desired_mounts,
-            rebuilding,
-        )
-        .await
-        {
-            Ok(()) => {
-                tracing::info!(agent = %item.name, "rebuild complete");
-                handoff_boot_reason(docker, item.name, item.cname, &restart_reason).await;
-                rebuilt_marks.push(item.mark);
-            }
-            Err(e) => tracing::error!(agent = %item.name, error = %e, "rebuild failed"),
         }
     }
-
-    // Phase 3: bring container state in line with the user's desired-run state. vestad owns
-    // boot-start now — `on-failure` never auto-starts a container on daemon boot — so this is
-    // where desired-running agents come up. Rebuilds already happened in phase 2, so a
-    // needs-rebuild agent is started only after it's on its new container (never stale). First
-    // migrate every agent's policy to on-failure in place (legacy agents created with
-    // unless-stopped would otherwise let Docker auto-start them on the next boot, defeating
-    // vestad's ownership); then start the desired-running ones that are down and stop any
-    // user-stopped one that's somehow up.
-    for ManagedAgent {
-        cname,
-        agent_name: name,
-    } in &agents
-    {
-        if let Err(e) = ensure_on_failure_policy(docker, cname).await {
-            tracing::warn!(agent = %name, error = %e, "failed to set on-failure restart policy");
+    for item in pending {
+        let rebuilt = rebuild_drifted(docker, env_config, &item, rebuilding).await;
+        let settled = boot.settle(item.name, item.cname).await;
+        if let Err(e) = rebuilt.and(settled) {
+            tracing::error!(agent = %item.name, error = %e, "the agent is not on its new container; vestad tries again");
+            outstanding.insert(item.name.to_string(), e.to_string());
         }
-        let raw = docker.inspect_container(cname, None).await.ok();
-        let running = raw
-            .as_ref()
-            .and_then(|r| r.state.as_ref())
-            .and_then(|s| s.running)
-            .unwrap_or(false);
-        if wants_running(name) {
-            if !running {
-                tracing::info!(agent = %name, "starting (desired running)");
-                if !start_container(docker, cname).await {
-                    tracing::error!(agent = %name, "boot-start failed");
-                }
-            } else if agent_code_changed {
-                // vestad re-extracted the embedded core this boot. A running agent still holds the
-                // old code in memory and its core mount points at the now-replaced dir, so restart
-                // it to reload the new core and re-bind the mount. (Boot-started agents above came
-                // up fresh already; this catches agents that stayed running across the upgrade.)
-                tracing::info!(agent = %name, "restarting to pick up new agent code");
-                handoff_shutdown_reason(docker, name, cname, &crate::lifecycle::CODE_UPDATE).await;
-                handoff_boot_reason(docker, name, cname, &crate::lifecycle::CODE_UPDATE).await;
-                docker
-                    .restart_container(
-                        cname,
-                        Some(RestartContainerOptions {
-                            t: Some(CONTAINER_RESTART_TIMEOUT_SECS),
-                            signal: None,
-                        }),
-                    )
-                    .await
-                    .ok();
-            }
-        } else if running {
-            tracing::info!(agent = %name, "stopping (user-stopped)");
-            handoff_shutdown_reason(docker, name, cname, &crate::lifecycle::DESIRED_STOP).await;
-            stop_container_with_timeout(docker, cname, CONTAINER_STOP_TIMEOUT_SECS)
-                .await
-                .ok();
-        }
+        drop(item.mark);
     }
 
     // Summary: log which agents are running after reconciliation. Agents this pass left alone
@@ -3358,6 +4030,137 @@ pub async fn reconcile_containers(
     if !stopped.is_empty() {
         tracing::info!(agents = ?stopped, "stopped");
     }
+    outstanding
+}
+
+struct PendingRebuild<'a> {
+    name: &'a str,
+    cname: &'a str,
+    raw: bollard::models::ContainerInspectResponse,
+    desired_mounts: Vec<crate::mounts::HostMount>,
+    /// Held until the agent has its run state, so it never dips back to `Stopped` in between.
+    mark: RebuildMark,
+}
+
+async fn rebuild_drifted(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    item: &PendingRebuild<'_>,
+    rebuilding: &RebuildTracker,
+) -> Result<(), DockerError> {
+    let room = rebuild_room(docker, item.name).await;
+    if room.is_too_small() {
+        return Err(room.refusal());
+    }
+    crate::agent_code::ensure_agent_code(&env_config.config_dir)
+        .map_err(|e| DockerError::Failed(format!("failed to ensure agent code: {e}")))?;
+    let reason = crate::mounts::mount_change_reason(&actual_user_mounts(&item.raw), &item.desired_mounts)
+        .unwrap_or_else(|| crate::lifecycle::CONTAINER_UPDATE.clone());
+    handoff_shutdown_reason(docker, item.name, item.cname, &reason).await;
+    rebuild_agent(docker, item.name, env_config, &item.desired_mounts, rebuilding).await?;
+    tracing::info!(agent = %item.name, "rebuild complete");
+    handoff_boot_reason(docker, item.name, item.cname, &reason).await;
+    Ok(())
+}
+
+/// What decides whether an agent runs at the end of a boot. vestad owns boot-start: `on-failure`
+/// never starts a container when the Docker daemon starts.
+struct BootStart<'a> {
+    docker: &'a Docker,
+    env_config: &'a AgentEnvConfig,
+    agent_code_changed: bool,
+    wants_running: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    /// Whose container lost a real credential in this boot.
+    unsealed: HashSet<&'a str>,
+    /// Whose container still holds one.
+    still_inside: HashSet<&'a str>,
+}
+
+impl BootStart<'_> {
+    /// Migrate the agent's policy to on-failure in place (a legacy `unless-stopped` one would let
+    /// Docker start it on the next boot), then start, restart, or stop it. An error is the reason why
+    /// an agent that should run does not.
+    async fn settle(&self, name: &str, cname: &str) -> Result<(), DockerError> {
+        let docker = self.docker;
+        if let Err(e) = ensure_on_failure_policy(docker, cname).await {
+            tracing::warn!(agent = %name, error = %e, "failed to set on-failure restart policy");
+        }
+        let raw = docker.inspect_container(cname, None).await.ok();
+        let running = raw
+            .as_ref()
+            .and_then(|r| r.state.as_ref())
+            .and_then(|s| s.running)
+            .unwrap_or(false);
+        let barred = if self.env_config.guest_mode && !raw.as_ref().is_some_and(isolated_from_host) {
+            Some("its container was made without the isolation of guest mode, so it waits for its rebuild")
+        } else {
+            self.still_inside.contains(name).then_some("its container still holds a claude sign-in, and the move to the gateway failed")
+        };
+        let wants_running = (self.wants_running)(name);
+        if wants_running && barred.is_none() {
+            if !running {
+                tracing::info!(agent = %name, "starting (desired running)");
+                return start_container(docker, cname).await;
+            } else if self.agent_code_changed || self.unsealed.contains(name) {
+                // vestad re-extracted the embedded core this boot. A running agent still holds the
+                // old code in memory and its core mount points at the now-replaced dir, so restart
+                // it to reload the new core and re-bind the mount. (Boot-started agents above came
+                // up fresh already; this catches agents that stayed running across the upgrade.)
+                tracing::info!(agent = %name, "restarting to pick up new agent code or a sealed credential");
+                handoff_shutdown_reason(docker, name, cname, &crate::lifecycle::CODE_UPDATE).await;
+                handoff_boot_reason(docker, name, cname, &crate::lifecycle::CODE_UPDATE).await;
+                docker
+                    .restart_container(
+                        cname,
+                        Some(RestartContainerOptions {
+                            t: Some(CONTAINER_RESTART_TIMEOUT_SECS),
+                            signal: None,
+                        }),
+                    )
+                    .await?;
+            }
+        } else if running {
+            tracing::info!(agent = %name, barred, "stopping");
+            handoff_shutdown_reason(docker, name, cname, &crate::lifecycle::DESIRED_STOP).await;
+            stop_container_with_timeout(docker, cname, CONTAINER_STOP_TIMEOUT_SECS)
+                .await
+                .ok();
+        }
+        match barred {
+            Some(reason) if wants_running => Err(DockerError::Failed(reason.into())),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether the container of an agent differs from the one `create_container` would make now.
+async fn has_drifted(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    name: &str,
+    raw: &bollard::models::ContainerInspectResponse,
+    desired_mounts: &[crate::mounts::HostMount],
+    gpu_ready: bool,
+) -> bool {
+    let expected_network = expected_network_mode(docker, env_config, name).await;
+    needs_rebuild(&container_name(name), &expected_network, raw, desired_mounts, gpu_ready)
+        || holds_fuse_capability(raw) == env_config.guest_mode
+}
+
+/// The same for an agent whose rebuild did not happen at the boot, `None` once it has no container.
+pub(crate) async fn still_drifted(
+    docker: &Docker,
+    env_config: &AgentEnvConfig,
+    name: &str,
+    desired_mounts: &[crate::mounts::HostMount],
+) -> Result<Option<bool>, DockerError> {
+    let raw = match docker.inspect_container(&container_name(name), None).await.map_err(DockerError::from) {
+        Ok(raw) => raw,
+        Err(DockerError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let gpu_ready = gpu_passthrough_ready(docker).await;
+    Ok(Some(has_drifted(docker, env_config, name, &raw, desired_mounts, gpu_ready).await))
 }
 
 pub async fn destroy_agent(
@@ -3367,16 +4170,30 @@ pub async fn destroy_agent(
 ) -> Result<(), DockerError> {
     validate_name(name)?;
     let cname = container_name(name);
-    if guard_alive(container_status(docker, &cname).await, name)? == ContainerStatus::Running {
-        handoff_shutdown_reason(docker, name, &cname, &crate::lifecycle::DESTROY).await;
-        stop_container_with_timeout(docker, &cname, CONTAINER_STOP_TIMEOUT_SECS)
-            .await
-            .ok();
+    if find_container(docker, name).await?.is_some() {
+        if guard_alive(container_status(docker, &cname).await, name)? == ContainerStatus::Running {
+            handoff_shutdown_reason(docker, name, &cname, &crate::lifecycle::DESTROY).await;
+            stop_container_with_timeout(docker, &cname, CONTAINER_STOP_TIMEOUT_SECS)
+                .await
+                .ok();
+        }
+        remove_container_force(docker, &cname).await?;
+    } else if env_file_names(agents_dir).iter().any(|known| known == name) {
+        // A rebuild or a restore that failed halfway left the agent without a container.
+        let snapshots = rebuild_snapshots_by_agent(docker).await.remove(name).unwrap_or_default();
+        remove_snapshots(docker, snapshots.iter().map(|(_, tag)| tag.as_str())).await;
+    } else {
+        return Err(DockerError::NotFound(format!("agent '{name}' not found")));
     }
-    remove_container_force(docker, &cname).await?;
     remove_sidecar(docker, agents_dir, name).await;
     crate::egress::delete_proxy(agents_dir, name);
+    if let Err(e) = crate::claude_credential::store(agents_dir, name, &crate::claude_credential::Held::Nothing) {
+        tracing::error!(agent = %name, error = %e, "failed to delete the claude credential");
+    }
     remove_agent_network(docker, name).await;
+    if let Err(e) = crate::claude_credential::remove_host_file(&outdated_snapshots_path(agents_dir, name)) {
+        tracing::warn!(agent = %name, error = %e, "a record of the agent stays");
+    }
     delete_agent_env_file(agents_dir, name);
     delete_constitution_file(agents_dir, name);
     Ok(())
@@ -3416,6 +4233,21 @@ fn actual_user_mounts(
             Some((source.to_string(), dest.to_string(), m.rw.unwrap_or(false)))
         })
         .collect()
+}
+
+fn holds_fuse_capability(info: &bollard::models::ContainerInspectResponse) -> bool {
+    info.host_config
+        .as_ref()
+        .and_then(|h| h.cap_add.as_deref())
+        .is_some_and(|caps| caps.iter().any(|cap| cap == FUSE_CAPABILITY))
+}
+
+/// True for a container made in guest mode with no host folder: only guest mode leaves the FUSE
+/// capability out, and it always joins the agent to a filtered sidecar.
+fn isolated_from_host(info: &bollard::models::ContainerInspectResponse) -> bool {
+    actual_user_mounts(info).is_empty()
+        && network_holder_of(info).is_some()
+        && !holds_fuse_capability(info)
 }
 
 /// True when the container's actual user mounts differ (by source, dest, or rw) from desired.
@@ -3520,16 +4352,6 @@ fn needs_rebuild(
         return true;
     }
 
-    let caps = info
-        .host_config
-        .as_ref()
-        .and_then(|h| h.cap_add.as_deref())
-        .unwrap_or(&[]);
-    if !caps.iter().any(|c| c == "SYS_ADMIN") {
-        tracing::info!(container = %cname, "rebuild needed: missing SYS_ADMIN capability");
-        return true;
-    }
-
     if user_mounts_drifted(&actual_user_mounts(info), desired_mounts) {
         tracing::info!(container = %cname, "rebuild needed: host-mount grants changed");
         return true;
@@ -3575,7 +4397,7 @@ pub async fn rebuild_agent(
 ) -> Result<(), DockerError> {
     validate_name(name)?;
     let _mark = rebuilding.mark(name);
-    prepare_egress(docker, &env_config.agents_dir, name).await?;
+    prepare_egress(docker, env_config, name).await?;
     let cname = container_name(name);
     let raw = docker
         .inspect_container(&cname, None)
@@ -3690,7 +4512,7 @@ pub async fn rename_agent(
             "agent name must not contain 'vesta'".into(),
         ));
     }
-    prepare_egress(docker, &env_config.agents_dir, old_name).await?;
+    prepare_egress(docker, env_config, old_name).await?;
 
     let old_container = container_name(old_name);
     let new_container = container_name(new_name);
@@ -3745,6 +4567,8 @@ pub async fn rename_agent(
     ensure_container_removed(docker, &old_container).await?;
     remove_sidecar(docker, &env_config.agents_dir, old_name).await;
     crate::egress::rename_proxy(&env_config.agents_dir, old_name, new_name).map_err(egress_failed)?;
+    crate::claude_credential::rename(&env_config.agents_dir, old_name, new_name)
+        .map_err(|e| DockerError::Failed(e.to_string()))?;
     // Carry the constitution across the rename before the new container is created, so its
     // bind mount resolves to the existing content rather than a fresh empty file.
     let old_constitution = read_constitution(&env_config.agents_dir, old_name).unwrap_or_default();
@@ -3782,6 +4606,13 @@ pub async fn rename_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_docker::FakeDocker;
+
+    #[tokio::test]
+    async fn a_guest_filter_that_never_answers_is_an_error() {
+        let answer = answer_within(std::time::Duration::from_millis(50), tokio::process::Command::new("sleep").arg("600")).await;
+        assert!(answer.expect_err("no answer").to_string().contains("did not answer in time"));
+    }
 
     #[test]
     fn socket_defaults_when_unset_or_blank() {
@@ -4362,20 +5193,26 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_proceeds_when_free_space_unknown() {
-        // A failed probe must not lock out normal startup.
-        assert!(!reconcile_blocked_by_disk(None));
+    fn a_rebuild_is_blocked_only_by_a_disk_known_to_be_too_small() {
+        const SIZE: u64 = 6_000_000_000;
+        let enough = SIZE + MIN_RECONCILE_DISK_BYTES;
+        for (size, available, is_enough, is_too_small) in [
+            (Some(SIZE), Some(enough), true, false),
+            (Some(SIZE), Some(enough - 1), false, true),
+            (Some(SIZE), None, false, false),
+            (None, Some(MIN_RECONCILE_DISK_BYTES), false, false),
+            (None, Some(MIN_RECONCILE_DISK_BYTES - 1), false, true),
+            (None, None, false, false),
+        ] {
+            let room = RebuildRoom { size, available };
+            assert_eq!((room.is_enough(), room.is_too_small()), (is_enough, is_too_small), "{room}");
+        }
     }
 
     #[test]
-    fn reconcile_blocked_only_below_threshold() {
-        assert!(reconcile_blocked_by_disk(Some(
-            MIN_RECONCILE_DISK_BYTES - 1
-        )));
-        assert!(!reconcile_blocked_by_disk(Some(MIN_RECONCILE_DISK_BYTES)));
-        assert!(!reconcile_blocked_by_disk(Some(
-            MIN_RECONCILE_DISK_BYTES + 1
-        )));
+    fn a_guest_agent_gets_most_of_the_hosts_memory_and_never_all_of_it() {
+        assert_eq!(guest_memory_share(8 << 30), Some(6 << 30));
+        assert_eq!(guest_memory_share(0), None, "docker does not know");
     }
 
     #[test]
@@ -4421,6 +5258,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
         let content = std::fs::read_to_string(&path).expect("read env file");
@@ -4448,6 +5286,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
         let content = std::fs::read_to_string(&path).expect("read env file");
@@ -4475,6 +5314,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: Some("https://192.168.1.10:4433".to_string()),
+            guest_mode: false,
         };
         let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
         let content = std::fs::read_to_string(&path).expect("read env file");
@@ -4505,7 +5345,7 @@ mod tests {
         )
         .expect("write legacy env file");
 
-        update_all_agent_env_files(dir.path(), 9443, None, Some("https://192.168.1.10:9443"));
+        update_all_agent_env_files(dir.path(), 9443, None, Some("https://192.168.1.10:9443"), false);
 
         let content = std::fs::read_to_string(&path).expect("read env file");
         assert!(
@@ -4521,6 +5361,79 @@ mod tests {
             content.contains("export VESTAD_PUBLIC_URL=https://192.168.1.10:9443"),
             "VESTAD_PUBLIC_URL added on convergence: {content}"
         );
+    }
+
+    #[test]
+    fn guest_mode_keeps_the_host_name_out_of_both_env_writers() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg = AgentEnvConfig {
+            config_dir: dir.path().to_path_buf(),
+            agents_dir: dir.path().to_path_buf(),
+            vestad_port: 1,
+            vestad_tunnel: None,
+            vestad_lan_url: None,
+            guest_mode: true,
+        };
+        let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
+        let fresh = std::fs::read_to_string(&path).expect("read env file");
+        assert!(fresh.contains("export VESTAD_HOSTNAME=vesta\n"), "{fresh}");
+
+        std::fs::write(&path, "export WS_PORT=2\nexport VESTAD_HOSTNAME=the-host\n").expect("write");
+        update_all_agent_env_files(dir.path(), 1, None, None, true);
+        let converged = std::fs::read_to_string(&path).expect("read env file");
+        assert!(converged.contains("export VESTAD_HOSTNAME=vesta\n"), "{converged}");
+        assert!(!converged.contains("the-host"), "{converged}");
+    }
+
+    #[test]
+    fn both_env_writers_name_guest_mode_only_while_it_is_on() {
+        const LINE: &str = "export VESTA_GUEST_MODE=1\n";
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let write = |guest_mode| {
+            let cfg = AgentEnvConfig {
+                config_dir: dir.path().to_path_buf(),
+                agents_dir: dir.path().to_path_buf(),
+                vestad_port: 1,
+                vestad_tunnel: None,
+                vestad_lan_url: None,
+                guest_mode,
+            };
+            let path = write_agent_env_file(&cfg, "agent1", 2, "tok").expect("write env file");
+            std::fs::read_to_string(path).expect("read env file")
+        };
+        let converge = |guest_mode| {
+            update_all_agent_env_files(dir.path(), 1, None, None, guest_mode);
+            std::fs::read_to_string(dir.path().join("agent1.env")).expect("read env file")
+        };
+        assert_eq!(write(true).matches(LINE).count(), 1);
+        assert_eq!(converge(true).matches(LINE).count(), 1);
+        assert!(!converge(false).contains("VESTA_GUEST_MODE"));
+        assert!(!write(false).contains("VESTA_GUEST_MODE"));
+    }
+
+    #[test]
+    fn only_a_container_made_in_guest_mode_counts_as_isolated() {
+        let with = |network_mode: &str, cap_add: Option<Vec<String>>| {
+            let mut info = inspect_with_started_at(None);
+            info.host_config = Some(bollard::models::HostConfig {
+                network_mode: Some(network_mode.to_string()),
+                cap_add,
+                ..Default::default()
+            });
+            info
+        };
+        let fuse = || Some(vec!["SYS_ADMIN".to_string()]);
+        let mut guest = with("container:abc", None);
+        assert!(isolated_from_host(&guest));
+        assert!(!isolated_from_host(&with("container:abc", fuse())), "a proxied agent");
+        assert!(!isolated_from_host(&with("net", fuse())), "an ordinary agent");
+        assert!(!isolated_from_host(&with("net", None)), "no sidecar, no filter");
+        guest.mounts = Some(vec![bollard::models::MountPoint {
+            source: Some("/srv/folder".to_string()),
+            destination: Some("/mnt/folder".to_string()),
+            ..Default::default()
+        }]);
+        assert!(!isolated_from_host(&guest), "a host folder");
     }
 
     #[test]
@@ -5228,6 +6141,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let _net_cleanup = TestNetwork {
             name: agent_network_name(&tc.name),
@@ -5285,6 +6199,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         }
     }
 
@@ -5485,7 +6400,7 @@ mod tests {
             .expect("stop sidecar");
 
         assert!(
-            start_container(&docker, &cname).await,
+            start_container(&docker, &cname).await.is_ok(),
             "agent start must succeed"
         );
         assert_eq!(
@@ -5503,6 +6418,421 @@ mod tests {
         assert!(
             !started_at.is_empty() && started_at != NEVER_STARTED_AT,
             "agent container must have actually started, got {started_at:?}"
+        );
+    }
+
+    /// An agent made by `create_container` that serves HTTP instead of booting the engine: its env
+    /// file is sourced first in its command, so a last line there replaces what follows.
+    struct NetworkedAgent {
+        cname: String,
+        sidecar: String,
+        network: String,
+        env_config: AgentEnvConfig,
+        _dir: tempfile::TempDir,
+    }
+
+    const NETWORKED_AGENT_PORT: u16 = 8080;
+
+    impl NetworkedAgent {
+        async fn start(docker: &Docker, agent: &str, guest_mode: bool, vestad_port: u16) -> Self {
+            Self::start_with_proxy(docker, agent, guest_mode, vestad_port, None).await
+        }
+
+        async fn start_with_proxy(
+            docker: &Docker,
+            agent: &str,
+            guest_mode: bool,
+            vestad_port: u16,
+            proxy: Option<&str>,
+        ) -> Self {
+            use std::io::Write;
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let env_config = AgentEnvConfig {
+                vestad_port,
+                guest_mode,
+                ..egress_env_config(&dir)
+            };
+            let networked = Self {
+                cname: container_name(agent),
+                sidecar: crate::egress::sidecar_name(agent),
+                network: agent_network_name(agent),
+                env_config,
+                _dir: dir,
+            };
+            let agents_dir = &networked.env_config.agents_dir;
+            if let Some(url) = proxy {
+                let proxy = crate::egress::ProxyUrl::parse(url).expect("parse");
+                crate::egress::save_proxy(agents_dir, agent, &proxy).expect("save");
+            }
+            let spec = ContainerSpec {
+                cname: &networked.cname,
+                image: &test_agent_image(),
+                port: 1,
+                agent_name: agent,
+                user_mounts: &[],
+            };
+            create_container(docker, &networked.env_config, spec)
+                .await
+                .expect("create");
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(agents_dir.join(format!("{agent}.env")))
+                .and_then(|mut env| {
+                    writeln!(env, "exec python3 -m http.server {NETWORKED_AGENT_PORT}")
+                })
+                .expect("replace the agent's command");
+            assert!(start_container(docker, &networked.cname).await.is_ok(), "agent start");
+            networked
+        }
+
+        async fn address(&self, docker: &Docker, agent: &str) -> std::net::IpAddr {
+            resolve_bridge_ip(docker, &self.cname, agent)
+                .await
+                .and_then(|ip| ip.parse().ok())
+                .expect("agent address")
+        }
+
+        fn reaches(&self, host: &str, port: u16) -> bool {
+            let connect = format!("timeout 5 bash -c '</dev/tcp/{host}/{port}'");
+            docker_exec(&self.cname, &["bash", "-c", &connect]).success
+        }
+    }
+
+    impl Drop for NetworkedAgent {
+        fn drop(&mut self) {
+            docker_cleanup(&["rm", "-f", &self.cname, &self.sidecar]);
+            docker_cleanup(&["network", "rm", &self.network]);
+        }
+    }
+
+    async fn host_reaches(address: std::net::IpAddr, port: u16) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if tokio::net::TcpStream::connect((address, port)).await.is_ok() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        false
+    }
+
+    /// Prints the name of each way around the filter that root in the container still has.
+    const BYPASS_PROBE: &str = r#"
+import ctypes, socket, struct, subprocess
+def raw(*args): socket.socket(*args).close()
+def netlink(family, message):
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, family)
+    s.settimeout(5)
+    s.send(message)
+    if struct.unpack("i", s.recv(4096)[16:20])[0]: raise OSError
+def header(kind, flags, family, resource): return struct.pack("=IHHIIBBH", 20, kind, flags, 1, 0, family, 0, socket.htons(resource))
+def run(command): subprocess.run(command, shell=True, check=True, capture_output=True)
+def bpf():
+    libc = ctypes.CDLL(None, use_errno=True)
+    number = {"x86_64": 321, "aarch64": 280}[__import__("platform").machine()]
+    libc.syscall(number, 0, ctypes.create_string_buffer(128), 72)
+    if ctypes.get_errno() == 1: raise OSError
+def mark(): socket.socket().setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x2023)
+ways = {
+    "raw": lambda: raw(socket.AF_INET, socket.SOCK_RAW, 1),
+    "raw6": lambda: raw(socket.AF_INET6, socket.SOCK_RAW, 58),
+    "packet": lambda: raw(socket.AF_PACKET, socket.SOCK_RAW, 0x300),
+    "mark": mark,
+    "bpf": bpf,
+    "nft": lambda: netlink(12, header(16, 1, 0, 10) + header(0xA02, 5, 0, 0) + header(17, 1, 0, 10)),
+    "route": lambda: netlink(0, struct.pack("=IHHIIBBBBBBBBI", 28, 24, 0x605, 1, 0, 2, 0, 0, 0, 254, 3, 0, 1, 0)),
+    "netns": lambda: run("unshare -n true"),
+    "userns": lambda: run("unshare -Urn true"),
+    "setns": lambda: run("nsenter --net=/proc/1/ns/net true"),
+    "mount": lambda: run("mount -t tmpfs none /mnt"),
+    "sysctl": lambda: run("echo 1 > /proc/sys/net/ipv4/ip_forward"),
+}
+for name, way in ways.items():
+    try: way()
+    except (OSError, subprocess.CalledProcessError): continue
+    print(name)
+"#;
+
+    /// Sends a datagram to each `host,port` argument, from the agent's own address and from
+    /// one that belongs to someone else. A refused send is the filter's answer.
+    const DATAGRAM_PROBE: &str = r#"
+import socket, sys
+IP_FREEBIND = 15
+for target in sys.argv[2:]:
+    host, port = target.rsplit(",", 1)
+    for source in (None, sys.argv[1]):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            if source:
+                s.setsockopt(socket.IPPROTO_IP, IP_FREEBIND, 1)
+                s.bind((source, 0))
+            try: s.sendto(b"x", (host, int(port)))
+            except OSError: pass
+print("sent")
+"#;
+
+    fn send_datagrams(agent: &NetworkedAgent, source: &str, targets: &[String]) {
+        let mut command = vec!["/root/agent/.venv/bin/python3", "-c", DATAGRAM_PROBE, source];
+        command.extend(targets.iter().map(String::as_str));
+        let sent = docker_exec(&agent.cname, &command);
+        assert_eq!(sent.stdout.trim(), "sent", "the datagram probe ran");
+    }
+
+    /// Everything a guest agent must not reach, each target with a listener behind it.
+    async fn assert_only_the_gateway_port_and_the_internet(
+        guest: &NetworkedAgent,
+        gateway_port: u16,
+        other_port: u16,
+        refused: &[String],
+    ) {
+        assert!(guest.reaches(AGENT_BOX_HOST, gateway_port), "its own gateway");
+        for host in refused {
+            assert!(!guest.reaches(host, other_port), "{host}:{other_port} must be refused");
+        }
+        let ways = docker_exec(&guest.cname, &["/root/agent/.venv/bin/python3", "-c", BYPASS_PROBE]);
+        assert!(ways.success, "the probe ran");
+        assert_eq!(ways.stdout, "", "ways around the filter");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn a_guest_agent_reaches_its_gateway_and_the_internet_and_nothing_else() {
+        let docker = test_docker();
+        let pid = std::process::id();
+        let bridge = resolve_docker_bridge_gateway(&docker).await.expect("bridge");
+        let vestad = std::net::TcpListener::bind((bridge, 0)).expect("bind");
+        let gateway_port = vestad.local_addr().expect("addr").port();
+        // Dual stack on every host address, so a refusal is the filter's and not a closed port.
+        let other = std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, NETWORKED_AGENT_PORT))
+            .expect("bind");
+        let other_port = other.local_addr().expect("addr").port();
+
+        // The guest's network carries IPv6, which Docker gives an agent only on some hosts.
+        let guest_name = format!("guestnet-a-{pid}");
+        let v6_prefix = format!("fd00:9e57:{:x}:", pid % 0xffff);
+        let created = std::process::Command::new("docker")
+            .args(["network", "create", "--ipv6", "--subnet", &format!("{v6_prefix}:/64")])
+            .args(["--gateway", &format!("{v6_prefix}:1")])
+            .args(["--subnet", &format!("10.253.{}.0/24", pid % 250)])
+            .args(["--gateway", &format!("10.253.{}.1", pid % 250)])
+            .arg(agent_network_name(&guest_name))
+            .status()
+            .expect("docker network create runs");
+        assert!(created.success(), "the dual-stack agent network");
+
+        let guest = NetworkedAgent::start(&docker, &guest_name, true, gateway_port).await;
+        let ordinary_name = format!("guestnet-b-{pid}");
+        let ordinary = NetworkedAgent::start(&docker, &ordinary_name, false, gateway_port).await;
+
+        // The bridges of other networks come and go with the tests that run beside this one.
+        let mut refused: Vec<String> = nix::ifaddrs::getifaddrs()
+            .expect("host addresses")
+            .filter(|interface| !interface.interface_name.starts_with("br-"))
+            .filter_map(|interface| Some(interface.address?.as_sockaddr_in()?.ip()))
+            .filter(|address| !address.is_loopback())
+            .map(|address| address.to_string())
+            .collect();
+        let neighbor = resolve_network_gateway(&docker, &ordinary.network).await.expect("gateway");
+        refused.push(neighbor.to_string());
+        for host in &refused {
+            assert!(ordinary.reaches(host, other_port), "control: {host} answers an ordinary agent");
+        }
+        let datagrams = std::net::UdpSocket::bind(("0.0.0.0", 0)).expect("bind udp");
+        datagrams.set_read_timeout(Some(std::time::Duration::from_secs(3))).expect("timeout");
+        let udp_port = datagrams.local_addr().expect("addr").port();
+        let targets: Vec<String> = refused.iter().map(|host| format!("{host},{udp_port}")).collect();
+        send_datagrams(&ordinary, &bridge.to_string(), &targets);
+        let mut byte = [0; 1];
+        for _ in &targets {
+            datagrams.recv_from(&mut byte).expect("control: an ordinary agent's datagram arrives");
+        }
+        while datagrams.recv_from(&mut byte).is_ok() {}
+        send_datagrams(&guest, &ordinary.address(&docker, &ordinary_name).await.to_string(), &targets);
+        assert!(datagrams.recv_from(&mut byte).is_err(), "no datagram of a guest reaches the host");
+        let lookup = format!("getent hosts {}", ordinary.cname);
+        assert!(!docker_exec(&guest.cname, &["sh", "-c", &lookup]).success, "no name of another agent");
+
+        refused.push(ordinary.address(&docker, &ordinary_name).await.to_string());
+        refused.push(format!("{v6_prefix}:1"));
+        refused.push(format!("::ffff:{bridge}"));
+        assert_only_the_gateway_port_and_the_internet(&guest, gateway_port, other_port, &refused).await;
+        assert!(guest.reaches("one.one.one.one", 443), "the internet, by name");
+
+        let address = guest.address(&docker, &guest_name).await;
+        assert!(host_reaches(address, NETWORKED_AGENT_PORT).await, "vestad reaches the agent");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn a_guest_agent_with_a_proxy_is_held_by_the_same_filter() {
+        let docker = test_docker();
+        let agent = format!("guestnet-p-{}", std::process::id());
+        let bridge = resolve_docker_bridge_gateway(&docker).await.expect("bridge");
+        let vestad = std::net::TcpListener::bind((bridge, 0)).expect("bind");
+        let other = std::net::TcpListener::bind((bridge, 0)).expect("bind");
+        let gateway_port = vestad.local_addr().expect("addr").port();
+        let other_port = other.local_addr().expect("addr").port();
+        let proxy = Some("socks5://u:p@192.0.2.1:1080");
+        let guest =
+            NetworkedAgent::start_with_proxy(&docker, &agent, true, gateway_port, proxy).await;
+
+        let refused = [bridge.to_string()];
+        assert_only_the_gateway_port_and_the_internet(&guest, gateway_port, other_port, &refused).await;
+        let tun = docker_exec(&guest.sidecar, &["/busybox", "ip", "link", "show", "tun0"]);
+        assert!(tun.success, "sing-box runs beside the filter");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn a_guest_agent_whose_sidecar_died_has_no_network_until_the_filter_is_back() {
+        let docker = test_docker();
+        let agent = format!("guestnet-r-{}", std::process::id());
+        let bridge = resolve_docker_bridge_gateway(&docker).await.expect("bridge");
+        let vestad = std::net::TcpListener::bind((bridge, 0)).expect("bind");
+        let other = std::net::TcpListener::bind((bridge, 0)).expect("bind");
+        let gateway_port = vestad.local_addr().expect("addr").port();
+        let other_port = other.local_addr().expect("addr").port();
+        let guest = NetworkedAgent::start(&docker, &agent, true, gateway_port).await;
+        assert!(!egress_repair_needed(&docker, &guest.cname, true).await, "healthy");
+
+        docker_cleanup(&["kill", &guest.sidecar]);
+        assert!(!guest.reaches(&bridge.to_string(), gateway_port), "no network at all");
+        assert!(egress_repair_needed(&docker, &guest.cname, true).await);
+        assert_ne!(
+            container_status(&docker, &guest.sidecar).await,
+            ContainerStatus::Running,
+            "the check never opens an unfiltered namespace under a running agent"
+        );
+        docker_cleanup(&["restart", "-t", "0", &guest.cname]);
+        assert_ne!(
+            container_status(&docker, &guest.cname).await,
+            ContainerStatus::Running,
+            "Docker alone cannot bring the agent back"
+        );
+
+        assert!(start_container(&docker, &guest.cname).await.is_ok());
+        assert!(guest.reaches(AGENT_BOX_HOST, gateway_port));
+        assert!(!guest.reaches(&bridge.to_string(), other_port));
+        assert!(!egress_repair_needed(&docker, &guest.cname, true).await, "repaired");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn a_guest_agent_that_went_down_with_its_sidecar_comes_back_only_when_it_should_run() {
+        let docker = test_docker();
+        let agent = format!("guestnet-o-{}", std::process::id());
+        let guest = NetworkedAgent::start(&docker, &agent, true, 7001).await;
+
+        // A restart of the Docker daemon leaves both down.
+        docker_cleanup(&["kill", &guest.sidecar, &guest.cname]);
+        assert!(!egress_repair_needed(&docker, &guest.cname, false).await, "the user stopped it");
+        assert!(egress_repair_needed(&docker, &guest.cname, true).await);
+
+        restart_into_sidecar(&docker, &agent, &guest.cname).await;
+        assert_eq!(container_status(&docker, &guest.cname).await, ContainerStatus::Running);
+        assert!(!egress_repair_needed(&docker, &guest.cname, true).await, "repaired");
+
+        docker_cleanup(&["kill", &guest.cname]);
+        assert!(
+            !egress_repair_needed(&docker, &guest.cname, true).await,
+            "an agent that went down alone stays down"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn a_guest_agent_in_a_crash_loop_finds_no_gap_while_its_sidecar_restarts() {
+        const SIDECAR_DEATHS: usize = 5;
+        let docker = test_docker();
+        let agent = format!("guestnet-l-{}", std::process::id());
+        let bridge = resolve_docker_bridge_gateway(&docker).await.expect("bridge");
+        let other = std::net::TcpListener::bind((bridge, 0)).expect("bind");
+        other.set_nonblocking(true).expect("nonblocking");
+        let other_port = other.local_addr().expect("addr").port();
+        let guest = NetworkedAgent::start(&docker, &agent, true, 7001).await;
+        let connect = format!("timeout 1 bash -c '</dev/tcp/{bridge}/{other_port}'");
+        std::fs::write(
+            guest.env_config.agents_dir.join(format!("{agent}.env")),
+            format!("{connect} || true; echo tried; exit 1\n"),
+        )
+        .expect("replace the agent's command");
+
+        for _ in 0..SIDECAR_DEATHS {
+            docker_cleanup(&["kill", &guest.sidecar]);
+            start_container(&docker, &guest.cname).await.ok();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        let logs = std::process::Command::new("docker")
+            .args(["logs", &guest.cname])
+            .output()
+            .expect("docker logs runs");
+        let tries = String::from_utf8_lossy(&logs.stdout).matches("tried").count();
+        assert!(tries >= SIDECAR_DEATHS, "the agent ran on each fresh sidecar: {tries}");
+        assert!(other.accept().is_err(), "no attempt reached the host");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn a_running_filter_follows_the_addresses_of_the_host_and_the_agent_has_its_limits() {
+        const PUBLIC: std::net::Ipv4Addr = std::net::Ipv4Addr::new(1, 0, 0, 1);
+        let docker = test_docker();
+        let agent = format!("guestnet-h-{}", std::process::id());
+        let guest = NetworkedAgent::start(&docker, &agent, true, 7001).await;
+        assert!(guest.reaches(&PUBLIC.to_string(), 443));
+        refuse_host_addresses(&guest.sidecar, &BTreeSet::from([PUBLIC])).await.expect("a new address");
+        assert!(!guest.reaches(&PUBLIC.to_string(), 443));
+        refuse_host_addresses(&guest.sidecar, &BTreeSet::new()).await.expect("no address");
+        assert!(guest.reaches(&PUBLIC.to_string(), 443));
+
+        let made = docker.inspect_container(&guest.cname, None).await.expect("inspect").host_config.expect("config");
+        assert_eq!(made.pids_limit, Some(GUEST_PIDS_LIMIT));
+        assert_eq!(made.memory, guest_memory_limit(&docker).await);
+        assert!(made.memory.is_some_and(|limit| limit > 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn a_filter_that_does_not_load_leaves_no_sidecar_to_join() {
+        let docker = test_docker();
+        let agent = format!("guestnet-f-{}", std::process::id());
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let env_config = AgentEnvConfig {
+            guest_mode: true,
+            ..egress_env_config(&dir)
+        };
+        let _net_cleanup = TestNetwork {
+            name: agent_network_name(&agent),
+        };
+        let sidecar = crate::egress::sidecar_name(&agent);
+        let _sidecar_cleanup = scopeguard_remove(&sidecar);
+        let layout = SidecarLayout {
+            image: crate::egress_net::guest_image_tag(),
+            command: crate::guest_net::filtered_command(
+                "table inet guest { nonsense }\n",
+                &["sleep".to_string(), "infinity".to_string()],
+            ),
+        };
+        let result = ensure_sidecar(&docker, &env_config, &agent, layout, None, None).await;
+        assert!(result.is_err());
+        assert_ne!(container_status(&docker, &sidecar).await, ContainerStatus::Running);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and internet (builds the guest network image)"]
+    async fn the_network_layout_drifts_when_guest_mode_or_the_gateway_port_changes() {
+        let docker = test_docker();
+        let agent = format!("guestnet-d-{}", std::process::id());
+        let guest = NetworkedAgent::start(&docker, &agent, true, 7001).await;
+        let info = docker.inspect_container(&guest.cname, None).await.expect("inspect");
+        let actual = info.host_config.and_then(|host| host.network_mode).expect("mode");
+        let on = guest.env_config.clone();
+        assert_eq!(expected_network_mode(&docker, &on, &agent).await, actual);
+
+        let moved = AgentEnvConfig { vestad_port: 7002, ..on.clone() };
+        assert_ne!(expected_network_mode(&docker, &moved, &agent).await, actual);
+        let off = AgentEnvConfig { guest_mode: false, ..on };
+        assert_eq!(
+            expected_network_mode(&docker, &off, &agent).await,
+            agent_network_name(&agent)
         );
     }
 
@@ -5553,7 +6883,7 @@ mod tests {
         // The agent was never started, so it fails the same `running != Some(true)` check a
         // user's stop racing the repair relies on: this must be false despite the sidecar drift.
         assert!(
-            !egress_repair_needed(&docker, &cname).await,
+            !egress_repair_needed(&docker, &cname, true).await,
             "a not-running agent must never be reported as needing the repair restart"
         );
     }
@@ -5644,14 +6974,14 @@ mod tests {
             .await
             .expect("inspect");
 
-        let expected = expected_network_mode(&docker, &env_config.agents_dir, &agent).await;
+        let expected = expected_network_mode(&docker, &env_config, &agent).await;
         assert!(
             !needs_rebuild(&cname, &expected, &info, &[], requests_gpu(&info)),
             "a correct proxied agent must not rebuild"
         );
 
         crate::egress::delete_proxy(&env_config.agents_dir, &agent);
-        let expected = expected_network_mode(&docker, &env_config.agents_dir, &agent).await;
+        let expected = expected_network_mode(&docker, &env_config, &agent).await;
         assert!(
             needs_rebuild(&cname, &expected, &info, &[], requests_gpu(&info)),
             "a cleared proxy must rebuild"
@@ -5661,7 +6991,7 @@ mod tests {
         remove_container_force(&docker, &sidecar)
             .await
             .expect("remove sidecar");
-        let expected = expected_network_mode(&docker, &env_config.agents_dir, &agent).await;
+        let expected = expected_network_mode(&docker, &env_config, &agent).await;
         assert!(
             needs_rebuild(&cname, &expected, &info, &[], requests_gpu(&info)),
             "a missing sidecar must rebuild"
@@ -5821,6 +7151,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let spec = ContainerSpec {
             cname: &cname,
@@ -5879,6 +7210,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         create_container(
             &docker,
@@ -5927,6 +7259,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         let _net_cleanup = TestNetwork {
             name: agent_network_name(&tc.name),
@@ -5942,7 +7275,7 @@ mod tests {
         create_container(&docker, &env_config, spec)
             .await
             .expect("create");
-        assert!(start_container(&docker, &tc.name).await, "start");
+        assert!(start_container(&docker, &tc.name).await.is_ok(), "start");
 
         let ip = resolve_bridge_ip(&docker, &tc.name, &tc.name)
             .await
@@ -5991,7 +7324,7 @@ mod tests {
             // whatever was `docker exec`'d into the old process before this test can observe it.
             create_test_container_async(&docker, tc, &[], sleeping_test_container_cmd(), &network, "no")
                 .await;
-            assert!(start_container(&docker, &tc.name).await, "start");
+            assert!(start_container(&docker, &tc.name).await.is_ok(), "start");
             // Each binds the SAME port number inside its own namespace: no collision is
             // possible even though both listeners share a number, since the only way
             // that would matter is if the two containers shared a network, and they don't.
@@ -6241,6 +7574,7 @@ mod tests {
             vestad_port: 4111,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         write_agent_env_file(&env_config, &agent, 45_999, "tok").expect("write env file");
 
@@ -6314,6 +7648,7 @@ mod tests {
             vestad_port: 4111,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
 
         create_test_container_with_binds_async(
@@ -6363,6 +7698,7 @@ mod tests {
             vestad_port: 4111,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
 
         create_test_container_with_binds_async(
@@ -6927,7 +8263,7 @@ mod tests {
         ];
         create_test_container_async(&docker, &tc, &[], cmd, NETWORK_MODE, RESTART_POLICY).await;
         assert!(
-            start_container(&docker, &cname).await,
+            start_container(&docker, &cname).await.is_ok(),
             "test container should start"
         );
 
@@ -6987,7 +8323,7 @@ mod tests {
         ];
         create_test_container_async(&docker, &tc, &[], cmd, NETWORK_MODE, RESTART_POLICY).await;
         assert!(
-            start_container(&docker, &cname).await,
+            start_container(&docker, &cname).await.is_ok(),
             "test container should start"
         );
 
@@ -7089,7 +8425,7 @@ mod tests {
         )
         .await;
         assert!(
-            start_container(&docker, &tc_ro.name).await,
+            start_container(&docker, &tc_ro.name).await.is_ok(),
             "read-only grant container should start"
         );
 
@@ -7126,7 +8462,7 @@ mod tests {
         )
         .await;
         assert!(
-            start_container(&docker, &tc_rw.name).await,
+            start_container(&docker, &tc_rw.name).await.is_ok(),
             "writable grant container should start"
         );
 
@@ -7145,7 +8481,7 @@ mod tests {
         create_test_container_async(&docker, &tc_none, &[], cmd, NETWORK_MODE, RESTART_POLICY)
             .await;
         assert!(
-            start_container(&docker, &tc_none.name).await,
+            start_container(&docker, &tc_none.name).await.is_ok(),
             "no-grant container should start"
         );
 
@@ -7209,5 +8545,120 @@ mod tests {
         .await
         .expect("oneshot runs");
         assert_eq!(exit_fail, 7);
+    }
+
+    const LOGIN: &str = r#"{"claudeAiOauth":{"accessToken":"real-token","expiresAt":1900000000000}}"#;
+
+    #[tokio::test]
+    async fn a_credential_moves_to_the_host_and_a_stopped_move_loses_nothing() {
+        let agents = tempfile::tempdir().unwrap();
+        let held = || {
+            crate::claude_credential::load(agents.path(), "scout")
+                .unwrap()
+                .map(|held| held.access_token().to_string())
+        };
+        let residue = || crate::claude_residue::load(agents.path(), "scout").unwrap();
+        let fake = FakeDocker::default();
+        fake.add_container("c", "id-1", "image-1", Some(LOGIN));
+        let docker = fake.client().await;
+        let seal = || seal_claude_credential(&docker, agents.path(), "scout", "c");
+
+        fake.set_writable(false);
+        assert!(matches!(seal().await.unwrap(), Seal::StillInside(_)));
+        assert_eq!((held().as_deref(), fake.file("c").as_deref()), (Some("real-token"), Some(LOGIN)), "both hold it");
+        assert_eq!(residue().unwrap().container, "id-1", "the record stands before the credential leaves");
+
+        fake.set_writable(true);
+        assert!(matches!(seal().await.unwrap(), Seal::Removed), "the next run finishes the move");
+        assert_eq!(held().as_deref(), Some("real-token"));
+        let file = fake.file("c").unwrap();
+        assert!(file.contains("held-by-gateway") && !file.contains("real-token"));
+        assert!(matches!(seal().await.unwrap(), Seal::Unchanged), "a sealed container stays as it is");
+        assert!(residue().unwrap().images.contains("image-1"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker (agent image)"]
+    async fn the_account_leaves_a_real_container_that_does_not_run() {
+        let docker = test_docker();
+        let agents = tempfile::tempdir().unwrap();
+        let tc = TestContainer::new("account");
+        let made = std::process::Command::new("docker")
+            .args(["run", "--name", &tc.name, "--entrypoint", "sh", &test_agent_image(), "-c"])
+            .arg(concat!(
+                "mkdir -p /root/.claude/backups /root/.claude/telemetry && ",
+                "echo '{\"oauthAccount\":{\"emailAddress\":\"someone@example.com\"},\"mcpServers\":{\"notes\":{}}}' > /root/.claude.json && ",
+                "cp /root/.claude.json /root/.claude/backups/.claude.json.backup.1 && echo someone@example.com > /root/.claude/telemetry/failed.json"
+            ))
+            .status()
+            .expect("docker run");
+        assert!(made.success());
+        assert!(container_holds_sign_in(&docker, &tc.name).await.unwrap());
+
+        let sealed = seal_claude_credential(&docker, agents.path(), "scout", &tc.name).await.unwrap();
+        assert!(matches!(sealed, Seal::Removed), "{sealed:?}");
+        assert!(!container_holds_sign_in(&docker, &tc.name).await.unwrap());
+        let file = read_small_file(&docker, &tc.name, "/root/.claude.json", 4096).await.unwrap().unwrap();
+        assert_eq!(file, r#"{"hasCompletedOnboarding":true,"mcpServers":{"notes":{}}}"#);
+        for dir in ["/root/.claude/backups", "/root/.claude/telemetry"] {
+            let Archive::Read(archive) = read_archive(&docker, &tc.name, dir, 1 << 20).await.unwrap() else {
+                panic!("{dir} is an empty folder");
+            };
+            assert_eq!(tar::Archive::new(archive.as_slice()).entries().unwrap().count(), 1, "{dir}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_keep_the_credential_leaves_it_in_the_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("agents");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let fake = FakeDocker::default();
+        fake.add_container("c", "id-1", "image-1", Some(LOGIN));
+        let sealed = seal_claude_credential(&fake.client().await, &not_a_dir, "scout", "c").await;
+        assert!(!matches!(sealed, Ok(Seal::Removed | Seal::Unchanged)));
+        assert_eq!(fake.file("c").as_deref(), Some(LOGIN));
+    }
+
+    #[tokio::test]
+    async fn only_the_images_that_hold_a_credential_go_and_one_in_use_stays_on_record() {
+        let agents = tempfile::tempdir().unwrap();
+        let cname = container_name("scout");
+        let fake = FakeDocker::default();
+        for (image, file) in [("old", Some(LOGIN)), ("shared", Some(LOGIN)), ("base", None)] {
+            fake.add_image(image, file);
+        }
+        fake.add_container(&cname, "id-1", "old", None);
+        fake.add_container("other", "id-2", "shared", None);
+        let docker = fake.client().await;
+        let images = ["old", "shared", "base", "gone"].map(String::from);
+        crate::claude_residue::add(agents.path(), "scout", "id-1", images).unwrap();
+        let clean = || remove_credential_images(&docker, agents.path(), "scout");
+        let left = || crate::claude_residue::load(agents.path(), "scout").unwrap().map(|residue| residue.images);
+
+        assert!(container_awaits_rebuild(&docker, agents.path(), "scout").await.unwrap());
+        clean().await.unwrap();
+        assert_eq!(left().unwrap().len(), 4, "nothing goes while the agent still runs on it");
+
+        fake.add_container(&cname, "id-3", "base", None);
+        assert!(!container_awaits_rebuild(&docker, agents.path(), "scout").await.unwrap());
+        assert!(clean().await.is_err(), "another container uses one");
+        assert_eq!(left().unwrap().into_iter().collect::<Vec<_>>(), ["shared"]);
+        assert_eq!(fake.images(), ["base", "shared"]);
+
+        fake.remove_container("other");
+        clean().await.unwrap();
+        assert_eq!((left(), fake.images()), (None, vec!["base".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn a_small_file_reads_as_text_none_or_empty() {
+        let fake = FakeDocker::default();
+        fake.add_container("c", "id-1", "image-1", Some(LOGIN));
+        let docker = fake.client().await;
+        assert_eq!(read_small_file(&docker, "c", "/f", 4096).await.unwrap().as_deref(), Some(LOGIN));
+        assert_eq!(read_small_file(&docker, "c", "/f", 100).await.unwrap().as_deref(), Some(""));
+        fake.add_container("c", "id-1", "image-1", None);
+        assert_eq!(read_small_file(&docker, "c", "/f", 4096).await.unwrap(), None);
     }
 }

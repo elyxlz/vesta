@@ -11,9 +11,10 @@ use axum::{http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::settings::{load_settings, Settings};
+use crate::settings::Settings;
 use crate::{agent_status, docker, mobile_app, operation};
 
+const LOGGED_ERROR_MAX_CHARS: usize = 2000;
 pub(crate) const PROXY_MAX_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MB
 
 // Server-originated WebSocket ping cadence for the `/sync` and registered-service proxy
@@ -34,11 +35,23 @@ pub(crate) struct RefreshFamily {
     /// registration and slid forward on every successful rotation, so an active
     /// client never expires and an idle one re-auths after the TTL.
     pub(crate) exp: u64,
+    /// Whether the guest key started it.
+    #[serde(default)]
+    pub(crate) guest: bool,
 }
 
 /// Drop expired families (lazy GC on every access; n = active logins, tiny).
 pub(crate) fn prune_expired(map: &mut HashMap<String, RefreshFamily>, now: u64) {
     map.retain(|_, f| f.exp > now);
+}
+
+/// The client that dials agents. An agent chooses what its service answers, so a followed redirect
+/// would make the host dial an address of the agent's choice: every redirect stays an answer.
+fn agent_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("a client with no TLS files or proxy of its own always builds")
 }
 
 /// Path of the persisted registry (small JSON in the config dir).
@@ -72,7 +85,7 @@ pub(crate) async fn persist_refresh_live(config_dir: &Path, map: &HashMap<String
 }
 
 pub struct AppState {
-    pub(crate) api_key: String,
+    pub(crate) client_keys: crate::guest_mode::ClientKeys,
     pub(crate) env_config: docker::AgentEnvConfig,
     pub(crate) docker: bollard::Docker,
     /// Serializes the daemon's Vesta Cloud pairing handlers. The pairing state
@@ -95,6 +108,7 @@ pub struct AppState {
     /// process (the success path) from a restart that genuinely failed.
     pub(crate) shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub(crate) http_client: reqwest::Client,
+    pub(crate) claude_relay: crate::claude_relay::Relay,
     pub(crate) settings: RwLock<Settings>,
     /// Revocable, per-service credentials the agent proxy accepts for a private service.
     pub(crate) service_keys: RwLock<crate::service_keys::ServiceKeyStore>,
@@ -105,7 +119,7 @@ pub struct AppState {
     /// Per-connection client presence fed by the `/sync` socket. Read by the mobile push path to
     /// suppress a push while any client is focused, and fanned to sessions for return-to-focus.
     pub(crate) presence: Arc<crate::sync::Presence>,
-    /// The durable, uncapped log of user-facing notifications, appended by every
+    /// The durable log of user-facing notifications, appended by every
     /// `UserNotifier::notify` and paged by `GET /notifications`.
     pub(crate) user_notification_log: Arc<crate::user_notification_log::UserNotificationLog>,
     /// Which agents have been told which device zone or place, so each change is delivered once.
@@ -138,7 +152,8 @@ pub(crate) struct GatewayFacts {
 
 impl AppState {
     pub(crate) fn new(
-        api_key: String,
+        client_keys: crate::guest_mode::ClientKeys,
+        settings: Settings,
         env_config: docker::AgentEnvConfig,
         docker: bollard::Docker,
         tunnel_url: Option<String>,
@@ -150,12 +165,12 @@ impl AppState {
             expose_lan,
             lan_url,
         } = facts;
-        let settings = load_settings();
         // Restore the refresh-token registry from disk (dropping expired families)
         // so a restart/self-update doesn't log everyone out. Read before `env_config`
         // is moved into the struct below.
         let refresh_live = load_refresh_live(&env_config.config_dir);
-        let http_client = reqwest::Client::new();
+        let service_keys = crate::service_keys::load_store(&env_config.config_dir);
+        let http_client = agent_http_client();
         let presence = Arc::new(crate::sync::Presence::new());
         let device_registry = Arc::new(crate::device_registry::DeviceRegistry::load(&env_config.config_dir));
         let user_notification_log = Arc::new(
@@ -165,7 +180,7 @@ impl AppState {
             mobile_app::MobileApp::new(device_registry.clone(), http_client.clone(), presence.clone());
         (
             Self {
-                api_key,
+                client_keys,
                 env_config,
                 docker,
                 vesta_cloud_pairing_lock: Mutex::new(()),
@@ -176,8 +191,9 @@ impl AppState {
                 operation: Arc::new(operation::OperationSlot::new()),
                 shutdown_tx: tokio::sync::watch::channel(false).0,
                 http_client,
+                claude_relay: crate::claude_relay::Relay::default(),
                 settings: RwLock::new(settings),
-                service_keys: RwLock::new(crate::service_keys::load_store()),
+                service_keys: RwLock::new(service_keys),
                 mobile_app,
                 device_registry,
                 presence,
@@ -203,11 +219,14 @@ impl AppState {
             mobile_app: self.mobile_app.clone(),
             log: self.user_notification_log.clone(),
             push_overrides: self.settings.read().await.push_notifications.clone(),
+            guest_mode: self.env_config.guest_mode,
         }
     }
 
     pub(crate) async fn agent_lock(&self, name: &str) -> Arc<tokio::sync::RwLock<()>> {
         let mut locks = self.agent_locks.lock().await;
+        // A lock that nobody holds or waits for is worth nothing, and any request can name an agent.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         locks
             .entry(name.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
@@ -237,7 +256,9 @@ pub fn ok_json() -> Json<serde_json::Value> {
 
 pub fn err_response(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     if status.is_server_error() {
-        tracing::error!(status = status.as_u16(), error = msg, "server error");
+        // The message can quote what an agent answered.
+        let error = crate::text::truncate_chars(msg, LOGGED_ERROR_MAX_CHARS);
+        tracing::error!(status = status.as_u16(), %error, "server error");
     }
     (status, Json(serde_json::json!({"error": msg})))
 }

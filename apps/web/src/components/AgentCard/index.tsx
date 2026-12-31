@@ -11,6 +11,7 @@ import type { AgentRow } from "@vesta/core";
 import { useNavigate } from "react-router-dom";
 import { useAgentVisualStatus } from "@vesta/core/react";
 import { useOptionalController } from "@/providers/ControllerProvider/context";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { cn } from "@/lib/utils";
 import { agentViewPath } from "@/stores/use-preferences";
@@ -22,11 +23,13 @@ interface AgentCardProps {
 export function AgentCard({ agent }: AgentCardProps) {
   const navigate = useNavigate();
   const isMobile = useIsMobile();
+  const { isGuest } = useGateway();
 
   const { orbState, label, request, error } = useAgentVisualStatus(
     useOptionalController(),
     agent,
     agent.activityState,
+    isGuest ? "guest" : "operator",
   );
   // Work vestad is running counts even when this tab did not start it.
   const inFlight = request !== "idle" || agent.operation !== null;

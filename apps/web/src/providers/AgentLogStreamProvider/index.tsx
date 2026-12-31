@@ -3,6 +3,7 @@ import { renderAnsiHtml } from "@/lib/ansi-html";
 import { linkify } from "@/lib/linkify";
 import { createLogSession, type LogSession } from "@/lib/log-session";
 import { isAgentContainerUp } from "@/lib/log-stream-policy";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { useSelectedAgent } from "@/providers/SelectedAgentProvider/context";
 import { AgentLogSessionContext } from "./context";
 import { stopLogs, streamLogs } from "@/api/logs";
@@ -22,9 +23,11 @@ function makeSession(name: string): LogSession {
 // leaving the agent closes it. The stream is warmed as soon as the agent's
 // container is up, so opening the log view renders an already-filled buffer; a
 // stopped agent stays lazy (its one-shot dump reads the whole log file
-// server-side) and streams only when a viewer calls start().
+// server-side) and streams only when a viewer calls start(). A guest has no log
+// view, so nothing starts a stream.
 export function AgentLogStreamProvider({ children }: { children: ReactNode }) {
   const { name, agent } = useSelectedAgent();
+  const { isGuest } = useGateway();
   const [held, setHeld] = useState(() => ({
     name,
     session: makeSession(name),
@@ -43,8 +46,8 @@ export function AgentLogStreamProvider({ children }: { children: ReactNode }) {
   }, [session, agent.status]);
 
   useEffect(() => {
-    if (isAgentContainerUp(agent.status)) session.start();
-  }, [session, agent.status]);
+    if (!isGuest && isAgentContainerUp(agent.status)) session.start();
+  }, [session, agent.status, isGuest]);
 
   return (
     <AgentLogSessionContext.Provider value={session}>

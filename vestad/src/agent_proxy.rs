@@ -11,9 +11,11 @@ use tokio::time::Instant;
 
 use crate::auth;
 use crate::docker;
+use crate::guest_access;
+use crate::guest_mode::{ClientKeys, Role};
 use crate::settings::ServiceEntry;
 use crate::state::{
-    err_response, map_docker_err, SharedState, PROXY_MAX_BODY_BYTES, WS_KEEPALIVE_INTERVAL_SECS,
+    err_response, map_docker_err, AppState, SharedState, PROXY_MAX_BODY_BYTES, WS_KEEPALIVE_INTERVAL_SECS,
 };
 
 // When a freshly-registered service is still binding its port (e.g. `vite preview`
@@ -28,6 +30,106 @@ const UPSTREAM_READY_POLL_MAX: Duration = Duration::from_millis(250);
 /// Headers that describe the client's connection, not the request, so the proxy's own
 /// connection to the upstream supplies them.
 const HOP_BY_HOP_HEADERS: [&str; 4] = ["host", "connection", "transfer-encoding", "content-length"];
+
+/// Lets a service's page register a worker above its own path, over the web app itself. The pages
+/// are the agent's, so in guest mode the answer loses it.
+const SERVICE_WORKER_SCOPE_HEADER: &str = "service-worker-allowed";
+
+/// Stands for this gateway when a client's view of a relative `Location` is resolved.
+const GATEWAY_BASE_HOST: &str = "gateway.invalid";
+/// `/agents/{name}/{service}`: the path segments that address a service.
+const SERVICE_PATH_SEGMENTS: usize = 3;
+
+/// How the client of one request addresses the service behind it.
+struct PublicService {
+    /// The path of the request as the client sent it.
+    request_path: String,
+    /// `/k/{key}` when that prefix opened the service, else empty.
+    key_prefix: String,
+    /// The `token=` pair that opened the service, which a redirect would lose.
+    token_pair: Option<String>,
+}
+
+impl PublicService {
+    fn root(&self) -> String {
+        let segments: Vec<&str> = self.request_path.split('/').take(SERVICE_PATH_SEGMENTS + 1).collect();
+        segments.join("/")
+    }
+
+    /// Where the client finds `target`, an address of the service itself. A service that knows its
+    /// public path may already have used it.
+    fn locate(&self, target: &reqwest::Url) -> String {
+        let root = self.root();
+        let own = path_below(target.path(), &root).unwrap_or(target.path());
+        let own = path_below(own, &self.key_prefix).unwrap_or(own);
+        let query = target.query().map_or_default(|query| format!("?{query}"));
+        let fragment = target.fragment().map_or_default(|fragment| format!("#{fragment}"));
+        format!("{root}{}{own}{query}{fragment}", self.key_prefix)
+    }
+
+    /// Whether the client resolves `location` to `address` by itself, on either scheme.
+    fn resolves_to(&self, location: &str, address: &str) -> bool {
+        ["http", "https"].into_iter().all(|scheme| {
+            let gateway = format!("{scheme}://{GATEWAY_BASE_HOST}");
+            reqwest::Url::parse(&format!("{gateway}{}", self.request_path))
+                .and_then(|base| base.join(location))
+                .is_ok_and(|resolved| resolved.as_str() == format!("{gateway}{address}"))
+        })
+    }
+
+    fn with_token(&self, address: String) -> String {
+        let Some(pair) = &self.token_pair else {
+            return address;
+        };
+        let (rest, fragment) = match address.split_once('#') {
+            Some((rest, fragment)) => (rest, format!("#{fragment}")),
+            None => (address.as_str(), String::new()),
+        };
+        let has_token = rest
+            .split_once('?')
+            .is_some_and(|(_, query)| query.split('&').any(|part| part.starts_with(auth::CLIENT_CREDENTIAL_QUERY_PREFIX)));
+        if has_token {
+            return address;
+        }
+        let separator = if rest.contains('?') { '&' } else { '?' };
+        format!("{rest}{separator}{pair}{fragment}")
+    }
+}
+
+/// What follows `prefix` in `path`, `None` when `path` is not `prefix` or a path under it.
+fn path_below<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    path.strip_prefix(prefix).filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The `Location` the client gets for one that the upstream sent: an address of the service becomes
+/// its public one, and another host stays. `None` is a path of this gateway that is not the
+/// service's: a client repeats its request there with its credential, so a service must not choose it.
+fn public_location(location: &str, target: &UpstreamTarget, own_hosts: &[String]) -> Option<String> {
+    let base = reqwest::Url::parse(&build_target_url("http", target.host, target.port, target.path)).ok()?;
+    let destination = base.join(location).ok()?;
+    let host = destination.host_str().map_or_default(auth::host_of);
+    let is_web = matches!(destination.scheme(), "http" | "https");
+    let is_upstream = is_web
+        && destination.host_str() == base.host_str()
+        && destination.port_or_known_default() == base.port_or_known_default();
+    let is_gateway = host == GATEWAY_BASE_HOST || own_hosts.contains(&host);
+    if is_upstream || is_gateway {
+        let service = target.public.as_ref()?;
+        let is_public = is_web && path_below(destination.path(), &service.root()).is_some();
+        if !(is_upstream || is_public) {
+            return None;
+        }
+        let address = service.locate(&destination);
+        if service.token_pair.is_none() && service.resolves_to(location, &address) {
+            return Some(location.to_string());
+        }
+        return Some(service.with_token(address));
+    }
+    // A client may resolve any other spelling against its own page, so it gets the resolved one.
+    let names_its_host = location.starts_with("//")
+        || location.to_ascii_lowercase().starts_with(&format!("{}://", destination.scheme()));
+    Some(if names_its_host { location.to_string() } else { destination.into() })
+}
 
 /// Send the request, retrying connection failures within the bind-grace window when `grace`
 /// (registered services only; the raw agent port is up whenever its container is). The last
@@ -119,7 +221,7 @@ fn build_target_url(scheme: &str, host: &str, port: u16, path: &str) -> String {
 }
 
 pub(crate) async fn resolve_service(
-    state: &crate::state::AppState,
+    state: &AppState,
     agent_name: &str,
     service_name: &str,
 ) -> Option<ServiceEntry> {
@@ -201,8 +303,8 @@ fn forwarded_query(query: &str, consumed: &[String]) -> Option<String> {
 /// is the gate, so no upstream is handed the user's tier; everything else the caller sent
 /// rides through untouched, a service key or a third party's bearer included, since reading
 /// those is the service's own job.
-fn remove_gateway_credentials(api_key: &str, request: &mut Request) -> Option<String> {
-    let consumed = auth::gateway_credentials(request.headers(), request.uri(), api_key);
+fn remove_gateway_credentials(client_keys: &ClientKeys, request: &mut Request) -> Option<String> {
+    let consumed = auth::gateway_credentials(request.headers(), request.uri(), client_keys);
     let bearer_consumed = auth::presented_bearer(request.headers())
         .is_some_and(|bearer| consumed.iter().any(|token| token == bearer));
     if bearer_consumed {
@@ -212,6 +314,35 @@ fn remove_gateway_credentials(api_key: &str, request: &mut Request) -> Option<St
         .uri()
         .query()
         .and_then(|query| forwarded_query(query, &consumed))
+}
+
+/// Everything vestad takes out of a client's request before an agent's container sees it: the
+/// gateway's own credentials, and in guest mode what would tell the agent about the operator.
+/// Returns the query to forward.
+fn strip_request(state: &AppState, role: Option<Role>, request: &mut Request) -> Option<String> {
+    let query = remove_gateway_credentials(&state.client_keys, request);
+    if role.is_some_and(|role| guest_access::leaves_no_trace(state.env_config.guest_mode, role.into())) {
+        guest_access::remove_trace_headers(request.headers_mut());
+    }
+    query
+}
+
+/// The client's `token=` pair, when that is what it sends instead of a header.
+fn token_pair(request: &Request) -> Option<String> {
+    if auth::presented_bearer(request.headers()).is_some() {
+        return None;
+    }
+    request
+        .uri()
+        .query()?
+        .split('&')
+        .find(|pair| pair.starts_with(auth::CLIENT_CREDENTIAL_QUERY_PREFIX))
+        .map(str::to_string)
+}
+
+fn client_role(state: &AppState, request: &Request) -> Option<Role> {
+    auth::strongest_credential(request.headers(), request.uri(), &state.client_keys)
+        .map(|credential| credential.role)
 }
 
 /// The agent token vestad injects upstream. Only the raw agent port consumes it, so a
@@ -233,7 +364,7 @@ struct RawAgentTarget {
 }
 
 async fn resolve_raw_agent_target(
-    state: &crate::state::AppState,
+    state: &AppState,
     name: &str,
 ) -> Result<RawAgentTarget, (StatusCode, Json<serde_json::Value>)> {
     docker::validate_name(name).map_err(map_docker_err)?;
@@ -272,12 +403,50 @@ async fn resolve_raw_agent_target(
     })
 }
 
+/// The catch-all: every path under an agent that no named route takes. An `Err` is vestad's own
+/// answer, which in guest mode carries its internal text to the operator alone; an answer of the
+/// upstream passes unchanged.
 pub async fn agent_proxy_handler(
     State(state): State<SharedState>,
     Path((name, path)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let role = client_role(&state, &request);
+    let hides_failures = state.env_config.guest_mode && role != Some(Role::Operator);
+    proxy_to_agent(state, name, path, request, role)
+        .await
+        .map_err(|failure| {
+            if hides_failures && failure.0.is_server_error() {
+                guest_access::guest_failure(failure.0)
+            } else {
+                failure
+            }
+        })
+}
+
+async fn proxy_to_agent(
+    state: SharedState,
+    name: String,
+    path: String,
     mut request: Request,
+    role: Option<Role>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     use axum::extract::FromRequestParts;
+
+    let (first_segment, service_subpath) = split_service_subpath(&path);
+    let resolved = if first_segment.is_empty() {
+        None
+    } else {
+        resolve_service(&state, &name, first_segment).await
+    };
+    // This route sits behind no auth middleware, so guest mode's table is asked here, before
+    // anything about the agent is resolved.
+    if let Some(role) = role.filter(|_| state.env_config.guest_mode && resolved.is_none()) {
+        if !guest_access::may_reach_agent_api(role, request.method(), &path) {
+            tracing::info!(?role, path = %request.uri().path(), "refused in guest mode");
+            return Err(guest_access::refusal(role.into()));
+        }
+    }
 
     let RawAgentTarget {
         cname,
@@ -286,13 +455,6 @@ pub async fn agent_proxy_handler(
         token: agent_token,
         guard,
     } = resolve_raw_agent_target(&state, &name).await?;
-
-    let (first_segment, service_subpath) = split_service_subpath(&path);
-    let resolved = if first_segment.is_empty() {
-        None
-    } else {
-        resolve_service(&state, &name, first_segment).await
-    };
 
     // A `/k/{key}/` prefix is stripped only when the key actually opens this service, so a
     // wrong key can never reshape the forwarded path: it falls through to normal auth. The
@@ -306,6 +468,9 @@ pub async fn agent_proxy_handler(
         None
     };
     let via_key = keyed_subpath.is_some();
+    let key_prefix = split_key_subpath(service_subpath)
+        .filter(|_| via_key)
+        .map_or_default(|(key, _)| format!("/k/{key}"));
 
     let (target_port, stripped_path, service) = match resolved {
         Some(entry) => (
@@ -335,8 +500,13 @@ pub async fn agent_proxy_handler(
 
     // Both the HTTP and WS branches forward this path and these headers, so the credential
     // removal covers both.
+    let public = service.as_ref().map(|entry| PublicService {
+        request_path: request.uri().path().to_string(),
+        key_prefix,
+        token_pair: token_pair(&request).filter(|_| !entry.public && !via_key),
+    });
     let mut target_path = stripped_path;
-    if let Some(query) = remove_gateway_credentials(&state.api_key, &mut request) {
+    if let Some(query) = strip_request(&state, role, &mut request) {
         target_path.push('?');
         target_path.push_str(&query);
     }
@@ -396,6 +566,7 @@ pub async fn agent_proxy_handler(
                 host: &target_host,
                 port: target_port,
                 path: &target_path,
+                public,
             },
             request,
             token,
@@ -418,8 +589,9 @@ async fn forward_raw_agent_http(
         token,
         guard,
     } = resolve_raw_agent_target(&state, &name).await?;
+    let role = client_role(&state, &request);
     let mut target_path = raw_path;
-    if let Some(query) = remove_gateway_credentials(&state.api_key, &mut request) {
+    if let Some(query) = strip_request(&state, role, &mut request) {
         target_path.push('?');
         target_path.push_str(&query);
     }
@@ -431,6 +603,7 @@ async fn forward_raw_agent_http(
             host: &host,
             port,
             path: &target_path,
+            public: None,
         },
         request,
         token.as_deref(),
@@ -463,6 +636,8 @@ struct UpstreamTarget<'a> {
     host: &'a str,
     port: u16,
     path: &'a str,
+    /// `None` for the agent's own API, whose redirects stay inside no single service.
+    public: Option<PublicService>,
 }
 
 /// Bridge a client socket to a registered service's upstream. Only registered services reach
@@ -570,7 +745,7 @@ async fn pump_agent_to_client<ClientSink, AgentStream, AgentErr>(
 }
 
 async fn forward_http_to_container(
-    state: &crate::state::AppState,
+    state: &AppState,
     cname: &str,
     target: UpstreamTarget<'_>,
     request: Request,
@@ -578,6 +753,7 @@ async fn forward_http_to_container(
     bind_grace: bool,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let (parts, body) = request.into_parts();
+    let own_hosts = auth::own_hosts(&parts.headers, &parts.uri, &auth::public_urls(&state.env_config));
     let url = build_target_url("http", target.host, target.port, target.path);
 
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
@@ -626,6 +802,19 @@ async fn forward_http_to_container(
 
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let location = upstream.headers().get(axum::http::header::LOCATION);
+    let location = match location.filter(|_| status.is_redirection()) {
+        Some(sent) => {
+            let sent = String::from_utf8_lossy(sent.as_bytes());
+            Some(public_location(&sent, &target, &own_hosts).ok_or_else(|| {
+                err_response(
+                    StatusCode::BAD_GATEWAY,
+                    "the service redirects to a path of this gateway that is not its own",
+                )
+            })?)
+        }
+        None => None,
+    };
     let mut builder = Response::builder().status(status);
     for (name, value) in upstream.headers() {
         let n = name.as_str().to_ascii_lowercase();
@@ -633,6 +822,13 @@ async fn forward_http_to_container(
             n.as_str(),
             "transfer-encoding" | "connection" | "content-length"
         ) {
+            continue;
+        }
+        if state.env_config.guest_mode && n == SERVICE_WORKER_SCOPE_HEADER {
+            continue;
+        }
+        if let Some(location) = location.as_ref().filter(|_| n == "location") {
+            builder = builder.header(name.as_str(), location.as_str());
             continue;
         }
         builder = builder.header(name.as_str(), value.as_bytes());
@@ -646,6 +842,128 @@ async fn forward_http_to_container(
             &format!("build response: {e}"),
         )
     })
+}
+
+#[cfg(test)]
+mod public_location_tests {
+    use super::{public_location, PublicService, UpstreamTarget};
+
+    const ROOT: &str = "/agents/scout/page";
+
+    struct Asked<'a> {
+        below: &'a str,
+        key_prefix: &'a str,
+        token_pair: Option<&'a str>,
+    }
+
+    const PLAIN: Asked = Asked { below: "/a/b", key_prefix: "", token_pair: None };
+
+    fn sent(location: &str, asked: &Asked) -> Option<String> {
+        let target = UpstreamTarget {
+            host: "172.20.0.2",
+            port: 60_001,
+            path: asked.below,
+            public: Some(PublicService {
+                request_path: format!("{ROOT}{}{}", asked.key_prefix, asked.below),
+                key_prefix: asked.key_prefix.to_string(),
+                token_pair: asked.token_pair.map(str::to_string),
+            }),
+        };
+        public_location(location, &target, &["gate.example.com".to_string()])
+    }
+
+    #[test]
+    fn an_address_of_the_service_becomes_its_public_path() {
+        for (location, expected) in [
+            ("/", "/agents/scout/page/"),
+            ("/login", "/agents/scout/page/login"),
+            ("/deep/er/", "/agents/scout/page/deep/er/"),
+            ("/login?next=%2Fa&x=1#top", "/agents/scout/page/login?next=%2Fa&x=1#top"),
+            ("http://172.20.0.2:60001/a/b/", "/agents/scout/page/a/b/"),
+            ("https://172.20.0.2:60001", "/agents/scout/page/"),
+            ("//172.20.0.2:60001/x", "/agents/scout/page/x"),
+            ("http:/x", "/agents/scout/page/x"),
+            ("/../../stop", "/agents/scout/page/stop"),
+            ("/%2e%2e/%2E%2E/stop", "/agents/scout/page/stop"),
+            ("/..%2f..%2fstop", "/agents/scout/page/..%2f..%2fstop"),
+            ("\\..\\stop", "/agents/scout/page/stop"),
+            ("../../../stop", "/agents/scout/page/stop"),
+            ("/agents/other/stop", "/agents/scout/page/agents/other/stop"),
+            ("/agents/scout/page2/x", "/agents/scout/page/agents/scout/page2/x"),
+            ("https://gate.example.com/agents/scout/page/x", "/agents/scout/page/x"),
+        ] {
+            assert_eq!(sent(location, &PLAIN).as_deref(), Some(expected), "{location}");
+        }
+    }
+
+    #[test]
+    fn a_relative_public_or_external_address_stays_as_the_service_sent_it() {
+        for location in [
+            "next",
+            "../c?x=1#y",
+            "?x=1",
+            "/agents/scout/page/x",
+            "https://elsewhere.example.com/agents/other/stop",
+            "HTTPS://elsewhere.example.com",
+            "//elsewhere.example.com/x",
+            "http://172.20.0.2:60002/another-port",
+            "vesta://callback/x",
+        ] {
+            assert_eq!(sent(location, &PLAIN).as_deref(), Some(location));
+        }
+    }
+
+    #[test]
+    fn no_address_leads_to_another_route_of_the_gateway() {
+        for location in [
+            "https://gate.example.com/auth/exchange",
+            "http://gate.example.com:7861/agents/scout/stop",
+            "//GATE.example.com./agents/other/page",
+            "https://gate.example.com/agents/scout/page/../../other/stop",
+            "https://gate.example.com/agents/scout/page2",
+            "http://[",
+        ] {
+            assert_eq!(sent(location, &PLAIN), None, "{location}");
+        }
+        // A page on https would resolve this against itself, so the client gets the resolved form.
+        assert_eq!(sent("https:/auth/exchange", &PLAIN).as_deref(), Some("https://auth/exchange"));
+    }
+
+    #[test]
+    fn the_carrier_of_the_request_stays_in_the_address() {
+        let keyed = Asked { key_prefix: "/k/abc", ..PLAIN };
+        let token = Asked { token_pair: Some("token=abc"), ..PLAIN };
+        for (asked, location, expected) in [
+            (&keyed, "/login", "/agents/scout/page/k/abc/login"),
+            (&keyed, "/agents/scout/page/login", "/agents/scout/page/k/abc/login"),
+            (&keyed, "/agents/scout/page/k/abc/login", "/agents/scout/page/k/abc/login"),
+            (&keyed, "next", "next"),
+            (&token, "/login", "/agents/scout/page/login?token=abc"),
+            (&token, "/login?x=1#top", "/agents/scout/page/login?x=1&token=abc#top"),
+            (&token, "/login?token=new", "/agents/scout/page/login?token=new"),
+            (&token, "next", "/agents/scout/page/a/next?token=abc"),
+            (&token, "https://elsewhere.example.com/", "https://elsewhere.example.com/"),
+        ] {
+            assert_eq!(sent(location, asked).as_deref(), Some(expected), "{location}");
+        }
+    }
+
+    #[test]
+    fn a_service_asked_without_a_last_slash_keeps_its_relative_address() {
+        let target = UpstreamTarget {
+            host: "172.20.0.2",
+            port: 60_001,
+            path: "/",
+            public: Some(PublicService {
+                request_path: ROOT.to_string(),
+                key_prefix: String::new(),
+                token_pair: None,
+            }),
+        };
+        assert_eq!(public_location("next", &target, &[]).as_deref(), Some("/agents/scout/page/next"));
+        let own_api = UpstreamTarget { public: None, ..target };
+        assert_eq!(public_location("/stop", &own_api, &[]), None);
+    }
 }
 
 /// The join between the path carrier and the key check. The rule each row pins is that a

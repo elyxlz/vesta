@@ -9,6 +9,7 @@ import {
   rostersEqual,
   selectDevices,
   selectGatewayOperation,
+  selectServesGuests,
   triggerGatewayRestart as requestGatewayRestart,
   triggerGatewayUpdate as requestGatewayUpdate,
 } from "@vesta/core";
@@ -19,11 +20,14 @@ import {
 } from "@vesta/core/react";
 import { AppBehindScreen } from "@/components/AppBehindScreen";
 import { GatewayBehindScreen } from "@/components/GatewayBehindScreen";
+import { selectAccess, useGatewayAccess } from "@/hooks/use-gateway-access";
+import { getConnection } from "@/lib/connection";
 import { useAuth } from "@/providers/AuthProvider/context";
 import {
   useControllerReconnect,
   useOptionalController,
 } from "@/providers/ControllerProvider/context";
+import { usePreferences } from "@/stores/use-preferences";
 import { useRestartPending } from "@/stores/use-restart-pending";
 import {
   GatewayContext,
@@ -71,9 +75,17 @@ function gatewayValues(gateway: ReturnType<typeof selectGateway>) {
 }
 
 // Route compatibility screens inside the provider because their shared navbar reads gateway state.
-function routeContent(syncState: SyncState, children: ReactNode): ReactNode {
+// The gateway-behind screen offers the update to an operator alone, so it waits for the snapshot
+// that says who this user is, which follows the hello at once.
+function routeContent(
+  syncState: SyncState,
+  synced: boolean,
+  children: ReactNode,
+): ReactNode {
   if (syncState === "app_behind") return <AppBehindScreen />;
-  if (syncState === "gateway_behind") return <GatewayBehindScreen />;
+  if (syncState === "gateway_behind") {
+    return synced ? <GatewayBehindScreen /> : null;
+  }
   return children;
 }
 
@@ -98,6 +110,16 @@ function ConnectedGateway({
   const devices = useReplica(replica, selectDevices, devicesEqual);
   const syncState = useSyncState(controller);
   const reconnect = useControllerReconnect();
+  const access = useGatewayAccess(controller);
+  const said = useReplica(replica, selectAccess);
+  const url = getConnection()?.url ?? null;
+  const servesGuests = useReplica(replica, selectServesGuests);
+
+  // Remember who the user is, for the times this gateway does not answer.
+  useEffect(() => {
+    if (said === undefined || url === null) return;
+    usePreferences.getState().update({ gatewayAccess: { url, access: said } });
+  }, [said, url]);
 
   // Clear any "restart to apply" flag whose agent has since restarted.
   useEffect(() => {
@@ -156,6 +178,10 @@ function ConnectedGateway({
 
   const value: GatewayContextValue = {
     ...gatewayValues(gateway),
+    isGuest: access === "guest",
+    isOperator: access === "operator",
+    canSignIn: access === "operator" && !servesGuests,
+    servesGuests,
     reachable: syncState === "open",
     gatewayVersion,
     versionChecked: true,
@@ -171,7 +197,7 @@ function ConnectedGateway({
 
   return (
     <GatewayContext.Provider value={value}>
-      {routeContent(syncState, children)}
+      {routeContent(syncState, gateway !== null, children)}
     </GatewayContext.Provider>
   );
 }

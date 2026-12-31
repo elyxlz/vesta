@@ -7,7 +7,7 @@ use axum::{
         IntoResponse, Sse,
     },
     routing::{any, get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,12 +17,15 @@ use crate::settings::{
     load_settings, save_settings, AgentBackupOverride, BackupGlobalSettings, ServiceEntry,
     Settings, UserDesired,
 };
+use crate::claude_credential::{self, Held};
+use crate::guest_access::Caller;
+use crate::text::truncate_chars;
 use crate::state::{
     agent_write_guard, err_response, map_docker_err, ok_json, AppState, SharedState,
 };
 use crate::{
-    agent_provider, agent_proxy, agent_status, auth, backup, docker, maintenance,
-    maintenance_window, mobile_app, operation, systemd, update, user_notifications,
+    agent_provider, agent_proxy, agent_status, auth, backup, docker, guest_access, guest_mode,
+    maintenance, maintenance_window, mobile_app, operation, systemd, update, user_notifications,
 };
 
 const GATEWAY_RESTART_DELAY_MS: u64 = 200;
@@ -37,13 +40,16 @@ const CONTROL_REQUEST_TIMEOUT_SECS: u64 = 120;
 // deadline would 408 mid-progress. A generous deadline that still bounds a truly-hung build.
 const LONGRUN_REQUEST_TIMEOUT_SECS: u64 = 1800;
 
-const API_KEY_BYTES: usize = 32;
-
 const RESERVED_SERVICE_NAMES: &[&str] = &[
     "start", "stop", "restart", "destroy", "auth", "logs", "tree", "file", "backups", "settings",
     "services", "devices", "providers", "personalities", "proxy",
+    "anthropic",
 ];
+/// The one provider an agent can use in guest mode.
+const GUEST_MODE_PROVIDER: &str = "claude";
 const DEFAULT_LOG_TAIL_LINES: u64 = 500;
+/// A log line longer than this goes to the client in parts.
+const LOG_LINE_MAX_BYTES: usize = 1024 * 1024;
 
 // --- TLS cert generation ---
 
@@ -128,27 +134,10 @@ pub fn ensure_tls(config_dir: &std::path::Path) -> Result<(String, String, Strin
 // --- API key generation ---
 
 pub fn ensure_api_key(config_dir: &std::path::Path) -> Result<String, String> {
-    let key_path = config_dir.join("api-key");
-    if let Ok(key) = std::fs::read_to_string(&key_path) {
-        let key = key.trim().to_string();
-        if !key.is_empty() {
-            return Ok(key);
-        }
+    match guest_mode::api_key(config_dir) {
+        Some(key) => Ok(key),
+        None => guest_mode::write_new_api_key(config_dir),
     }
-
-    std::fs::create_dir_all(config_dir)
-        .map_err(|e| format!("failed to create {}: {e}", config_dir.display()))?;
-
-    let key = hex::encode(rand::random::<[u8; API_KEY_BYTES]>());
-
-    std::fs::write(&key_path, &key)
-        .map_err(|e| format!("failed to write {}: {e}", key_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).ok();
-    }
-    Ok(key)
 }
 
 /// Refuse a container-mutating operation while the agent's container is mid-rebuild: the rebuild
@@ -198,10 +187,7 @@ where
 // --- Handlers ---
 
 async fn health() -> Json<serde_json::Value> {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "unknown".into());
-    Json(serde_json::json!({"ok": true, "user": user}))
+    Json(serde_json::json!({"ok": true}))
 }
 
 // Unauthenticated: lets apps/web tell a hosted (vesta.run) VM from a self-hosted
@@ -226,7 +212,7 @@ async fn account_token_handler(State(state): State<SharedState>) -> axum::respon
     else {
         return err_response(StatusCode::NOT_FOUND, "no server identity available").into_response();
     };
-    let token = crate::jwt::create_server_identity_token(&state.api_key, &server_id);
+    let token = crate::jwt::create_server_identity_token(&state.client_keys.operator, &server_id);
     Json(serde_json::json!({
         "token": token,
         "expires_in": crate::jwt::SERVER_IDENTITY_TTL,
@@ -262,7 +248,7 @@ async fn vesta_cloud_pair_handler(
     let pairing = crate::vesta_cloud::start_or_resume_pairing(
         &state.http_client,
         &state.env_config.config_dir,
-        &state.api_key,
+        &state.client_keys.operator,
     )
     .await
     .map_err(|e| match e {
@@ -366,7 +352,7 @@ async fn vesta_cloud_unpair_handler(
     match crate::vesta_cloud::request_unpair(
         &state.http_client,
         &state.env_config.config_dir,
-        &state.api_key,
+        &state.client_keys.operator,
         &account,
     )
     .await
@@ -407,8 +393,15 @@ async fn workspace_bundle_response(config_dir: &std::path::Path) -> axum::respon
     }
 }
 
-async fn version(State(state): State<SharedState>) -> Json<serde_json::Value> {
-    Json(version_json(&state).await)
+async fn version(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    let mut version = version_json(&state).await;
+    if state.env_config.guest_mode && caller == Caller::Agent {
+        guest_access::hide_update_facts(&mut version);
+    }
+    Json(version)
 }
 
 // Force an immediate GitHub release check (instead of waiting for the periodic
@@ -681,9 +674,10 @@ async fn create_and_start(
 
 async fn agent_status_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Result<Json<docker::StatusJson>, (StatusCode, Json<serde_json::Value>)> {
-    let status = agent_status::get_status(
+    let mut status = agent_status::get_status(
         &state.docker,
         &state.http_client,
         &state.agent_status_cache,
@@ -693,7 +687,28 @@ async fn agent_status_handler(
     )
     .await
     .map_err(map_docker_err)?;
+    if caller == Caller::Guest {
+        status.id = None;
+        status.ws_port = 0;
+    }
     Ok(Json(status))
+}
+
+/// Refuse a request that names no agent, so it stores nothing.
+async fn require_agent(state: &SharedState, name: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    docker::validate_name(name).map_err(map_docker_err)?;
+    docker::ensure_exists(&state.docker, &docker::container_name(name)).await.map_err(map_docker_err)
+}
+
+/// The write guard of an agent that exists.
+async fn known_agent_guard(
+    state: &SharedState,
+    name: &str,
+) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, (StatusCode, Json<serde_json::Value>)> {
+    docker::validate_name(name).map_err(map_docker_err)?;
+    let guard = agent_write_guard(state, name).await;
+    require_agent(state, name).await?;
+    Ok(guard)
 }
 
 async fn start_agent_handler(
@@ -702,7 +717,7 @@ async fn start_agent_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     tracing::info!(name = %name, "starting agent");
     ensure_not_rebuilding(&state.rebuilding, &name)?;
-    let _guard = agent_write_guard(&state, &name).await;
+    let _guard = known_agent_guard(&state, &name).await?;
 
     {
         let mut settings = state.settings.write().await;
@@ -752,7 +767,7 @@ async fn stop_agent_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     tracing::info!(name = %name, "stopping agent");
     ensure_not_rebuilding(&state.rebuilding, &name)?;
-    let _guard = agent_write_guard(&state, &name).await;
+    let _guard = known_agent_guard(&state, &name).await?;
     // The agent exits before Docker reports the container stopped; for that window the roster
     // projects Stopped instead of the container reading's Starting, and the lifecycle push treats
     // the transition as the planned work it is.
@@ -816,7 +831,7 @@ fn parse_restart_reason(
                 .and_then(crate::lifecycle::from_token)
                 .or_else(|| {
                     reason.map(|reason| {
-                        crate::lifecycle::LifecycleReason::from_request(reason, agent_message)
+                        crate::lifecycle::LifecycleReason::from_request(&reason, agent_message)
                     })
                 })
         })
@@ -836,7 +851,7 @@ async fn restart_agent_handler(
     // container this stops, so the loopback drops the instant rebuild_agent stops it. An inline await
     // would be cancelled before the recreate finishes, leaving the agent down (see spawn_detached).
     Box::pin(spawn_detached(async move {
-        let _guard = agent_write_guard(&state, &name).await;
+        let _guard = known_agent_guard(&state, &name).await?;
         // A vestad-performed restart (often the agent restarting itself, e.g. after the nightly
         // dream) is planned work: registering it keeps the stop/start cycle out of the lifecycle push.
         let _operation =
@@ -986,8 +1001,9 @@ async fn rename_agent_handler(
 enum AgentWrite {
     /// The agent's `PUT /config` — a sparse preferences diff.
     Config(serde_json::Value),
-    /// The agent's `PUT /provider` — sign in / switch provider.
-    Provider(serde_json::Value),
+    /// The agent's `PUT /provider`: sign in / switch provider. `held` is the credential the
+    /// gateway keeps while `body` carries its placeholder.
+    Provider { body: serde_json::Value, held: Held },
     /// The agent's `PATCH /provider` — change model / context / thinking.
     PatchProvider(serde_json::Value),
     /// The agent's `DELETE /provider` — clear credentials (sign out).
@@ -1005,14 +1021,71 @@ async fn write_to_agent(
     write: AgentWrite,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     docker::validate_name(name).map_err(map_docker_err)?;
-    let cname = docker::container_name(name);
-    docker::ensure_exists(&state.docker, &cname)
-        .await
-        .map_err(map_docker_err)?;
-
     let _guard = agent_write_guard(state, name).await;
+    let agents_dir = &state.env_config.agents_dir;
+    let unstored = |e: claude_credential::CredentialError| err_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    let forward = Box::pin(forward_to_agent(state, name, &write));
+    let forwarded = match &write {
+        AgentWrite::Provider { held: credential @ Held::Credential(_), .. } => {
+            ensure_agent_exists(state, name).await?;
+            claude_credential::swap(agents_dir, name, credential, forward)
+                .await
+                .map_err(unstored)?
+                .map_err(|refusal| partly_done("the gateway holds the new claude token and uses it for this agent", refusal))
+        }
+        AgentWrite::ClearProvider => {
+            let guest_mode = state.env_config.guest_mode;
+            let held_one = !matches!(claude_credential::load(agents_dir, name), Ok(None));
+            let after = if guest_mode { Held::SignedOut } else { Held::Nothing };
+            claude_credential::swap(agents_dir, name, &after, forward)
+                .await
+                .map_err(unstored)?
+                .map_err(|refusal| {
+                    if held_one {
+                        partly_done("the gateway deleted the claude token, so this agent cannot use it", refusal)
+                    } else if guest_mode {
+                        partly_done("the agent is signed out on the gateway, which gives it no claude token", refusal)
+                    } else {
+                        refusal
+                    }
+                })
+        }
+        // The agent keeps this sign-in itself, so one that the gateway held is of no more use.
+        AgentWrite::Provider { .. } => {
+            forward.await?;
+            claude_credential::store(agents_dir, name, &Held::Nothing).map_err(unstored)
+        }
+        AgentWrite::Config(_) | AgentWrite::PatchProvider(_) => forward.await,
+    };
+    forwarded?;
+    Ok(Json(
+        serde_json::json!({"ok": true, "restart_required": true}),
+    ))
+}
 
-    // Agent must be running to receive the proxy call; auto-start stopped agents.
+/// The answer when the gateway did its part of a sign-in or a sign-out and the agent did not.
+fn partly_done(
+    done: &str,
+    (status, Json(refusal)): (StatusCode, Json<serde_json::Value>),
+) -> (StatusCode, Json<serde_json::Value>) {
+    let reason = refusal["error"].as_str().unwrap_or("no reason given");
+    err_response(status, &format!("{done}, but the agent did not follow: {reason}. Try again when the agent runs"))
+}
+
+async fn ensure_agent_exists(state: &SharedState, name: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    docker::ensure_exists(&state.docker, &docker::container_name(name))
+        .await
+        .map_err(map_docker_err)
+}
+
+async fn forward_to_agent(
+    state: &SharedState,
+    name: &str,
+    write: &AgentWrite,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    ensure_agent_exists(state, name).await?;
+    // The agent must run to receive the call.
+    let cname = docker::container_name(name);
     if docker::container_status(&state.docker, &cname).await != docker::ContainerStatus::Running {
         docker::start_agent(
             &state.docker,
@@ -1024,16 +1097,13 @@ async fn write_to_agent(
     }
 
     let provider = agent_provider_for(state, name).await?;
-    let forwarded = match write {
-        AgentWrite::Config(body) => provider.put_config(&body).await,
-        AgentWrite::Provider(body) => provider.put_provider(&body).await,
-        AgentWrite::PatchProvider(body) => provider.patch_provider(&body).await,
+    match write {
+        AgentWrite::Config(body) => provider.put_config(body).await,
+        AgentWrite::Provider { body, .. } => provider.put_provider(body).await,
+        AgentWrite::PatchProvider(body) => provider.patch_provider(body).await,
         AgentWrite::ClearProvider => provider.delete_provider().await,
-    };
-    forwarded.map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))?;
-    Ok(Json(
-        serde_json::json!({"ok": true, "restart_required": true}),
-    ))
+    }
+    .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))
 }
 
 /// `AgentProvider` for `name`, or `SERVICE_UNAVAILABLE` if its bridge IP hasn't resolved yet
@@ -1063,15 +1133,19 @@ async fn agent_provider_for<'a>(
 /// Relay the agent's `GET /config` (prefs; the agent owns it, vestad proxies it to the app).
 async fn get_config_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     docker::validate_name(&name).map_err(map_docker_err)?;
     let provider = agent_provider_for(&state, &name).await?;
-    provider
+    let config = provider
         .get_config()
         .await
-        .map(Json)
-        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))
+        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))?;
+    Ok(Json(match caller {
+        Caller::Guest => guest_access::guest_config(config),
+        Caller::Operator | Caller::Agent => config,
+    }))
 }
 
 /// Forward a preferences diff to the agent's `PUT /config`. Write only — caller restarts to apply.
@@ -1086,15 +1160,19 @@ async fn set_config_handler(
 /// Relay the agent's `GET /provider` (active provider + derived auth state; vestad proxies it).
 async fn get_provider_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     docker::validate_name(&name).map_err(map_docker_err)?;
     let provider = agent_provider_for(&state, &name).await?;
-    provider
+    let provider = provider
         .get_provider()
         .await
-        .map(Json)
-        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))
+        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, &e))?;
+    Ok(Json(match caller {
+        Caller::Guest => guest_access::guest_provider(provider),
+        Caller::Operator | Caller::Agent => provider,
+    }))
 }
 
 /// Relay the agent's `GET /provider/models` (live Claude catalog; vestad proxies it).
@@ -1115,9 +1193,27 @@ async fn provider_models_handler(
 async fn set_provider_handler(
     State(state): State<SharedState>,
     Path(name): Path<String>,
-    Json(body): Json<serde_json::Value>,
+    Json(mut body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    write_to_agent(&state, &name, AgentWrite::Provider(body)).await
+    // Any other provider keeps its credential in the container, where the agent can read it.
+    if state.env_config.guest_mode && body["kind"] != GUEST_MODE_PROVIDER {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "guest mode supports only the claude provider",
+        ));
+    }
+    let held = if state.env_config.guest_mode {
+        let taken = claude_credential::take_from_sign_in(&mut body)
+            .map_err(|e| err_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        Held::Credential(taken)
+    } else {
+        Held::Nothing
+    };
+    // Detached, so a client that goes away cannot leave the gateway and the agent apart.
+    spawn_detached(async move {
+        write_to_agent(&state, &name, AgentWrite::Provider { body, held }).await
+    })
+    .await
 }
 
 /// Change model / context / thinking: forward to the agent's `PATCH /provider`. Write only — caller restarts.
@@ -1134,7 +1230,7 @@ async fn clear_provider_handler(
     State(state): State<SharedState>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    write_to_agent(&state, &name, AgentWrite::ClearProvider).await
+    spawn_detached(async move { write_to_agent(&state, &name, AgentWrite::ClearProvider).await }).await
 }
 
 // --- SSE Logs ---
@@ -1220,6 +1316,9 @@ async fn logs_handler(
                         let line = partial_line[..newline_pos].trim_end().to_string();
                         partial_line = partial_line[newline_pos + 1..].to_string();
                         yield Ok(Event::default().data(line));
+                    }
+                    if partial_line.len() > LOG_LINE_MAX_BYTES {
+                        yield Ok(Event::default().data(std::mem::take(&mut partial_line)));
                     }
                 }
                 Err(e) => {
@@ -1356,6 +1455,10 @@ struct ExecResult {
     exit_code: i64,
 }
 
+/// The most output vestad reads whole from a command in a container; the largest real one lists
+/// the files of an agent's home.
+const EXEC_OUTPUT_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 async fn docker_exec_capture(
     docker: &bollard::Docker,
     cname: &str,
@@ -1386,6 +1489,7 @@ async fn docker_exec_capture(
 
     let mut stdout: Vec<u8> = Vec::new();
     let mut stderr = String::new();
+    let mut received = 0;
 
     if let bollard::exec::StartExecResults::Attached {
         mut output,
@@ -1400,7 +1504,12 @@ async fn docker_exec_capture(
         drop(input);
 
         while let Some(chunk) = output.next().await {
-            match chunk.map_err(|e| e.to_string())? {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            received += chunk.as_ref().len();
+            if received > EXEC_OUTPUT_MAX_BYTES {
+                return Err(format!("the command printed more than {EXEC_OUTPUT_MAX_BYTES} bytes"));
+            }
+            match chunk {
                 bollard::container::LogOutput::StdOut { message } => {
                     stdout.extend_from_slice(&message);
                 }
@@ -1760,22 +1869,17 @@ fn resolve_public(requested: Option<bool>, cached: Option<ServiceEntry>) -> bool
 const USER_NOTIFICATION_TITLE_MAX_CHARS: usize = 120;
 const USER_NOTIFICATION_BODY_MAX_CHARS: usize = 180;
 
+/// What one agent may register, far above what any agent runs.
+const SERVICE_NAME_MAX_BYTES: usize = 128;
+const SERVICES_PER_AGENT_MAX: usize = 1000;
+/// The longest label of a service key.
+const SERVICE_KEY_LABEL_MAX_BYTES: usize = 1024;
+
 #[derive(Deserialize)]
 struct UserNotificationBody {
     kind: String,
     title: String,
     body: String,
-}
-
-/// Truncate to at most `max` chars on a char boundary, appending an ellipsis when it cut. Counting by
-/// `char` keeps multibyte text from being split mid-codepoint.
-fn truncate_chars(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        return value.to_string();
-    }
-    let mut out: String = value.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 /// `POST /agents/{name}/user-notification`: an agent-injected user-facing notification. Agent-token
@@ -1794,6 +1898,26 @@ async fn user_notification_handler(
     let preview = truncate_chars(&body.body, USER_NOTIFICATION_BODY_MAX_CHARS);
     state.user_notifier().await.notify(&name, &body.kind, title, preview);
     Ok(ok_json())
+}
+
+/// Whether an agent with `registered` services may register `service_name` beside them.
+fn check_new_service(
+    service_name: &str,
+    registered: usize,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if service_name.len() > SERVICE_NAME_MAX_BYTES {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            &format!("a service name has at most {SERVICE_NAME_MAX_BYTES} bytes"),
+        ));
+    }
+    if registered >= SERVICES_PER_AGENT_MAX {
+        return Err(err_response(
+            StatusCode::CONFLICT,
+            &format!("this agent already has {registered} services; unregister some first"),
+        ));
+    }
+    Ok(())
 }
 
 async fn register_service_handler(
@@ -1827,6 +1951,10 @@ async fn register_service_handler(
         .get(&name)
         .and_then(|services| services.get(&service_name))
         .copied();
+    if cached_entry.is_none() {
+        let registered = settings.services.get(&name).map_or(0, HashMap::len);
+        check_new_service(&service_name, registered)?;
+    }
     let port = port_for_registration(cached_entry.map(|entry| entry.port), &settings.services, &name)
         .ok_or_else(no_free_ports_err)?;
     let public = resolve_public(body.public, cached_entry);
@@ -1938,12 +2066,24 @@ async fn mint_service_key_handler(
             "ttl_secs must be greater than 0; omit it for the default, or pass never_expires",
         ));
     }
+    if body.label.as_ref().is_some_and(|label| label.len() > SERVICE_KEY_LABEL_MAX_BYTES) {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            &format!("a label has at most {SERVICE_KEY_LABEL_MAX_BYTES} bytes"),
+        ));
+    }
     require_registered_service(&state, &name, &service).await?;
 
     let mut store = state.service_keys.write().await;
-    let (info, secret) = store.mint(&name, &service, body.label, expires_at, now);
     store.prune_expired(now);
-    crate::service_keys::save_store(&store);
+    if store.count(&name) >= crate::service_keys::KEYS_PER_AGENT_MAX {
+        return Err(err_response(
+            StatusCode::CONFLICT,
+            &format!("agent '{name}' has too many service keys; revoke some first"),
+        ));
+    }
+    let (info, secret) = store.mint(&name, &service, body.label, expires_at, now);
+    crate::service_keys::save_store(&state.env_config.config_dir, &store);
     tracing::info!(agent = %name, service = %service, id = %info.id, expires_at = ?info.expires_at, "service key minted");
     Ok(Json(MintServiceKeyResponse {
         id: info.id,
@@ -1974,7 +2114,7 @@ async fn revoke_service_key_handler(
             &format!("no service key '{id}' for '{service}'"),
         ));
     }
-    crate::service_keys::save_store(&store);
+    crate::service_keys::save_store(&state.env_config.config_dir, &store);
     tracing::info!(agent = %name, service = %service, id = %id, "service key revoked");
     Ok(ok_json())
 }
@@ -2238,20 +2378,50 @@ async fn list_user_notifications_handler(
 /// `POST /notifications/seen`: the user caught up on the feed (closed a history surface having
 /// been shown everything unseen). Advances the synced watermark to the server's now, so client
 /// clocks never decide what was seen, and wakes `/sync` sessions to carry it on the gateway branch.
-async fn mark_user_notifications_seen_handler(State(state): State<SharedState>) -> Json<serde_json::Value> {
+/// In guest mode the mark is the guest's, so an operator reads it back unchanged.
+async fn mark_user_notifications_seen_handler(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    if guest_access::leaves_no_trace(state.env_config.guest_mode, caller) {
+        return Json(serde_json::json!({ "seenAt": state.user_notification_log.seen_at() }));
+    }
     let seen_at = state.user_notification_log.mark_seen_now();
     state.sync_hub.bump_user_feed();
     Json(serde_json::json!({ "seenAt": seen_at }))
 }
 
-async fn get_gateway_settings_handler(State(state): State<SharedState>) -> Json<serde_json::Value> {
+/// The settings as `caller` sees them: a guest reads only their own push toggles, beside neutral
+/// values for the rest of the shape.
+async fn gateway_settings_view(state: &SharedState, caller: Caller) -> Json<serde_json::Value> {
     let settings = state.settings.read().await;
-    let channel = crate::channel::Channel::resolve(&settings.channel);
-    Json(gateway_settings_json(&settings, channel.as_str()))
+    Json(match caller {
+        Caller::Guest => guest_settings_json(&settings),
+        Caller::Operator | Caller::Agent => {
+            let channel = crate::channel::Channel::resolve(&settings.channel);
+            gateway_settings_json(&settings, channel.as_str())
+        }
+    })
+}
+
+fn guest_settings_json(settings: &Settings) -> serde_json::Value {
+    let neutral = Settings {
+        push_notifications: settings.push_notifications.clone(),
+        ..Settings::default()
+    };
+    gateway_settings_json(&neutral, crate::channel::Channel::Stable.as_str())
+}
+
+async fn get_gateway_settings_handler(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    gateway_settings_view(&state, caller).await
 }
 
 async fn put_gateway_settings_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Json(body): Json<UpdateSettingsBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     if let Some(ref backup) = body.auto_backup {
@@ -2311,9 +2481,7 @@ async fn put_gateway_settings_handler(
         }
     }
 
-    let settings = state.settings.read().await;
-    let channel = crate::channel::Channel::resolve(&settings.channel);
-    Ok(Json(gateway_settings_json(&settings, channel.as_str())))
+    Ok(gateway_settings_view(&state, caller).await)
 }
 
 // --- Read-only gateway info ---
@@ -2333,7 +2501,18 @@ fn gateway_info_json(
     })
 }
 
-async fn gateway_info_handler(State(state): State<SharedState>) -> Json<serde_json::Value> {
+/// `gateway_info_json` with nothing in it that names the host.
+fn guest_info_json() -> serde_json::Value {
+    gateway_info_json(false, None, None, 0)
+}
+
+async fn gateway_info_handler(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    if caller == Caller::Guest {
+        return Json(guest_info_json());
+    }
     let tunnel_url = state.tunnel_url.lock().await.clone();
     Json(gateway_info_json(
         state.expose_lan,
@@ -2363,6 +2542,7 @@ async fn set_agent_backup_settings_handler(
     if let Some(ref ret) = body.retention {
         validate_retention(ret)?;
     }
+    require_agent(&state, &name).await?;
 
     let mut settings = state.settings.write().await;
     let global_retention = settings.backup.retention;
@@ -2449,6 +2629,7 @@ async fn set_mounts_handler(
     Path(name): Path<String>,
     Json(body): Json<SetMountsBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require_agent(&state, &name).await?;
     let inputs: Vec<(String, Option<String>, bool)> = body
         .mounts
         .into_iter()
@@ -2859,6 +3040,11 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/agents/{name}/account-token", post(account_token_handler))
         .route("/agents/{name}/user-notification", post(user_notification_handler))
         .route("/agents/{name}/devices", get(crate::user_context::agent_devices_handler))
+        // No deadline: an answer streams for as long as the model writes.
+        .route(
+            "/agents/{name}/anthropic/{*path}",
+            get(crate::claude_relay::relay_handler).post(crate::claude_relay::relay_handler),
+        )
         .route(
             "/agents/{name}/workspace.bundle",
             get(workspace_bundle_handler),
@@ -3205,12 +3391,14 @@ pub async fn run_server(cfg: ServerConfig) {
         force_update,
     } = cfg;
     let agents_dir = config_dir.join("agents");
+    let settings = crate::settings::load_settings();
     let env_config = docker::AgentEnvConfig {
         config_dir,
         agents_dir,
         vestad_port: port,
         vestad_tunnel: tunnel_url.clone(),
         vestad_lan_url: lan_url.clone(),
+        guest_mode: settings.guest_mode,
     };
     if let Err(e) = docker::validate_config_dir(&env_config) {
         tracing::error!(error = %e, "config directory validation failed — aborting startup");
@@ -3247,8 +3435,11 @@ pub async fn run_server(cfg: ServerConfig) {
         tracing::error!(error = %e, "upstream repo build failed — aborting startup");
         std::process::exit(1);
     }
+    let client_keys =
+        guest_mode::ClientKeys::load(&env_config.config_dir, api_key, env_config.guest_mode);
     let (app_state, mobile_app_worker) = AppState::new(
-        api_key,
+        client_keys,
+        settings,
         env_config,
         docker.clone(),
         tunnel_url,
@@ -3286,9 +3477,9 @@ pub async fn run_server(cfg: ServerConfig) {
     let reconcile_docker = docker.clone();
     let reconcile_env = state.env_config.clone();
     let reconcile_rebuilding = state.rebuilding.clone();
-    let reconcile_status_cache = state.agent_status_cache.clone();
+    let reconcile_state = state.clone();
     tokio::spawn(async move {
-        Box::pin(docker::reconcile_containers(
+        let outstanding = Box::pin(docker::reconcile_containers(
             &reconcile_docker,
             &reconcile_env,
             agent_code_changed,
@@ -3307,7 +3498,8 @@ pub async fn run_server(cfg: ServerConfig) {
         ))
         .await;
         // Only now is a stable observation the agent's own news, not the tail of the reconcile.
-        reconcile_status_cache.begin_observing();
+        reconcile_state.agent_status_cache.begin_observing();
+        crate::claude_guard::run(reconcile_state, outstanding).await;
     });
     // Each agent has its own bridge network, so its calls into vestad (register-service,
     // user-notification, health) cannot reach the loopback bind below; they dial `BOX_HOST`
@@ -3451,21 +3643,17 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::{
-        allocate_service_port, ensure_not_rebuilding, ephemeral_port_high, port_for_registration,
-        resolve_public, spawn_pipeline_sse, truncate_chars, RegisterServiceBody, SERVICE_PORT_MAX,
+        allocate_service_port, check_new_service, ensure_not_rebuilding, ephemeral_port_high, port_for_registration,
+        resolve_public, spawn_pipeline_sse, RegisterServiceBody, SERVICE_PORT_MAX,
         SERVICE_PORT_MIN,
     };
 
     #[test]
-    fn truncate_chars_cuts_on_char_boundaries_with_an_ellipsis() {
-        // Under the cap: unchanged, no ellipsis.
-        assert_eq!(truncate_chars("hello", 10), "hello");
-        assert_eq!(truncate_chars("hello", 5), "hello");
-        // Over the cap: multibyte text is counted and cut by char, never mid-codepoint.
-        let multibyte = "éé😀é"; // 4 chars, each multiple bytes
-        assert_eq!(truncate_chars(multibyte, 2), "éé…");
-        assert_eq!(truncate_chars(multibyte, 3), "éé😀…");
-        assert_eq!(truncate_chars(multibyte, 4), "éé😀é");
+    fn a_new_service_needs_a_short_name_and_a_free_place() {
+        let status = |name: &str, registered| check_new_service(name, registered).map_err(|(status, _)| status.as_u16());
+        assert_eq!(status(&"n".repeat(128), 999), Ok(()));
+        assert_eq!(status(&"n".repeat(129), 0), Err(400));
+        assert_eq!(status("page", 1000), Err(409));
     }
 
     #[test]

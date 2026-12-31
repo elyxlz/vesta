@@ -49,7 +49,8 @@
     "maestro/visual/settings-states.yml",
     "maestro/visual/gateway-update-states.yml",
     "maestro/visual/live-states.yml",
-    "maestro/visual/attachment-states.yml"
+    "maestro/visual/attachment-states.yml",
+    "maestro/visual/guest-states.yml"
   ],
   "scenarios": [
     {
@@ -1268,6 +1269,84 @@
       "title": "Gateway update, failed",
       "description": "A failed update with no error detail, showing the generic copy.",
       "group": "Gateway update"
+    },
+    {
+      "id": "guest-home",
+      "title": "Guest home",
+      "description": "The agent list on a guest gateway, with no create button.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-home-empty",
+      "title": "Guest home, no agent",
+      "description": "A guest gateway with no agent yet: who to contact, no create action.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-home-sign-in-ended",
+      "title": "Guest home, sign-in ended",
+      "description": "An agent whose sign-in ended, in a neutral color because a guest cannot fix it.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-chat-sign-in-ended",
+      "title": "Guest chat, sign-in ended",
+      "description": "The line above the composer that says who to contact.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-chat-limited",
+      "title": "Guest chat, usage limit",
+      "description": "The line above the composer that says when the agent answers again.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-settings",
+      "title": "Guest app settings",
+      "description": "App settings with the gateway status and version, and no gateway controls.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-settings",
+      "title": "Guest agent settings",
+      "description": "The agent settings that are open to a guest.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-provider",
+      "title": "Guest model and context",
+      "description": "Model and context, with no account, plan, or sign-out.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-provider-signed-out",
+      "title": "Guest model, signed out",
+      "description": "A signed-out agent on a guest gateway: who to contact, no sign-in action.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-model",
+      "title": "Guest model picker",
+      "description": "The model picker, opened as a change and never as a sign-in.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-voice",
+      "title": "Guest voice",
+      "description": "Voice settings with no usage and no provider switch.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-gateway-update-required",
+      "title": "Guest gateway update required",
+      "description": "The blocking update sheet: who to contact, and disconnect as the way out.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-gateway-update-applying",
+      "title": "Guest gateway update, in progress",
+      "description": "The progress of an update that the guest did not start.",
+      "group": "Guest"
     }
   ]
 }

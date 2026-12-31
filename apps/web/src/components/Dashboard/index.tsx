@@ -37,6 +37,29 @@ function DashboardShell({ children }: { children?: ReactNode }) {
   );
 }
 
+function DashboardUnavailable({ isRefused }: { isRefused: boolean }) {
+  return (
+    <DashboardShell>
+      <Empty className="flex-1 h-full w-full border-0">
+        <EmptyHeader>
+          <EmptyMedia
+            variant="icon"
+            className="size-12 rounded-full bg-sidebar-primary text-sidebar-primary-foreground [&_svg:not([class*='size-'])]:size-6"
+          >
+            <AlertCircle />
+          </EmptyMedia>
+          <EmptyTitle>dashboard unavailable</EmptyTitle>
+          <EmptyDescription>
+            {isRefused
+              ? "your link to this gateway doesn't open this dashboard"
+              : "the dashboard server isn't responding. ask your agent to check on it"}
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    </DashboardShell>
+  );
+}
+
 // The frame's identity: which document, under which credential. A change means the mounted
 // document is stale (the service appeared, was invalidated, or its key rotated, since the
 // document loaded under the old credential), so the keyed iframe remounts and the load and
@@ -73,12 +96,11 @@ export function Dashboard({ fullscreen }: { fullscreen?: boolean } = {}) {
   // The dashboard is a private service, so the frame authenticates with a minted service key
   // carried in the path: an iframe document sends no header, and its relative asset requests
   // inherit neither a header nor a query string.
-  const { key: dashboardKey, error: keyError } = useServiceKey(
-    serviceKeys,
-    name,
-    "dashboard",
-    hasDashboard,
-  );
+  const {
+    key: dashboardKey,
+    error: keyError,
+    isRefused,
+  } = useServiceKey(serviceKeys, name, "dashboard", hasDashboard);
   // Reduce the stored gateway url to its http(s) origin before it becomes the iframe src: a
   // stored `javascript:` url would otherwise run as script in the frame.
   const gatewayUrl = conn ? parseGatewayUrl(conn.url) : null;
@@ -235,25 +257,7 @@ export function Dashboard({ fullscreen }: { fullscreen?: boolean } = {}) {
   }
 
   if (error || keyError != null) {
-    return (
-      <DashboardShell>
-        <Empty className="flex-1 h-full w-full border-0">
-          <EmptyHeader>
-            <EmptyMedia
-              variant="icon"
-              className="size-12 rounded-full bg-sidebar-primary text-sidebar-primary-foreground [&_svg:not([class*='size-'])]:size-6"
-            >
-              <AlertCircle />
-            </EmptyMedia>
-            <EmptyTitle>dashboard unavailable</EmptyTitle>
-            <EmptyDescription>
-              the dashboard server isn't responding. ask your agent to check on
-              it
-            </EmptyDescription>
-          </EmptyHeader>
-        </Empty>
-      </DashboardShell>
-    );
+    return <DashboardUnavailable isRefused={isRefused} />;
   }
 
   return (

@@ -1,0 +1,185 @@
+appId: ${APP_ID}
+name: Guest states
+tags:
+  - visual
+  - guest
+---
+- runFlow: prepare-page.yml
+- openLink:
+    link: "vesta-dev://?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest"
+- waitForAnimationToEnd:
+    timeout: 3000
+- tapOn:
+    text: "^Open$"
+    optional: true
+    waitToSettleTimeoutMs: 1
+- extendedWaitUntil:
+    visible: ".*While [Uu]sing.*"
+    timeout: 6000
+    optional: true
+- tapOn:
+    text: ".*While [Uu]sing.*"
+    optional: true
+- extendedWaitUntil:
+    visible: ".*[Oo]nly [Ww]hile [Uu]sing.*"
+    timeout: 4000
+    optional: true
+- tapOn:
+    text: "Keep Only While Using"
+    optional: true
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - extendedWaitUntil:
+          visible: ".*Location access.*"
+          timeout: 5000
+          optional: true
+      - runFlow:
+          when:
+            visible: ".*Location access.*"
+          commands:
+            - pressKey: Back
+      - extendedWaitUntil:
+          visible: ".*Turn on.*"
+          timeout: 5000
+          optional: true
+      - tapOn:
+          text: ".*Turn on.*"
+          optional: true
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: guest-home
+- runScript:
+    file: capture-screenshot.js
+    env:
+      SCREENSHOT: guest-home.png
+- stopApp
+- openLink:
+    link: "vesta-dev://?visualPrivacy=unlocked&visualSession=connected&visualAccess=guest&visualRoster=empty"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: guest-home-empty
+- runScript:
+    file: capture-screenshot.js
+    env:
+      SCREENSHOT: guest-home-empty.png
+- stopApp
+- openLink:
+    link: "vesta-dev://?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualAgent=not_authenticated"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: guest-home-sign-in-ended
+- runScript:
+    file: capture-screenshot.js
+    env:
+      SCREENSHOT: guest-home-sign-in-ended.png
+- stopApp
+- openLink:
+    link: "vesta-dev://agent/aria?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualAgent=not_authenticated"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: guest-chat-sign-in-ended
+- runScript:
+    file: capture-screenshot.js
+    env:
+      SCREENSHOT: guest-chat-sign-in-ended.png
+- stopApp
+- openLink:
+    link: "vesta-dev://agent/aria?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualAgent=limited"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: guest-chat-limited
+- runScript:
+    file: capture-screenshot.js
+    env:
+      SCREENSHOT: guest-chat-limited.png
+- stopApp
+- openLink:
+    link: "vesta-dev://settings?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualScroll=page"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- runFlow:
+    file: capture-page.yml
+    env:
+      SCREENSHOT: guest-settings.png
+- stopApp
+- openLink:
+    link: "vesta-dev://agent/aria/settings?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualScroll=page"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- runFlow:
+    file: capture-page.yml
+    env:
+      SCREENSHOT: guest-agent-settings.png
+- stopApp
+- openLink:
+    link: "vesta-dev://agent/aria/details/provider?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualScroll=page"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- runFlow:
+    file: capture-page.yml
+    env:
+      SCREENSHOT: guest-agent-provider.png
+- stopApp
+- openLink:
+    link: "vesta-dev://agent/aria/details/provider?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualProvider=unauthenticated"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: guest-agent-provider-signed-out
+- runScript:
+    file: capture-screenshot.js
+    env:
+      SCREENSHOT: guest-agent-provider-signed-out.png
+- stopApp
+- openLink:
+    link: "vesta-dev://agent/aria/provider/model?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: guest-agent-model
+- runScript:
+    file: capture-screenshot.js
+    env:
+      SCREENSHOT: guest-agent-model.png
+- stopApp
+- openLink:
+    link: "vesta-dev://agent/aria/details/voice?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualServices=voice&visualScroll=page"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- runFlow:
+    file: capture-page.yml
+    env:
+      SCREENSHOT: guest-agent-voice.png
+- stopApp
+- openLink:
+    link: "vesta-dev://?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualGatewayUpdate=required"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: guest-gateway-update-required
+- runScript:
+    file: capture-screenshot.js
+    env:
+      SCREENSHOT: guest-gateway-update-required.png
+- stopApp
+- openLink:
+    link: "vesta-dev://?visualPrivacy=unlocked&visualSession=connected&visualRoster=agents&visualAccess=guest&visualGatewayOperation=applying"
+- runFlow: wait-for-launch.yml
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: guest-gateway-update-applying
+- runScript:
+    file: capture-screenshot.js
+    env:
+      SCREENSHOT: guest-gateway-update-applying.png

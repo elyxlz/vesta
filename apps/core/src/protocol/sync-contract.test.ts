@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { syncProtocolFixtures as fixtures } from "../../fixtures/sync-protocol";
+import { isGuestGateway } from "../agent-status/agent-status";
 import { parseServerFrame } from "./parse";
 import type { AgentInfo, GatewayInfo, Tree } from "./tree";
 
@@ -50,6 +51,27 @@ describe("sync protocol contract (vestad fixtures)", () => {
       expect(parsed.frame.tree.agents["sample-agent"]?.info.activityState).toBe(
         "thinking",
       );
+    }
+  });
+
+  it("carries the operator role on the gateway node", () => {
+    expect(fixtures.snapshot.tree.gateway.access).toBe("operator");
+    expect(fixtures.deltas.state.value.access).toBe("operator");
+    expect(fixtures.snapshot.tree.gateway.guestMode).toBe(true);
+  });
+
+  it("reads a gateway that sends no role as the operator's", () => {
+    const { access: _access, ...gateway } = fixtures.snapshot.tree.gateway;
+    const parsed = parseServerFrame(
+      JSON.stringify({
+        ...fixtures.snapshot,
+        tree: { ...fixtures.snapshot.tree, gateway },
+      }),
+    );
+    expect(parsed.kind).toBe("snapshot");
+    if (parsed.kind === "snapshot") {
+      expect(parsed.frame.tree.gateway.access).toBeUndefined();
+      expect(isGuestGateway(parsed.frame.tree.gateway)).toBe(false);
     }
   });
 

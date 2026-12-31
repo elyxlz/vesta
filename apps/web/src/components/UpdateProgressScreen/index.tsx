@@ -13,7 +13,10 @@ import {
 
 // What the screen calls the operation it is watching, and what it tells the user to expect. A
 // restart names no release and touches nothing, so it says so.
-function operationCopy(operation: GatewayOperation): {
+function operationCopy(
+  operation: GatewayOperation,
+  isGuest: boolean,
+): {
   title: string;
   detail: string;
 } {
@@ -33,9 +36,13 @@ function operationCopy(operation: GatewayOperation): {
     };
   }
   return {
-    title: `updating to v${operation.targetVersion ?? ""}`,
-    detail:
-      "your gateway backs up every agent before installing, so this can take a few minutes. keep the app open.",
+    title:
+      operation.targetVersion === null
+        ? "updating the gateway"
+        : `updating to v${operation.targetVersion}`,
+    detail: isGuest
+      ? "this can take a few minutes. keep the app open."
+      : "your gateway backs up every agent before installing, so this can take a few minutes. keep the app open.",
   };
 }
 
@@ -45,8 +52,13 @@ function operationCopy(operation: GatewayOperation): {
 // a restart read as the same operation rather than the app changing mode under the user. A bare
 // gateway restart is an operation too, and lands on this screen at its one phase.
 export function UpdateProgressScreen() {
-  const { gatewayOperation, updatedTo, triggerGatewayUpdate, dismissUpdate } =
-    useGateway();
+  const {
+    gatewayOperation,
+    updatedTo,
+    triggerGatewayUpdate,
+    dismissUpdate,
+    isGuest,
+  } = useGateway();
   const [retrying, setRetrying] = useState(false);
 
   if (gatewayOperation === null) {
@@ -56,7 +68,7 @@ export function UpdateProgressScreen() {
         <EmptyHeader className="max-w-lg">
           <EmptyTitle>updated to v{updatedTo}</EmptyTitle>
           <EmptyDescription>
-            your gateway is on the new version.
+            {isGuest ? "the" : "your"} gateway is on the new version.
           </EmptyDescription>
         </EmptyHeader>
       </Empty>
@@ -64,7 +76,7 @@ export function UpdateProgressScreen() {
   }
 
   const failed = gatewayOperation.phase === "failed";
-  const { title, detail } = operationCopy(gatewayOperation);
+  const { title, detail } = operationCopy(gatewayOperation, isGuest);
 
   // The flag covers only the request itself; once vestad answers, the operation's phase owns this
   // screen. A granted retry that kept the flag would leave a second failure's retry stuck.
@@ -82,25 +94,27 @@ export function UpdateProgressScreen() {
       </EmptyHeader>
       <EmptyContent>
         {failed ? (
-          <div className="flex items-center gap-2">
-            <Button
-              onClick={() => {
-                void handleRetry();
-              }}
-              disabled={retrying}
-            >
-              {retrying && <Spinner className="size-4" />}
-              retry
-            </Button>
-            <Button
-              variant="outline"
-              onClick={() => {
-                void dismissUpdate();
-              }}
-            >
-              dismiss
-            </Button>
-          </div>
+          !isGuest && (
+            <div className="flex items-center gap-2">
+              <Button
+                onClick={() => {
+                  void handleRetry();
+                }}
+                disabled={retrying}
+              >
+                {retrying && <Spinner className="size-4" />}
+                retry
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  void dismissUpdate();
+                }}
+              >
+                dismiss
+              </Button>
+            </div>
+          )
         ) : (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Spinner className="size-4" />

@@ -7,13 +7,42 @@ export function changesGateway(
   return !current || current.url !== next.url || current.hosted !== next.hosted;
 }
 
-// The gateway identity that warrants a fresh controller (and socket): url + hosted, not
-// the rotating tokens. A token refresh preserves this key, so the controller is reused and
-// reauths in-band; only a gateway switch changes it and rebuilds.
+// The identity that warrants a fresh controller (and socket) and that every cache is keyed by: the
+// gateway plus the sign-in, which counts the user's connects. A token refresh preserves the key, so
+// the controller is reused and reauths in-band. A new link on the same gateway changes it, since
+// that link can make the user someone else there.
 export function connectionKeyOf(
   connection: ConnectionConfig | null,
+  signIn: number,
 ): string | null {
-  return connection ? `${connection.url}|${String(connection.hosted)}` : null;
+  return connection
+    ? `${connection.url}|${String(connection.hosted)}|${signIn}`
+    : null;
+}
+
+export interface ConnectionStore {
+  read: () => ConnectionConfig | null;
+  key: () => string | null;
+  // The same sign-in: a rotated token, a restored session, or none.
+  write: (connection: ConnectionConfig | null) => void;
+  // A connect by the user, whatever gateway it is on.
+  signIn: (connection: ConnectionConfig) => void;
+}
+
+export function createConnectionStore(): ConnectionStore {
+  let connection: ConnectionConfig | null = null;
+  let signIns = 0;
+  return {
+    read: () => connection,
+    key: () => connectionKeyOf(connection, signIns),
+    write: (next) => {
+      connection = next;
+    },
+    signIn: (next) => {
+      connection = next;
+      signIns += 1;
+    },
+  };
 }
 
 // The stored connection to adopt on foreground when another writer rotated the tokens while the app

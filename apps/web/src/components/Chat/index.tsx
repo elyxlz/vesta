@@ -17,6 +17,7 @@ import { CHAT_CONTENT_COLUMN } from "./content-column";
 import { useToast } from "@/stores/use-toast";
 import { useLayout } from "@/stores/use-layout";
 import { useComposerInset } from "./use-composer-inset";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { useAgentSocket } from "@/providers/AgentSocketProvider/context";
 import { useSelectedAgent } from "@/providers/SelectedAgentProvider/context";
 import { conversationStage } from "@vesta/core";
@@ -39,6 +40,9 @@ import { agentSubpage } from "@/lib/agent-subpage";
 import {
   TRIM_HISTORY_SETTLE_MS,
   agentNeedsUser,
+  guestChatLine,
+  hostSignInLine,
+  type AgentRow,
   type InputMethod,
 } from "@vesta/core";
 
@@ -50,6 +54,17 @@ const CONVERSATION_FADE = {
   transition: { duration: 0.5, ease: sheetEase },
 } as const;
 
+// The one line above the composer for a user who cannot fix the agent from this app.
+function chatStatusLine(
+  { name, status, rateLimited }: AgentRow,
+  user: { isGuest: boolean; servesGuests: boolean },
+): string | null {
+  if (user.isGuest) return guestChatLine(name, status, rateLimited ?? null);
+  return user.servesGuests && agentNeedsUser(status)
+    ? hostSignInLine(name)
+    : null;
+}
+
 interface ChatProps {
   onCollapse?: () => void;
   fullscreen?: boolean;
@@ -58,6 +73,8 @@ interface ChatProps {
 export function Chat({ onCollapse, fullscreen }: ChatProps = {}) {
   const { name, agent } = useSelectedAgent();
   const notAuthenticated = agentNeedsUser(agent.status);
+  const { isGuest, servesGuests } = useGateway();
+  const statusLine = chatStatusLine(agent, { isGuest, servesGuests });
   const isMobile = useIsMobile();
   const toast = useToast();
   const navbarHeight = useLayout((s) => s.navbarHeight);
@@ -171,9 +188,10 @@ export function Chat({ onCollapse, fullscreen }: ChatProps = {}) {
           m.type === "user" ||
           m.type === "chat" ||
           m.type === "error" ||
-          m.type === "rate_limited",
+          // A guest reads the pause in one line above the composer, never its cause.
+          (m.type === "rate_limited" && !isGuest),
       ),
-    [messages],
+    [messages, isGuest],
   );
 
   const scrollToBottom = useCallback(() => {
@@ -290,6 +308,7 @@ export function Chat({ onCollapse, fullscreen }: ChatProps = {}) {
           historyLoaded={historyLoaded}
           agentName={name}
           notAuthenticated={notAuthenticated}
+          quiet={statusLine !== null}
           isTyping={isTyping}
           isMobile={isMobile}
           scrollLocked={inConversation}
@@ -356,6 +375,14 @@ export function Chat({ onCollapse, fullscreen }: ChatProps = {}) {
             )}
           >
             <BottomBanner error={voiceError} />
+            {statusLine !== null && !inConversation && (
+              <p
+                role="status"
+                className="px-6 pb-3 text-center text-sm text-balance text-muted-foreground"
+              >
+                {statusLine}
+              </p>
+            )}
             <ChatComposer
               fullscreen={fullscreen}
               agentName={name}

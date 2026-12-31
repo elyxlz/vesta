@@ -364,7 +364,7 @@ const chipDrafts: DraftAttachment[] =
           ]
         : [];
 
-const connectionKey = connectionKeyOf(visualConnection) ?? "";
+const connectionKey = connectionKeyOf(visualConnection, 0) ?? "";
 if (visualSwitch("visualPage") === "dashboard")
   agentHolds.page.persist(agentHoldKey("aria", connectionKey), "dashboard");
 agentHolds.chat.persist(agentHoldKey("aria", connectionKey), chatState);

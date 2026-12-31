@@ -23,6 +23,8 @@ function snapshot(names: string[], version = "0.2.0"): RosterSnapshot {
     agents: names.map((name) => ({ name, ...agentInfo() })),
     gatewayVersion: version,
     gatewayChannel: "stable",
+    access: "operator",
+    servesGuests: false,
     managed: false,
     updateAvailable: false,
     latestVersion: null,
@@ -64,5 +66,28 @@ describe("reconcileRosterHold", () => {
     expect(switched.agents).toEqual([]);
     expect(switched.agentsReady).toBe(false);
     expect(switched.connectionKey).toBe("gw-b");
+  });
+
+  it("knows no access before the first snapshot of a gateway", () => {
+    expect(reconcileRosterHold(emptyRosterHold, "gw", null).access).toBe(
+      undefined,
+    );
+  });
+
+  it("keeps a guest a guest across a reconnect", () => {
+    const guest = reconcileRosterHold(emptyRosterHold, "gw", {
+      ...snapshot(["aria"]),
+      access: "guest",
+    });
+    expect(reconcileRosterHold(guest, "gw", null).access).toBe("guest");
+  });
+
+  it("forgets the access of the previous gateway on a switch", () => {
+    const operator = reconcileRosterHold(
+      emptyRosterHold,
+      "gw-a",
+      snapshot(["aria"]),
+    );
+    expect(reconcileRosterHold(operator, "gw-b", null).access).toBe(undefined);
   });
 });

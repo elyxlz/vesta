@@ -377,13 +377,75 @@ impl Status {
         self.agents = agents;
     }
 
-    /// Print the boxed banner: VESTA art, config grid, connection summary, and the
-    /// per-tier connect links (with a QR for the remote link). `api_key` is passed
-    /// in rather than persisted, so the secret never lands in `status.json`.
-    pub fn print_banner(&self, api_key: &str) {
-        let local_url = format!("http://localhost:{}", self.port + 1);
-        let tunnel_url = self.tunnel.advertised_url();
+    fn local_url(&self) -> String {
+        format!("http://localhost:{}", self.port + 1)
+    }
 
+    /// The address most useful to a human: public tunnel, else the LAN URL when
+    /// exposed, else the same-machine local URL.
+    fn address(&self) -> String {
+        self.tunnel
+            .advertised_url()
+            .or(self.lan_url.as_deref())
+            .map_or_else(|| self.local_url(), str::to_string)
+    }
+
+    /// The connect link of each tier the gateway answers on.
+    fn connect_rows(&self, api_key: &str) -> Vec<BoxRow> {
+        let mut rows = vec![BoxRow::Rule("connect the app".into())];
+        // remote tier: the public link when a tunnel is up (with the QR for it
+        // right beneath, left-aligned), otherwise how to get one.
+        rows.push(BoxRow::Kv("remote".into(), String::new()));
+        match self.tunnel.advertised_url() {
+            Some(url) => {
+                let link = connect_link(url, api_key);
+                rows.push(BoxRow::Value(link.clone()));
+                rows.push(BoxRow::Gap);
+                rows.extend(qr_lines(&link).into_iter().map(BoxRow::Raw));
+            }
+            None => rows.push(BoxRow::Value(
+                "run `vestad connect` for a public URL".to_string(),
+            )),
+        }
+        if let Some(url) = self.lan_url.as_deref().filter(|_| self.expose_lan) {
+            rows.push(BoxRow::Gap);
+            rows.push(BoxRow::Kv("lan".into(), String::new()));
+            rows.push(BoxRow::Value(connect_link(url, api_key)));
+        }
+        rows.push(BoxRow::Gap);
+        rows.push(BoxRow::Kv("local".into(), String::new()));
+        rows.push(BoxRow::Value(connect_link(&self.local_url(), api_key)));
+        rows
+    }
+
+    /// In guest mode the api key starts no session in a page of this gateway, so the two people
+    /// get a link each: the guest's opens anywhere, the operator's only in an installed app.
+    fn guest_mode_rows(&self, api_key: &str, guest_key: Option<&str>) -> Vec<BoxRow> {
+        let public_url =
+            crate::docker::vestad_public_url(self.tunnel.advertised_url(), self.lan_url.as_deref());
+        let guest_link = match (guest_key, public_url) {
+            (None, _) => "no guest key: run `vestad guest-mode on` to make one".to_string(),
+            (_, None) => "no public url yet: run `vestad connect` to get one".to_string(),
+            (Some(key), Some(url)) => connect_link(url, key),
+        };
+        vec![
+            BoxRow::Rule("guest mode is on".into()),
+            BoxRow::Kv("guest".into(), "send this link to your guest".into()),
+            BoxRow::Value(guest_link),
+            BoxRow::Gap,
+            BoxRow::Kv(
+                "operator".into(),
+                "connect with the desktop or mobile app, not a browser".into(),
+            ),
+            BoxRow::Value(connect_link(&self.address(), api_key)),
+        ]
+    }
+
+    /// Print the boxed banner: VESTA art, config grid, connection summary, and the
+    /// per-tier connect links (with a QR for the remote link), or the links of guest
+    /// mode. `api_key` is passed in rather than persisted, so the secret never lands
+    /// in `status.json`.
+    pub fn print_banner(&self, config: &Path, api_key: &str) {
         // enabled = tunnel verified up; connecting… = supervisor converging;
         // disabled = --no-tunnel; error: <reason> = a tunnel was wanted but
         // couldn't be established (no creds, dead tunnel, API error).
@@ -399,15 +461,6 @@ impl Status {
             "disabled"
         }
         .to_string();
-        let lan_url = self.lan_url.as_deref();
-        // The address most useful to a human: public tunnel, else the LAN URL when
-        // exposed, else the same-machine local URL.
-        let address = tunnel_url
-            .map(str::to_string)
-            .or_else(|| lan_url.map(str::to_string))
-            .unwrap_or_else(|| local_url.clone());
-        // The LAN connect link is only real when the API is actually bound to the LAN.
-        let lan_app = self.expose_lan.then_some(lan_url).flatten();
 
         let mut rows = vec![
             BoxRow::Gap,
@@ -438,33 +491,16 @@ impl Status {
         rows.extend([
             BoxRow::Gap,
             BoxRow::Rule("connection".into()),
-            BoxRow::Kv("address".into(), address),
+            BoxRow::Kv("address".into(), self.address()),
             BoxRow::Kv("api key".into(), api_key.to_string()),
             BoxRow::Gap,
-            BoxRow::Rule("connect the app".into()),
         ]);
-        // remote tier: the public link when a tunnel is up (with the QR for it
-        // right beneath, left-aligned), otherwise how to get one.
-        rows.push(BoxRow::Kv("remote".into(), String::new()));
-        match tunnel_url {
-            Some(url) => {
-                let link = connect_link(url, api_key);
-                rows.push(BoxRow::Value(link.clone()));
-                rows.push(BoxRow::Gap);
-                rows.extend(qr_lines(&link).into_iter().map(BoxRow::Raw));
-            }
-            None => rows.push(BoxRow::Value(
-                "run `vestad connect` for a public URL".to_string(),
-            )),
+        if crate::guest_mode::enabled() {
+            let guest_key = crate::guest_mode::guest_key(config);
+            rows.extend(self.guest_mode_rows(api_key, guest_key.as_deref()));
+        } else {
+            rows.extend(self.connect_rows(api_key));
         }
-        if let Some(url) = lan_app {
-            rows.push(BoxRow::Gap);
-            rows.push(BoxRow::Kv("lan".into(), String::new()));
-            rows.push(BoxRow::Value(connect_link(url, api_key)));
-        }
-        rows.push(BoxRow::Gap);
-        rows.push(BoxRow::Kv("local".into(), String::new()));
-        rows.push(BoxRow::Value(connect_link(&local_url, api_key)));
         rows.push(BoxRow::Gap);
 
         eprintln!();
@@ -491,7 +527,7 @@ pub fn pid_is_live(pid: u32) -> bool {
 /// a stopped or previous daemon never shows a misleading box.
 pub fn print_status_banner(config: &Path, api_key: Option<&str>) {
     match Status::load(config) {
-        Some(status) if pid_is_live(status.pid) => if let Some(key) = api_key { status.print_banner(key); } else {
+        Some(status) if pid_is_live(status.pid) => if let Some(key) = api_key { status.print_banner(config, key); } else {
             eprintln!();
             eprintln!(
                 "  {}",
@@ -567,6 +603,67 @@ mod tests {
             value_lines >= 4,
             "expected the long value to wrap into >=4 lines, got {value_lines}"
         );
+    }
+
+    fn status(tunnel: TunnelStatus) -> Status {
+        Status {
+            version: "0.0.0".into(),
+            user: "user".into(),
+            port: 7860,
+            dev_mode: false,
+            expose_lan: false,
+            lan_url: None,
+            tunnel,
+            agents: Vec::new(),
+            pid: 1,
+        }
+    }
+
+    fn text(rows: &[BoxRow]) -> String {
+        render_box_capped(rows, 200).join("\n")
+    }
+
+    #[test]
+    fn guest_mode_shows_the_guest_link_and_sends_the_operator_to_an_app() {
+        let status = status(TunnelStatus::Active("https://host.example".into()));
+        let shown = text(&status.guest_mode_rows("operator-key", Some("guest-key")));
+        for expected in [
+            "guest mode is on",
+            "https://host.example/app#k=guest-key",
+            "connect with the desktop or mobile app, not a browser",
+            "https://host.example/app#k=operator-key",
+        ] {
+            assert!(shown.contains(expected), "{expected} in {shown}");
+        }
+    }
+
+    #[test]
+    fn guest_mode_says_what_a_missing_guest_link_needs() {
+        let no_url = status(TunnelStatus::Disabled);
+        let shown = text(&no_url.guest_mode_rows("operator-key", Some("guest-key")));
+        assert!(shown.contains("run `vestad connect`"), "{shown}");
+        assert!(!shown.contains("guest-key"), "{shown}");
+        assert!(shown.contains("http://localhost:7861/app#k=operator-key"), "{shown}");
+
+        let no_key = status(TunnelStatus::Active("https://host.example".into()));
+        let shown = text(&no_key.guest_mode_rows("operator-key", None));
+        assert!(shown.contains("run `vestad guest-mode on`"), "{shown}");
+    }
+
+    #[test]
+    fn a_normal_gateway_shows_a_link_for_each_tier() {
+        let mut status = status(TunnelStatus::Active("https://host.example".into()));
+        status.expose_lan = true;
+        status.lan_url = Some("https://192.0.2.5:7860".into());
+        let shown = text(&status.connect_rows("operator-key"));
+        for expected in [
+            "https://host.example/app#k=operator-key",
+            "https://192.0.2.5:7860/app#k=operator-key",
+            "http://localhost:7861/app#k=operator-key",
+        ] {
+            assert!(shown.contains(expected), "{expected} in {shown}");
+        }
+        assert!(!shown.contains("guest"), "{shown}");
     }
 
     #[test]

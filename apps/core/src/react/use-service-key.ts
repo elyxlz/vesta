@@ -1,14 +1,22 @@
 import { useEffect, useState } from "react";
 
 import type { ServiceKeyCache } from "../service-keys/service-keys";
+import { ApiError } from "../transport/http";
 
 interface ServiceKeyState {
   key: string | null;
   error: unknown;
+  // The gateway answered that this client may not have the key.
+  isRefused: boolean;
+}
+
+function isRefusal(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 403;
 }
 
 // A mint fails when the gateway is briefly unreachable, so the hook keeps asking: nothing else
-// retries, and a panel with no key has nothing to show until one arrives.
+// retries, and a panel with no key has nothing to show until one arrives. A 403 is an answer, not
+// an outage: this client may not have the key, so the hook reports it and stops.
 export const MINT_RETRY_DELAY_MS = 5000;
 
 interface MintOutcome {
@@ -44,6 +52,7 @@ export function useServiceKey(
         .catch((reason: unknown) => {
           if (cancelled) return;
           setOutcome({ agent, service, key: null, error: reason });
+          if (isRefusal(reason)) return;
           retry = setTimeout(attempt, MINT_RETRY_DELAY_MS);
         });
     };
@@ -56,6 +65,7 @@ export function useServiceKey(
 
   const isRequestedPair =
     outcome !== null && outcome.agent === agent && outcome.service === service;
-  if (!isRequestedPair) return { key: null, error: null };
-  return { key: outcome.key, error: outcome.error };
+  if (!isRequestedPair) return { key: null, error: null, isRefused: false };
+  const { key, error } = outcome;
+  return { key, error, isRefused: isRefusal(error) };
 }

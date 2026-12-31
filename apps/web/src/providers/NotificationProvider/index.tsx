@@ -140,6 +140,28 @@ export function NotificationProvider({
     [onOpenAgent],
   );
 
+  // The server's title carries the news of an agent's status, and the body can be empty. The focus
+  // mute is the same as for a chat preview.
+  const notifyAgentStatus = useCallback(
+    (agentName: string, title: string, text: string) => {
+      if (anyoneFocused()) return;
+      if (!permissionRef.current) return;
+      try {
+        const n = new Notification(title, {
+          body: truncate(text),
+          tag: `${agentName}-status`,
+        });
+        n.onclick = () => {
+          void focusAndOpen(agentName, onOpenAgent);
+          n.close();
+        };
+      } catch {
+        /* ignore */
+      }
+    },
+    [anyoneFocused, onOpenAgent],
+  );
+
   // The gateway announces an update only to clients that were away for it, so this raises with the
   // same focus mute as a chat preview and opens nothing: there is no agent behind it.
   const notifyGateway = useCallback(
@@ -188,10 +210,21 @@ export function NotificationProvider({
         return;
       }
       markUnseen();
+      if (kind === "agent_status") {
+        notifyAgentStatus(agent, title, body);
+        return;
+      }
       if (controller.getViewing() === agent) return;
       notifyAssistant(agent, body);
     });
-  }, [controller, notifyAssistant, notifyNeedsUser, notifyGateway, markUnseen]);
+  }, [
+    controller,
+    notifyAssistant,
+    notifyAgentStatus,
+    notifyNeedsUser,
+    notifyGateway,
+    markUnseen,
+  ]);
 
   // A rising pending count while hidden means a new one arrived somewhere: light the unseen badge.
   const pendingCount = useReplica(

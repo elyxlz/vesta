@@ -8,13 +8,9 @@ fn health() {
 }
 
 #[test]
-fn health_includes_user() {
+fn health_says_ok_and_nothing_about_the_host() {
     let body = SERVER.client().health_json().unwrap();
-    assert!(body["ok"].as_bool().unwrap());
-    let user = body["user"]
-        .as_str()
-        .expect("health should include 'user' field");
-    assert!(!user.is_empty());
+    assert_eq!(body, serde_json::json!({"ok": true}));
 }
 
 #[test]

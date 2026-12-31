@@ -1091,6 +1091,19 @@
       "group": "Connect"
     },
     {
+      "id": "connect-session-ended",
+      "title": "Connect, session ended",
+      "description": "The connect page after the gateway ended the stored session: who gives a new link.",
+      "group": "Connect",
+      "platforms": ["web", "web-dark", "web-narrow", "web-narrow-dark"]
+    },
+    {
+      "id": "connect-link-refused",
+      "title": "Connect, old link",
+      "description": "The connect page after the gateway refused a pasted link.",
+      "group": "Connect"
+    },
+    {
       "id": "disconnected-overlay",
       "title": "Disconnected",
       "description": "The overlay while the sync socket reconnects.",
@@ -1125,6 +1138,126 @@
       "title": "Delete agent",
       "description": "The delete confirmation dialog.",
       "group": "Agent modals"
+    },
+    {
+      "id": "guest-home-empty",
+      "title": "Guest, no agent",
+      "description": "The new-agent link of a guest whose gateway has no agent: home, with who to contact.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-chat-paused",
+      "title": "Guest chat, paused",
+      "description": "The chat of a guest while the agent is rate limited: one line above the composer.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-chat-signed-out",
+      "title": "Guest chat, cannot answer",
+      "description": "The chat of a guest while the agent has no sign-in: who to contact, and no sign-in button.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-menu",
+      "title": "Guest agent menu",
+      "description": "The agent menu of a guest: no logs, backups, or provider.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-island",
+      "title": "Guest agent island",
+      "description": "The expanded island of a guest, with the model alone.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-general",
+      "title": "Guest agent settings",
+      "description": "The logs link of a guest, which opens the general settings with no backups, rename, or delete.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-model",
+      "title": "Guest model",
+      "description": "The model card of a guest: the model and the context window.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-context-dialog",
+      "title": "Guest context dialog",
+      "description": "The context window choice, opened from the model card of a guest.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-model-signed-out",
+      "title": "Guest model, cannot answer",
+      "description": "The model card of a guest while the agent has no sign-in.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-voice",
+      "title": "Guest voice",
+      "description": "The voice settings of a guest, with no usage and no provider switch.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-agent-notifications",
+      "title": "Guest notifications",
+      "description": "The notification rules and history of a guest.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-app-settings",
+      "title": "Guest app settings",
+      "description": "The app settings of a guest: no gateway host, logs, restart, channel, or addresses.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-update",
+      "title": "Guest update",
+      "description": "The progress of a gateway update, with no version and no action.",
+      "group": "Guest"
+    },
+    {
+      "id": "guest-disconnected",
+      "title": "Guest, disconnected",
+      "description": "The overlay of a guest while the gateway is down, with no host name.",
+      "group": "Guest"
+    },
+    {
+      "id": "operator-disconnected",
+      "title": "Operator, disconnected",
+      "description": "The home page of an operator while their gateway stays down: the new-agent button and the host name.",
+      "group": "Connect"
+    },
+    {
+      "id": "host-sign-in-chat",
+      "title": "Operator chat, sign-in on the host",
+      "description": "The chat of a signed-out agent on a gateway set up for guests: one line, no sign-in button, no dashboard.",
+      "group": "Guest"
+    },
+    {
+      "id": "host-sign-in-provider",
+      "title": "Operator provider, expired",
+      "description": "The provider card on a gateway set up for guests after the sign-in expired.",
+      "group": "Guest"
+    },
+    {
+      "id": "host-sign-in-provider-none",
+      "title": "Operator provider, none",
+      "description": "The provider card on a gateway set up for guests with no provider.",
+      "group": "Guest"
+    },
+    {
+      "id": "host-sign-in-provider-ready",
+      "title": "Operator provider, signed in",
+      "description": "The provider card on a gateway set up for guests: change the model, not the provider.",
+      "group": "Guest"
+    },
+    {
+      "id": "host-sign-in-new-agent",
+      "title": "New agent, sign-in on the host",
+      "description": "The last step of a new agent on a gateway set up for guests.",
+      "group": "Guest"
     }
   ]
 }

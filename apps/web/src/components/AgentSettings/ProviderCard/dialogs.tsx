@@ -32,8 +32,44 @@ import type {
   ProviderInfo,
 } from "@vesta/core";
 import { httpClient } from "@/api/client";
+import type { ProviderEditor } from "./use-provider-editor";
 
-export function ModelDialog({
+// The two dialogs that edit the current provider, each open while its editor names it.
+export function ProviderDialogs({
+  editor,
+  provider,
+}: {
+  editor: ProviderEditor;
+  provider: ProviderInfo;
+}) {
+  const { name, catalog, applying, error, editing } = editor;
+  return (
+    <>
+      <ModelDialog
+        agentName={name}
+        open={editing === "model"}
+        onClose={editor.closeEditing}
+        applying={applying}
+        error={error}
+        provider={provider}
+        claudeLiveModels={editor.claudeLiveModels}
+        catalog={catalog}
+        onSubmit={editor.applyModel}
+      />
+      <ContextDialog
+        open={editing === "context"}
+        onClose={editor.closeEditing}
+        applying={applying}
+        error={error}
+        provider={provider}
+        catalog={catalog}
+        onSubmit={editor.applyContext}
+      />
+    </>
+  );
+}
+
+function ModelDialog({
   agentName,
   open,
   onClose,
@@ -107,7 +143,7 @@ export function ModelDialog({
   );
 }
 
-export function ContextDialog({
+function ContextDialog({
   open,
   onClose,
   applying,

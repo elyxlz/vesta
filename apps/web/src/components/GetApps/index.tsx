@@ -27,10 +27,10 @@ const LOGOS: Record<Platform, ComponentType<{ className?: string }>> = {
 const TILE_CLASS =
   "flex size-15 shrink-0 flex-col items-center justify-center gap-1.5 rounded-squircle-sm [corner-shape:squircle] bg-foreground/5 text-[0.6875rem] font-normal transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/30";
 
-export function GetAppsCard() {
+export function GetAppsCard({ className }: { className?: string }) {
   if (isDesktopApp) return null;
   return (
-    <Card size="sm">
+    <Card size="sm" className={className}>
       <CardContent>
         <MenuSection title="get the Vesta app">
           <AppTiles className="mt-2" />

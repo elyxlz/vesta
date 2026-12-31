@@ -17,6 +17,9 @@ pub(crate) const PRESENCE_NOTIFY_DEBOUNCE: Duration = Duration::from_mins(10);
 /// away inside the window was only a glance, so nothing is sent.
 pub(crate) const PRESENCE_NOTIFY_DELAY: Duration = Duration::from_secs(45);
 
+/// The most agents whose last view is remembered; past it, the one unseen for longest goes.
+const VIEWED_AGENTS_MAX: usize = 1000;
+
 pub(crate) type ConnId = u64;
 
 #[derive(Debug)]
@@ -147,7 +150,7 @@ impl Presence {
                 .last_viewed_at
                 .get(agent)
                 .is_none_or(|last| now.duration_since(*last) >= PRESENCE_NOTIFY_DEBOUNCE);
-            if !resync && !state.pending.contains(agent) && fresh {
+            if !resync && !state.pending.contains(agent) && fresh && state.pending.len() < VIEWED_AGENTS_MAX {
                 state.pending.insert(agent.clone());
                 started = Some(agent.clone());
             } else if !state.pending.contains(agent) {
@@ -160,6 +163,11 @@ impl Presence {
             if !state.pending.contains(agent) {
                 state.last_viewed_at.insert(agent.clone(), now);
             }
+        }
+        while state.last_viewed_at.len() > VIEWED_AGENTS_MAX {
+            let oldest = state.last_viewed_at.iter().min_by_key(|(_, at)| **at).map(|(agent, _)| agent.clone());
+            let Some(oldest) = oldest else { break };
+            state.last_viewed_at.remove(&oldest);
         }
         started
     }
@@ -375,5 +383,16 @@ mod tests {
         presence.record(a, roster(ClientKind::Web), Instant::now());
         rx.changed().await.expect("focus change");
         assert!(*rx.borrow());
+    }
+
+    #[test]
+    fn a_client_that_names_agent_after_agent_leaves_a_limited_record() {
+        let presence = Presence::new();
+        let now = Instant::now();
+        for index in 0..5000 {
+            presence.record(1, view(&format!("agent-{index}"), ClientKind::Web), now);
+        }
+        let state = presence.state.lock().expect("presence mutex");
+        assert!(state.pending.len() <= VIEWED_AGENTS_MAX && state.last_viewed_at.len() <= VIEWED_AGENTS_MAX);
     }
 }

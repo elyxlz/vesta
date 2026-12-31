@@ -8,10 +8,13 @@ import { Input } from "@/components/ui/input";
 import { Field, FieldLabel, FieldDescription } from "@/components/ui/field";
 import { LogoText } from "@/components/Logo/LogoText";
 import { fade } from "@/lib/motion";
-import { errorMessage } from "@/lib/utils";
 import { Navbar } from "@/components/Navbar";
 import { parseConnectLink } from "@/lib/connection";
 import { readRecentGateways } from "@/lib/recent-gateways";
+import {
+  CONNECT_NOTICES,
+  connectFailureText,
+} from "@/providers/AuthProvider/connect-notice";
 import { useAuth } from "@/providers/AuthProvider/context";
 import { useDialogs } from "@/stores/use-dialogs";
 import { GetAppsRow } from "@/components/GetApps";
@@ -78,7 +81,7 @@ function useHasRecentGateways(dialogOpen: boolean): boolean {
 }
 
 export function Connect() {
-  const { connected, connect, sessionExpired } = useAuth();
+  const { connected, connect, notice } = useAuth();
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -93,7 +96,7 @@ export function Connect() {
 
   if (connected) return <Navigate to="/" replace />;
 
-  // One brain-dead field: paste the whole connect link `vestad` printed and we
+  // One brain-dead field: paste the whole connect link and we
   // pull out both the host and the key. A vestad-served bundle uses its own
   // origin (the link's host is irrelevant there); the native app has no origin
   // to assume, so it relies on the host from the link.
@@ -102,7 +105,7 @@ export function Connect() {
     const link = parseConnectLink(value);
     if (!link) {
       setError(
-        "that doesn't look like a connect link. paste the whole link vestad printed.",
+        "that isn't a whole connect link. copy all of it and paste it again.",
       );
       inputRef.current?.focus();
       return;
@@ -114,7 +117,7 @@ export function Connect() {
     try {
       await connect(url, link.key);
     } catch (e: unknown) {
-      setError(errorMessage(e, "connection failed"));
+      setError(connectFailureText(e));
       setBusy(false);
     }
   };
@@ -135,9 +138,9 @@ export function Connect() {
             className="flex w-[360px] max-w-full flex-col items-center gap-4 px-4"
           >
             <ConnectHeader />
-            {sessionExpired && (
-              <FieldDescription className="text-center">
-                your session expired, connect again
+            {notice !== null && !error && (
+              <FieldDescription className="text-center text-balance">
+                {CONNECT_NOTICES[notice]}
               </FieldDescription>
             )}
 
@@ -194,7 +197,7 @@ export function Connect() {
                 <motion.p
                   {...fade}
                   role="alert"
-                  className="text-xs text-destructive text-center break-all"
+                  className="text-xs text-destructive text-center text-balance wrap-anywhere"
                 >
                   {error}
                 </motion.p>

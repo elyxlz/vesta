@@ -2,6 +2,7 @@ import { act, cleanup, render } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SyncState, Tree } from "@vesta/core";
+import { usePreferences } from "@/stores/use-preferences";
 import {
   ControllerContext,
   ControllerReconnectContext,
@@ -11,6 +12,7 @@ import {
   fakeAgentInfo,
   fakeAgentNode,
   fakeController,
+  fakeGatewayInfo,
   fakeTree,
 } from "@/test/fake-controller";
 import type { GatewayContextValue } from "./context";
@@ -25,6 +27,10 @@ vi.mock("@/components/AppBehindScreen", () => ({
 }));
 vi.mock("@/components/GatewayBehindScreen", () => ({
   GatewayBehindScreen: () => <div data-testid="gateway-behind" />,
+}));
+
+vi.mock("@/lib/connection", () => ({
+  getConnection: () => ({ url: "https://vestad.test" }),
 }));
 
 const BOOT_A = "2026-01-01T00:00:00Z";
@@ -78,6 +84,7 @@ function mount(
 
 beforeEach(() => {
   useRestartPending.setState({ pending: {} });
+  usePreferences.setState({ gatewayAccess: null });
 });
 
 afterEach(() => {
@@ -113,6 +120,85 @@ describe("GatewayProvider", () => {
       gatewayVersion: "",
       agents: [],
     });
+  });
+
+  it.each([
+    { access: "guest" as const, isGuest: true },
+    { access: "operator" as const, isGuest: false },
+    { access: undefined, isGuest: false },
+  ])(
+    "reads the user as a guest only when the gateway says $access",
+    ({ access, isGuest }) => {
+      const gatewayInfo = fakeGatewayInfo({ access });
+      const { gateway } = mount(
+        fakeController(fakeTree({ gateway: gatewayInfo })),
+      );
+      expect(gateway().isGuest).toBe(isGuest);
+    },
+  );
+
+  it("names no role until the first snapshot, then the operator's", () => {
+    const fake = fakeController(null, { syncState: "open" });
+    const { gateway } = mount(fake);
+    expect(gateway()).toMatchObject({ isGuest: false, isOperator: false });
+
+    act(() => {
+      fake.controller.replica.applySnapshot(fakeTree());
+    });
+    expect(gateway()).toMatchObject({ isGuest: false, isOperator: true });
+  });
+
+  it.each([
+    { name: "guest", access: "guest" as const },
+    { name: "operator", access: "operator" as const },
+  ])(
+    "keeps the $name this device last knew while the gateway is down",
+    (row) => {
+      const { access } = row;
+      mount(fakeController(fakeTree({ gateway: fakeGatewayInfo({ access }) })));
+      cleanup();
+
+      const { gateway } = mount(
+        fakeController(null, { syncState: "reconnecting" }),
+      );
+      expect(gateway()).toMatchObject({
+        agentsFetched: false,
+        isGuest: access === "guest",
+        isOperator: access === "operator",
+      });
+    },
+  );
+
+  it("does not carry a role over to another gateway", () => {
+    usePreferences.getState().update({
+      gatewayAccess: { url: "https://other.test", access: "operator" },
+    });
+    const { gateway } = mount(
+      fakeController(null, { syncState: "reconnecting" }),
+    );
+    expect(gateway().isOperator).toBe(false);
+  });
+
+  it("offers no sign-in to the operator of a gateway set up for guests", () => {
+    const guestMode = fakeGatewayInfo({ access: "operator", guestMode: true });
+    const { gateway } = mount(fakeController(fakeTree({ gateway: guestMode })));
+    expect(gateway()).toMatchObject({
+      isOperator: true,
+      servesGuests: true,
+      canSignIn: false,
+    });
+  });
+
+  it("holds the gateway-behind screen until the snapshot says who the user is", () => {
+    const fake = fakeController(null, { syncState: "gateway_behind" });
+    const { queryByTestId } = mount(fake);
+    expect(queryByTestId("gateway-behind")).toBeNull();
+    expect(queryByTestId("app-body")).toBeNull();
+
+    act(() => {
+      fake.controller.replica.applySnapshot(fakeTree());
+    });
+    expect(queryByTestId("gateway-behind")).not.toBeNull();
   });
 
   // A "restart to apply" flag clears once the agent is seen running a different boot, whoever

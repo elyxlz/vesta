@@ -105,6 +105,18 @@ describe("useAgentVisualStatus", () => {
     });
   });
 
+  it("renders the guest words when the caller passes guest access", () => {
+    const { result } = renderHook(() =>
+      useAgentVisualStatus(
+        null,
+        { name: "ada", status: "not_authenticated", operation: null },
+        "idle",
+        "guest",
+      ),
+    );
+    expect(result.current.label).toBe("unavailable");
+  });
+
   it("reads the roster alone with no controller", () => {
     const { result } = renderHook(() =>
       useAgentVisualStatus(

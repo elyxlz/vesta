@@ -1,6 +1,8 @@
 import { motion } from "motion/react";
 import { LogOut } from "lucide-react";
 import { connectionHostname } from "@/lib/connection";
+import { useGatewayAccess } from "@/hooks/use-gateway-access";
+import { useOptionalController } from "@/providers/ControllerProvider/context";
 import { useAuth } from "@/providers/AuthProvider/context";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -14,7 +16,8 @@ import {
 
 export function DisconnectedOverlay() {
   const { disconnect } = useAuth();
-  const hostname = connectionHostname();
+  // The address is the operator's business: a guest reads the state alone.
+  const isOperator = useGatewayAccess(useOptionalController()) === "operator";
 
   return (
     <motion.div
@@ -30,7 +33,9 @@ export function DisconnectedOverlay() {
           <Spinner className="size-6" />
           <EmptyTitle>disconnected from gateway</EmptyTitle>
           <EmptyDescription>
-            attempting to reconnect to {hostname}...
+            {isOperator
+              ? `attempting to reconnect to ${connectionHostname()}...`
+              : "attempting to reconnect..."}
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent>

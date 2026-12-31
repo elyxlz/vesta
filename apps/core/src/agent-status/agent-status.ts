@@ -2,7 +2,9 @@ import type {
   AgentActivityState,
   AgentOperation,
   AgentStatus,
+  GatewayInfo,
   RateLimitedInfo,
+  Tree,
 } from "../protocol/tree";
 
 // What an AgentStatus means for the user, which is what every surface actually branches on: is the
@@ -145,6 +147,39 @@ export function agentStatusLabel(
     case "not_found":
       return "unavailable";
   }
+}
+
+export function isGuestGateway(gateway: GatewayInfo | null): boolean {
+  return gateway?.access === "guest";
+}
+
+// Whether this user is the operator of a gateway in guest mode. There, sign-in is done on the host,
+// and the operator's link opens no dashboard and no host folder. False for a guest, whose access
+// says what they may do.
+export function selectServesGuests(tree: Tree | null): boolean {
+  const gateway = tree?.gateway ?? null;
+  return gateway?.guestMode === true && !isGuestGateway(gateway);
+}
+
+// What a guest reads in the chat while the agent cannot take messages, or null when it can or when
+// the status already says enough. A guest cannot sign the agent in, so the words name no such step.
+export function guestChatLine(
+  agent: string,
+  status: AgentStatus,
+  rateLimited: RateLimitedInfo | null,
+): string | null {
+  if (agentNeedsUser(status)) {
+    return `${agent} cannot answer right now. Contact the person who gave you your link.`;
+  }
+  if (status !== "alive" || rateLimited === null) return null;
+  return rateLimited.resetsAt !== null
+    ? `${agent} is paused, back ${formatResetTime(rateLimited.resetsAt)}.`
+    : `${agent} is paused.`;
+}
+
+// What an operator reads where a sign-in would be, on a gateway set up for guests.
+export function hostSignInLine(agent: string): string {
+  return `${agent} is not signed in. Sign-in is done on the host.`;
 }
 
 export function agentOperationLabel(operation: AgentOperation): string {

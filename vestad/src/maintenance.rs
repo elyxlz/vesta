@@ -109,13 +109,7 @@ pub fn compaction_worth(root_fs_bytes: u64, live_bytes: u64) -> Option<u64> {
 /// the live-size measure and the rollback point. A busy agent waits for a later night.
 pub(crate) async fn compact_if_bloated(state: &AppState, name: &str, snapshot: &BackupInfo) {
     let _guard = agent_write_guard(state, name).await;
-    let idle = state
-        .agent_status_cache
-        .subscribe_activity()
-        .borrow()
-        .get(name)
-        .is_none_or(|activity| activity == "idle");
-    if !idle {
+    if !state.agent_status_cache.is_idle(name) {
         tracing::info!(agent = %name, "maintenance: agent busy, compaction deferred");
         return;
     }
@@ -142,7 +136,6 @@ pub(crate) async fn compact_if_bloated(state: &AppState, name: &str, snapshot: &
         &state.env_config,
         &user_mounts,
         snapshot.size,
-        target,
         &state.rebuilding,
     )
     .await

@@ -27,8 +27,8 @@ export function ActionsCard() {
   // auth row from the list below. Desktop keeps it as a normal list row. Auth is
   // only offered when the gateway is reachable — signing in is moot while offline.
   const isMobile = useIsMobile();
-  const { reachable } = useGateway();
-  const showTopSignIn = isMobile && !isAuthenticated && reachable;
+  const { reachable, isGuest, canSignIn } = useGateway();
+  const showTopSignIn = isMobile && !isAuthenticated && reachable && canSignIn;
 
   return (
     <Card size="sm">
@@ -38,7 +38,9 @@ export function ActionsCard() {
           agent
         </CardTitle>
         <CardDescription>
-          start, restart, or back up this agent.
+          {isGuest
+            ? "start, stop, or restart this agent."
+            : "start, restart, or back up this agent."}
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -62,7 +64,7 @@ export function ActionsCard() {
             else start();
           }}
           onRestart={() => void restart()}
-          onBackup={() => openDialog("backups", true)}
+          onBackup={isGuest ? undefined : () => openDialog("backups", true)}
         />
       </CardContent>
     </Card>

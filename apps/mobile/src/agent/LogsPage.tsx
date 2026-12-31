@@ -13,17 +13,16 @@ import { agentHoldKey } from "@vesta/core";
 import { agentHolds } from "@/holds/agent-holds";
 import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
-import { connectionKeyOf } from "@/session/session-model";
 
 interface LogsPageProps {
   presentation?: LogPresentation;
 }
 
 export default function LogsPage({ presentation = "pager" }: LogsPageProps) {
-  const { api, connection } = useSession();
+  const { api, connectionKey } = useSession();
   const { reachable } = useRoster();
   const { name } = useAgent();
-  const holdKey = agentHoldKey(name, connectionKeyOf(connection) ?? "");
+  const holdKey = agentHoldKey(name, connectionKey ?? "");
   // Stream whenever the gateway is reachable: vestad serves a stopped agent's log-file tail and
   // ends the stream cleanly, so a dead agent's last lines stay diagnosable. The held buffer keeps
   // the last session's lines on screen while the gateway itself is unreachable.

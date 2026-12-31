@@ -1,9 +1,11 @@
-import type { AgentRow, ReleaseChannel } from "@vesta/core";
+import type { AgentRow, GatewayAccess, ReleaseChannel } from "@vesta/core";
 
 export interface RosterSnapshot {
   agents: AgentRow[];
   gatewayVersion: string;
   gatewayChannel: ReleaseChannel;
+  access: GatewayAccess;
+  servesGuests: boolean;
   managed: boolean;
   updateAvailable: boolean;
   latestVersion: string | null;
@@ -15,6 +17,9 @@ export interface RosterHold {
   agentsReady: boolean;
   gatewayVersion: string | undefined;
   gatewayChannel: ReleaseChannel | undefined;
+  // Undefined until this gateway's first snapshot, so no screen can take a guest for the operator.
+  access: GatewayAccess | undefined;
+  servesGuests: boolean;
   managed: boolean;
   updateAvailable: boolean;
   latestVersion: string | null;
@@ -26,6 +31,8 @@ export const emptyRosterHold: RosterHold = {
   agentsReady: false,
   gatewayVersion: undefined,
   gatewayChannel: undefined,
+  access: undefined,
+  servesGuests: false,
   managed: false,
   updateAvailable: false,
   latestVersion: null,
@@ -48,6 +55,8 @@ export function reconcileRosterHold(
     agentsReady: true,
     gatewayVersion: fresh.gatewayVersion,
     gatewayChannel: fresh.gatewayChannel,
+    access: fresh.access,
+    servesGuests: fresh.servesGuests,
     managed: fresh.managed,
     updateAvailable: fresh.updateAvailable,
     latestVersion: fresh.latestVersion,

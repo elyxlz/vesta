@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { AgentStatus } from "../protocol/tree";
+import type { AgentStatus, GatewayInfo } from "../protocol/tree";
 import {
   agentIsConnectable,
   agentIsDown,
@@ -8,6 +8,9 @@ import {
   agentOrbState,
   agentStatusKind,
   agentStatusLabel,
+  guestChatLine,
+  isGuestGateway,
+  selectServesGuests,
   orbIsLive,
   type AgentStatusKind,
   type OrbVisualState,
@@ -244,5 +247,75 @@ describe("agentStatusLabel", () => {
     expect(agentStatusLabel("alive", "idle", "backing_up", true)).toBe(
       "backing up...",
     );
+  });
+});
+
+describe("isGuestGateway", () => {
+  const gateway: GatewayInfo = {
+    version: "0.1.0",
+    channel: "stable",
+    autoUpdate: true,
+    port: 0,
+    lan: { exposed: false, url: null },
+    tunnelUrl: null,
+    updateAvailable: false,
+    latestVersion: null,
+    managed: false,
+    operation: null,
+  };
+
+  it("is true only when the gateway says guest", () => {
+    expect(isGuestGateway({ ...gateway, access: "guest" })).toBe(true);
+    expect(isGuestGateway({ ...gateway, access: "operator" })).toBe(false);
+    expect(isGuestGateway(gateway)).toBe(false);
+    expect(isGuestGateway(null)).toBe(false);
+  });
+
+  it.each([
+    [
+      "the operator in guest mode",
+      { access: "operator", guestMode: true },
+      true,
+    ],
+    ["a guest", { access: "guest", guestMode: true }, false],
+    ["a normal operator", { access: "operator", guestMode: false }, false],
+    ["the user of an older gateway", {}, false],
+  ] as const)("finds that %s serves guests: %j -> %s", (_who, said, serves) => {
+    const tree = { gateway: { ...gateway, ...said }, agents: {}, devices: [] };
+    expect(selectServesGuests(tree)).toBe(serves);
+  });
+
+  it("serves no guests before the first snapshot", () => {
+    expect(selectServesGuests(null)).toBe(false);
+  });
+});
+
+describe("guestChatLine", () => {
+  const limited = { window: null, resetsAt: null };
+
+  it.each<AgentStatus>(["not_authenticated", "unprovisioned"])(
+    "points a guest to the person who gave the link on %s",
+    (status) => {
+      expect(guestChatLine("ada", status, null)).toBe(
+        "ada cannot answer right now. Contact the person who gave you your link.",
+      );
+    },
+  );
+
+  it("says when a rate-limited agent is back, if the time is known", () => {
+    const inTwoHours = Math.round(Date.now() / 1000) + 2 * 3600;
+    expect(
+      guestChatLine("ada", "alive", { window: null, resetsAt: inTwoHours }),
+    ).toBe("ada is paused, back in 2h.");
+    expect(guestChatLine("ada", "alive", limited)).toBe("ada is paused.");
+  });
+
+  it("is silent for an agent that can answer and for every other status", () => {
+    expect(guestChatLine("ada", "alive", null)).toBeNull();
+    expect(
+      EVERY_STATUS.filter(
+        (status) => guestChatLine("ada", status, limited) !== null,
+      ),
+    ).toEqual(["alive", "not_authenticated", "unprovisioned"]);
   });
 });

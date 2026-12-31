@@ -524,13 +524,16 @@ async fn import_legacy(docker: &Docker, request: ImportRequest<'_>) -> Result<Im
         },
     )
     .await?;
+    crate::docker::seal_new_container(docker, request.env_config, &name, &[]).await?;
 
     crate::docker::handoff_boot_reason(docker, &name, &cname, &crate::lifecycle::BACKUP_IMPORT).await;
-    if !crate::docker::start_container(docker, &cname).await {
-        return Err(DockerError::Failed("failed to start imported agent".to_string()));
-    }
+    crate::docker::start_container(docker, &cname).await.map_err(import_start_failed)?;
 
     Ok(ImportOutcome { name, port, manifest: None })
+}
+
+fn import_start_failed(e: impl std::fmt::Display) -> DockerError {
+    DockerError::Failed(format!("failed to start imported agent: {e}"))
 }
 
 /// Which side of a finished import owns the error. A write that hit EPIPE only witnessed docker
@@ -623,10 +626,11 @@ async fn finish_bundle_import(
         },
     )
     .await?;
+    crate::docker::seal_new_container(docker, request.env_config, name, &[]).await?;
 
     crate::docker::handoff_boot_reason(docker, name, cname, &crate::lifecycle::BACKUP_IMPORT).await;
-    if manifest.user_desired == crate::settings::UserDesired::Running && !crate::docker::start_container(docker, cname).await {
-        return Err(DockerError::Failed("failed to start imported agent".to_string()));
+    if manifest.user_desired == crate::settings::UserDesired::Running {
+        crate::docker::start_container(docker, cname).await.map_err(import_start_failed)?;
     }
 
     Ok(ImportOutcome { name: name.to_string(), port, manifest: Some(manifest) })
@@ -1068,6 +1072,7 @@ mod tests {
             vestad_port: 1,
             vestad_tunnel: None,
             vestad_lan_url: None,
+            guest_mode: false,
         };
         TestAgentEnv { dir, config, core_dir: code_dir.join("core") }
     }
@@ -1270,7 +1275,7 @@ mod tests {
         create_test_agent(&docker, &env, &source_name).await;
         std::fs::write(crate::docker::constitution_host_path(&env.config.agents_dir, &source_name), "be kind")
             .expect("constitution");
-        assert!(crate::docker::start_container(&docker, &src_cname).await, "the source agent starts");
+        assert!(crate::docker::start_container(&docker, &src_cname).await.is_ok(), "the source agent starts");
         wait_for_agent_boot(&src_cname).await;
         let creds_dir = tempfile::TempDir::new().expect("tempdir");
         // The planted config names an OpenRouter model with no context length, which crashes a

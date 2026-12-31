@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import { Orb } from "@/components/Orb";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { usePersonalityCatalog } from "@/hooks/use-agent-catalogs";
 import { errorMessage } from "@/lib/utils";
 import { useLayout } from "@/stores/use-layout";
@@ -53,6 +55,7 @@ export function NewAgent() {
   const setStep = useOnboarding((state) => state.setStep);
   const navbarHeight = useLayout((state) => state.navbarHeight);
   const navigate = useNavigate();
+  const { servesGuests } = useGateway();
   const toast = useToast();
   const [restored] = useState(loadOnboarding);
   const initialAgentName = restored?.agentName ?? "";
@@ -189,12 +192,18 @@ export function NewAgent() {
       setStep("applying");
     } else if (kind === "open-chat") {
       void navigate(`/agent/${agentName}/chat`);
+    } else if (kind === "go-home") {
+      clearOnboarding();
+      void navigate("/");
     } else {
       setCreateError(null);
     }
   };
 
   const content = (() => {
+    if (step === "provider" && servesGuests) {
+      return <Orb state="off" size={96} />;
+    }
     if (step === "provider") {
       return (
         <ProviderPicker
@@ -260,6 +269,7 @@ export function NewAgent() {
     nameValid: name !== "",
     vibeReady: personalityCatalog !== undefined && selectedVibe !== "",
     failed: createError !== null,
+    signInOnHost: servesGuests,
   });
 
   return (

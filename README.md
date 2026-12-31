@@ -91,6 +91,24 @@ vestad backup-dir set /mnt/disk2/vesta-backups            # keep backups on anot
 
 Both are stored in `settings.json` in the config dir. `show` prints the value in effect and `reset` goes back to the default. Later changes restart the service. `docker-socket` refuses while agents exist, and `backup-dir` refuses while backups remain at the old location and prints the command that moves them.
 
+#### Optional: guest mode
+
+Turn guest mode on when you run a gateway on your machine for someone else:
+
+```bash
+vestad guest-mode on     # prints the guest's connect link; `link` prints it again, `new-link` replaces it, `off` goes back, `show` prints the state
+```
+
+It restarts the service, ends every earlier link and session, and gives the guest a link with fewer rights than your own key. It also isolates the gateway's agents and clients from the host: every host folder grant is suspended and new ones are refused, agents read a neutral host name and no DNS search domain, agents reach the internet and their own gateway but no other port on the host, no other agent, and nothing on your local network or tailnet, FUSE mounts inside an agent stop working, and the gateway logs are readable on the host only. The gateway keeps each agent's Claude token on the host and adds it to the agent's requests; sign in with a token from `claude setup-token`. No client and no agent can change it. `off` ends the suspended host folder grants and names them, because the guest controlled the agents; give each folder again if you want it.
+
+Before you turn it on or off, know this:
+
+- **Disk space.** Both changes rebuild each agent. The command prints the agents, the space they need, and the space you have, and changes nothing when it does not fit.
+- **Sign-ins.** Guest mode supports only the Claude provider, and `on` refuses while an agent uses another one. An agent signed in with an ordinary Claude login works only until that login expires; `on` and `show` name it.
+- **Replace each token that was ever inside an agent.** The move to the host cannot tell whether something copied it before. Revoke the old token and sign in with a new one.
+- **What an agent can still learn.** The Linux user name of its gateway, your hardware and kernel, the size of your disk, and your public address when the agent has no proxy.
+- **Go back to an older release** in this order: `vestad guest-mode off`, then install the older release, then sign each agent in again.
+
 ### 2. Client
 
 Copy the connect link from the server output, then reach your agent one of three ways:

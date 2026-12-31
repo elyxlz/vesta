@@ -1,6 +1,6 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import type { GatewayOperation } from "@vesta/core";
 import {
   GatewayContext,
@@ -27,6 +27,16 @@ const RUNNING: GatewayOperation = {
   error: null,
 };
 
+function AgentPage() {
+  const { pathname } = useLocation();
+  return (
+    <>
+      <p>agent</p>
+      <p>{pathname}</p>
+    </>
+  );
+}
+
 function renderAt(path: string, overrides: Partial<GatewayContextValue>) {
   const value: GatewayContextValue = {
     ...disconnectedValue,
@@ -43,7 +53,7 @@ function renderAt(path: string, overrides: Partial<GatewayContextValue>) {
             <Route index element={<p>home</p>} />
             <Route path="new" element={<p>new</p>} />
             <Route path="settings" element={<p>settings</p>} />
-            <Route path="agent/:name/*" element={<p>agent</p>} />
+            <Route path="agent/:name/*" element={<AgentPage />} />
           </Route>
         </Routes>
       </MemoryRouter>
@@ -134,5 +144,51 @@ describe("NavigationGuard", () => {
       ],
     });
     expect(getByText("agent")).toBeTruthy();
+  });
+
+  describe("for a guest", () => {
+    it.each([
+      ["/new", "home"],
+      ["/agent/ada/logs", "/agent/ada/settings"],
+      ["/agent/ada/logs/", "/agent/ada/settings"],
+      ["/agent/ada/chat", "/agent/ada/chat"],
+      ["/settings", "settings"],
+    ])("opens %s as %s", (path, landing) => {
+      const { getByText } = renderAt(path, { isGuest: true });
+      expect(getByText(landing)).toBeTruthy();
+    });
+
+    it("stays home with no agent instead of opening the new-agent page", () => {
+      const { getByText } = renderAt("/", { isGuest: true, agents: [] });
+      expect(getByText("home")).toBeTruthy();
+    });
+
+    it("ignores an onboarding this browser left behind", () => {
+      saveOnboarding({ agentName: "ada", personality: null });
+      const { getByText } = renderAt("/agent/ada/chat", {
+        isGuest: true,
+        agents: [fakeAgentRow("ada", { status: "starting" })],
+      });
+      expect(getByText("agent")).toBeTruthy();
+    });
+  });
+
+  it("does not redirect while nothing says who the user is", () => {
+    const { getByText } = renderAt("/new", {
+      agentsFetched: false,
+      agents: [],
+    });
+    expect(getByText("new")).toBeTruthy();
+  });
+
+  it.each([
+    ["/agent/ada", "/agent/ada/chat"],
+    ["/agent/ada/settings", "/agent/ada/settings"],
+  ])("opens %s as %s for the operator of a guest gateway", (path, landing) => {
+    const { getByText } = renderAt(path, {
+      isOperator: true,
+      servesGuests: true,
+    });
+    expect(getByText(landing)).toBeTruthy();
   });
 });

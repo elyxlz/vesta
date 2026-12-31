@@ -5,11 +5,17 @@ description: OneDrive cloud files: access, mount, or manage via rclone.
 
 # OneDrive
 
-Access OneDrive files via rclone. FUSE mounting works if the container was created with `--privileged`.
+Access OneDrive files via rclone. The commands under Usage work on every agent. A mount at `~/onedrive` is a convenience on top, and only some agents can have one: it needs the `SYS_ADMIN` capability, which is fixed when the container is made and which an agent in guest mode does not have.
 
 **Setup**: See [SETUP.md](SETUP.md)
 
-**Mount on restart**: `rclone mount onedrive: ~/onedrive --daemon --vfs-cache-mode full`
+**Mount, and mount again on restart**:
+
+```bash
+python3 ~/agent/skills/onedrive/scripts/onedrive_setup.py can-mount && rclone mount onedrive: ~/onedrive --daemon --vfs-cache-mode full
+```
+
+`can-mount` stops the command with the reason when this agent cannot mount. Then work with `rclone ls` and `rclone copy`, and leave the mount out of your startup commands.
 
 ## Usage
 

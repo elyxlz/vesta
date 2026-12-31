@@ -8,8 +8,25 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::guest_access::{self, Caller};
+use crate::guest_mode::{ClientKeys, Role};
 use crate::jwt;
 use crate::state::{persist_refresh_live, prune_expired, RefreshFamily, SharedState};
+
+/// Run a request whose caller is proven. The caller rides in the request extensions for the
+/// handlers that filter by it, and guest mode checks it against its table first.
+async fn admit(state: &SharedState, caller: Caller, mut request: Request, next: Next) -> Response {
+    request.extensions_mut().insert(caller);
+    if state.env_config.guest_mode {
+        guest_access::enforce(caller, request, next).await
+    } else {
+        next.run(request).await
+    }
+}
+
+fn client_role(state: &SharedState, headers: &HeaderMap, request: &Request) -> Option<Role> {
+    strongest_credential(headers, request.uri(), &state.client_keys).map(|credential| credential.role)
+}
 
 pub async fn auth_middleware(
     State(state): State<SharedState>,
@@ -21,8 +38,8 @@ pub async fn auth_middleware(
         return next.run(request).await;
     }
 
-    if has_valid_api_auth(&headers, request.uri(), &state.api_key) {
-        return next.run(request).await;
+    if let Some(role) = client_role(&state, &headers, &request) {
+        return admit(&state, role.into(), request, next).await;
     }
 
     let path = request.uri().path().to_string();
@@ -53,7 +70,11 @@ pub async fn auth_middleware_agent_token(
     };
 
     if check_agent_token(&headers, &agent_name, &state, &path) {
-        return next.run(request).await;
+        return admit(&state, Caller::Agent, request, next).await;
+    }
+    // A guest holds a valid credential, so the answer is the table's refusal, never a 401.
+    if client_role(&state, &headers, &request) == Some(Role::Guest) {
+        return admit(&state, Caller::Guest, request, next).await;
     }
     unauthorized()
 }
@@ -71,14 +92,14 @@ pub async fn auth_middleware_api_or_agent_token(
         return next.run(request).await;
     }
 
-    if has_valid_api_auth(&headers, request.uri(), &state.api_key) {
-        return next.run(request).await;
+    if let Some(role) = client_role(&state, &headers, &request) {
+        return admit(&state, role.into(), request, next).await;
     }
 
     let path = request.uri().path().to_string();
     if let Some(agent_name) = extract_agent_name(&path) {
         if check_agent_token(&headers, &agent_name, &state, &path) {
-            return next.run(request).await;
+            return admit(&state, Caller::Agent, request, next).await;
         }
     }
     tracing::warn!(path = %path, "client auth failed (neither api-key nor agent-token accepted)");
@@ -99,13 +120,13 @@ pub async fn auth_middleware_api_or_any_agent_token(
         return next.run(request).await;
     }
 
-    if has_valid_api_auth(&headers, request.uri(), &state.api_key) {
-        return next.run(request).await;
+    if let Some(role) = client_role(&state, &headers, &request) {
+        return admit(&state, role.into(), request, next).await;
     }
 
     if let Some(provided) = headers.get("x-agent-token").and_then(|v| v.to_str().ok()) {
         if any_agent_token_matches(provided, &state.env_config.agents_dir) {
-            return next.run(request).await;
+            return admit(&state, Caller::Agent, request, next).await;
         }
     }
     let path = request.uri().path().to_string();
@@ -204,8 +225,33 @@ pub(crate) fn presented_tokens<'req>(
     presented_bearer(headers).into_iter().chain(query)
 }
 
-/// The presented tokens that are the gateway's own: the api key and access tokens minted
-/// from it, the user's tier that opens every agent. The proxy removes exactly these before
+/// A client credential that verifies: what it proves, and the key that proved it.
+pub(crate) struct Credential<'a> {
+    pub(crate) role: Role,
+    pub(crate) token: &'a str,
+    pub(crate) key: &'a str,
+}
+
+/// The strongest credential the request presents, the first one of equals.
+pub(crate) fn strongest_credential<'a>(
+    headers: &'a HeaderMap,
+    uri: &'a axum::http::Uri,
+    keys: &'a ClientKeys,
+) -> Option<Credential<'a>> {
+    presented_tokens(headers, uri)
+        .filter_map(|token| verify_credential(token, keys))
+        .min_by_key(|credential| std::cmp::Reverse(credential.role))
+}
+
+/// The role of a token is the key that verifies it, never a claim inside it.
+fn verify_credential<'a>(token: &'a str, keys: &'a ClientKeys) -> Option<Credential<'a>> {
+    keys.by_role()
+        .find(|(_, key)| verify_token(token, key))
+        .map(|(role, key)| Credential { role, token, key })
+}
+
+/// The presented tokens that are the gateway's own: the client keys and access tokens minted
+/// from them, the user's tier that opens every agent. The proxy removes exactly these before
 /// forwarding, so that tier never lands in a container, and forwards every other value
 /// untouched: a service key is the agent's own, minted for that service, and a third party's
 /// bearer is the service's to verify. Owned, so the caller can drop the request's borrow
@@ -213,30 +259,22 @@ pub(crate) fn presented_tokens<'req>(
 pub(crate) fn gateway_credentials(
     headers: &HeaderMap,
     uri: &axum::http::Uri,
-    api_key: &str,
+    client_keys: &ClientKeys,
 ) -> Vec<String> {
     presented_tokens(headers, uri)
-        .filter(|token| verify_token(token, api_key))
+        .filter(|token| verify_credential(token, client_keys).is_some())
         .map(str::to_owned)
         .collect()
 }
 
-pub(crate) fn has_valid_api_auth(
-    headers: &HeaderMap,
-    uri: &axum::http::Uri,
-    api_key: &str,
-) -> bool {
-    presented_tokens(headers, uri).any(|token| verify_token(token, api_key))
-}
-
 /// The agent proxy's authorization decision, in one place. A public service is open; the
-/// api key or an access token opens anything; otherwise the request needs a live service
+/// client key or an access token opens anything; otherwise the request needs a live service
 /// key for exactly this agent and service. A key is never accepted on the raw-agent-port
 /// fallback (`service` is `None`), which is the only path carrying the injected agent
 /// token to the agent's own API. Pure and total, so the whole table is unit-testable.
 fn authorizes(
     presented: &[&str],
-    api_key: &str,
+    client_keys: &ClientKeys,
     agent: &str,
     service_name: &str,
     service: Option<&crate::settings::ServiceEntry>,
@@ -246,7 +284,10 @@ fn authorizes(
     if service.is_some_and(|entry| entry.public) {
         return true;
     }
-    if presented.iter().any(|&token| verify_token(token, api_key)) {
+    if presented
+        .iter()
+        .any(|&token| verify_credential(token, client_keys).is_some())
+    {
         return true;
     }
     if service.is_none() {
@@ -271,7 +312,7 @@ pub(crate) async fn proxy_authorized(
     let keys = state.service_keys.read().await;
     authorizes(
         &presented,
-        &state.api_key,
+        &state.client_keys,
         agent,
         service_name,
         service,
@@ -299,7 +340,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
-/// Accept raw API key or JWT access token.
+/// Accept the raw key or a JWT access token signed with it.
 pub(crate) fn verify_token(token: &str, api_key: &str) -> bool {
     if constant_time_eq(token.as_bytes(), api_key.as_bytes()) {
         return true;
@@ -311,6 +352,9 @@ pub(crate) fn verify_token(token: &str, api_key: &str) -> bool {
 }
 
 // --- Session endpoints ---
+
+/// The most logins one role keeps; each app install holds one.
+const SESSIONS_PER_ROLE_MAX: usize = 1000;
 
 #[derive(Deserialize)]
 pub struct SessionRequest {
@@ -336,8 +380,17 @@ fn rand_id() -> String {
 
 /// Start a new family; returns `(jti, fam)` to mint the first refresh token with.
 /// Pure (no I/O/lock) so it's unit-testable; the async wrapper locks + persists.
-fn register_family(map: &mut HashMap<String, RefreshFamily>, now: u64) -> (String, String) {
+///
+/// Past the limit the role's least recently used family goes, so no guest can end a session of the
+/// operator.
+fn register_family(map: &mut HashMap<String, RefreshFamily>, now: u64, role: Role) -> (String, String) {
     prune_expired(map, now);
+    let guest = role == Role::Guest;
+    let same_role = map.iter().filter(|(_, family)| family.guest == guest);
+    if same_role.clone().count() >= SESSIONS_PER_ROLE_MAX {
+        let oldest = same_role.min_by_key(|(_, family)| family.exp).map(|(id, _)| id.clone());
+        oldest.and_then(|id| map.remove(&id));
+    }
     let (jti, fam) = (rand_id(), rand_id());
     map.insert(
         fam.clone(),
@@ -345,6 +398,7 @@ fn register_family(map: &mut HashMap<String, RefreshFamily>, now: u64) -> (Strin
             live: jti.clone(),
             prev: None,
             exp: now + jwt::REFRESH_TOKEN_TTL,
+            guest,
         },
     );
     (jti, fam)
@@ -385,10 +439,10 @@ fn rotate(
 }
 
 /// Lock + register a new family, then persist. Returns `(jti, fam)`.
-async fn register_refresh_family(state: &SharedState) -> (String, String) {
+async fn register_refresh_family(state: &SharedState, role: Role) -> (String, String) {
     let now = crate::time_utils::now_epoch_secs();
     let mut map = state.refresh_live.lock().await;
-    let res = register_family(&mut map, now);
+    let res = register_family(&mut map, now, role);
     persist_refresh_live(&state.env_config.config_dir, &map).await;
     res
 }
@@ -412,18 +466,96 @@ fn session_response(api_key: &str, jti: &str, fam: &str) -> SessionResponse {
     }
 }
 
+type SessionError = (StatusCode, Json<serde_json::Value>);
+
+/// The host of a `host[:port]`, normalized so that two spellings of one host compare equal.
+pub(crate) fn host_of(authority: &str) -> String {
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+        _ => authority,
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let uri = url.parse::<axum::http::Uri>().ok()?;
+    uri.authority().map(|authority| host_of(authority.host()))
+}
+
+pub(crate) fn public_urls(env_config: &crate::docker::AgentEnvConfig) -> [Option<&str>; 2] {
+    [env_config.vestad_tunnel.as_deref(), env_config.vestad_lan_url.as_deref()]
+}
+
+/// Every host this gateway is known by for one request: the one the client named and the public ones.
+pub(crate) fn own_hosts(headers: &HeaderMap, uri: &axum::http::Uri, public_urls: &[Option<&str>]) -> Vec<String> {
+    let request_host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .map(host_of);
+    request_host
+        .into_iter()
+        .chain(uri.authority().map(|authority| host_of(authority.host())))
+        .chain(public_urls.iter().flatten().filter_map(|url| url_host(url)))
+        .collect()
+}
+
+/// Whether a page this gateway serves sent the request, read from the `Origin` that a browser
+/// always sends with a POST and a page cannot change. One that names no host counts as such a page.
+fn from_own_page(headers: &HeaderMap, uri: &axum::http::Uri, public_urls: &[Option<&str>]) -> bool {
+    let own_hosts = own_hosts(headers, uri, public_urls);
+    headers
+        .get_all(axum::http::header::ORIGIN)
+        .iter()
+        .any(|origin| match origin.to_str().ok().and_then(origin_host) {
+            Some(host) => own_hosts.contains(&host),
+            None => true,
+        })
+}
+
+/// The host an `Origin` names, `None` for `null` and for text that is no origin.
+fn origin_host(origin: &str) -> Option<String> {
+    let (_, authority) = origin.split_once("://")?;
+    Some(host_of(authority)).filter(|host| !host.is_empty())
+}
+
+/// The check every mint route makes before it issues a token. In guest mode an operator session
+/// never starts in a page of this gateway: other pages of that origin are written by agents, and
+/// they can read what the web app stores.
+fn check_session_origin(
+    state: &SharedState,
+    role: Role,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> Result<(), SessionError> {
+    if state.env_config.guest_mode
+        && role == Role::Operator
+        && from_own_page(headers, uri, &public_urls(&state.env_config))
+    {
+        tracing::warn!("refused an operator session in a page of this gateway");
+        return Err(guest_access::operator_page_refusal());
+    }
+    Ok(())
+}
+
 pub async fn create_session_handler(
     State(state): State<SharedState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Json(body): Json<SessionRequest>,
-) -> Result<Json<SessionResponse>, (StatusCode, Json<serde_json::Value>)> {
-    if body.api_key != state.api_key {
+) -> Result<Json<SessionResponse>, SessionError> {
+    let Some((role, key)) = state
+        .client_keys
+        .by_role()
+        .find(|(_, key)| constant_time_eq(body.api_key.as_bytes(), key.as_bytes()))
+    else {
         tracing::warn!("client session auth failed: invalid API key");
         return Err(crate::state::err_response(StatusCode::UNAUTHORIZED, "invalid API key"));
-    }
+    };
+    check_session_origin(&state, role, &headers, &uri)?;
 
     tracing::info!("client connected (new session)");
-    let (jti, fam) = register_refresh_family(&state).await;
-    Ok(Json(session_response(&state.api_key, &jti, &fam)))
+    let (jti, fam) = register_refresh_family(&state, role).await;
+    Ok(Json(session_response(key, &jti, &fam)))
 }
 
 /// `POST /auth/exchange` — runs behind `auth_middleware`, so the caller already
@@ -434,21 +566,50 @@ pub async fn create_session_handler(
 /// (non-rotating) refresh token at all.
 pub async fn exchange_session_handler(
     State(state): State<SharedState>,
-) -> Result<Json<SessionResponse>, (StatusCode, Json<serde_json::Value>)> {
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Result<Json<SessionResponse>, SessionError> {
+    let Some(credential) = strongest_credential(&headers, &uri, &state.client_keys) else {
+        return Err(crate::state::err_response(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    check_session_origin(&state, credential.role, &headers, &uri)?;
     tracing::info!("issued a rotating refresh token (hosted exchange)");
-    let (jti, fam) = register_refresh_family(&state).await;
-    Ok(Json(session_response(&state.api_key, &jti, &fam)))
+    let (jti, fam) = register_refresh_family(&state, credential.role).await;
+    Ok(Json(session_response(credential.key, &jti, &fam)))
 }
 
+/// The claims of a refresh token with the key that signed it, or the operator key's answer when
+/// neither did.
+fn verify_refresh<'a>(
+    token: &str,
+    keys: &'a ClientKeys,
+) -> Result<(Role, &'a str, jwt::Claims), String> {
+    let mut first_error = None;
+    for (role, key) in keys.by_role() {
+        match jwt::validate_token(key, token, "refresh") {
+            Ok(claims) => return Ok((role, key, claims)),
+            Err(error) => {
+                first_error.get_or_insert(error.to_string());
+            }
+        }
+    }
+    Err(first_error.unwrap_or_default())
+}
+
+/// Mints with the key that signed the presented token, so a session keeps its role for life.
 pub async fn refresh_session_handler(
     State(state): State<SharedState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Json(body): Json<RefreshRequest>,
-) -> Result<Json<SessionResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let claims = jwt::validate_token(&state.api_key, &body.refresh_token, "refresh")
-        .map_err(|e| crate::state::err_response(StatusCode::UNAUTHORIZED, &e.to_string()))?;
+) -> Result<Json<SessionResponse>, SessionError> {
+    let (role, key, claims) = verify_refresh(&body.refresh_token, &state.client_keys)
+        .map_err(|error| crate::state::err_response(StatusCode::UNAUTHORIZED, &error))?;
+    // Before the rotation: a refused request must not use up the token.
+    check_session_origin(&state, role, &headers, &uri)?;
 
     match rotate_refresh(&state, &claims).await {
-        Some((jti, fam)) => Ok(Json(session_response(&state.api_key, &jti, &fam))),
+        Some((jti, fam)) => Ok(Json(session_response(key, &jti, &fam))),
         None => Err(crate::state::err_response(
             StatusCode::UNAUTHORIZED,
             "refresh token revoked or reused",
@@ -503,9 +664,22 @@ mod refresh_rotation_tests {
     }
 
     #[test]
+    fn a_role_at_its_limit_loses_its_oldest_login_and_never_one_of_the_other() {
+        let mut map = HashMap::new();
+        let (_, operator) = register_family(&mut map, NOW, Role::Operator);
+        let (_, first) = register_family(&mut map, NOW + 1, Role::Guest);
+        let (_, second) = register_family(&mut map, NOW + 2, Role::Guest);
+        for _ in 0..SESSIONS_PER_ROLE_MAX - 1 {
+            register_family(&mut map, NOW + 3, Role::Guest);
+        }
+        assert_eq!(map.len(), SESSIONS_PER_ROLE_MAX + 1);
+        assert!(map.contains_key(&operator) && map.contains_key(&second) && !map.contains_key(&first));
+    }
+
+    #[test]
     fn happy_path_chains_indefinitely() {
         let mut map = HashMap::new();
-        let (mut jti, fam) = register_family(&mut map, NOW);
+        let (mut jti, fam) = register_family(&mut map, NOW, Role::Operator);
         for _ in 0..5 {
             let (next, f) =
                 rotate(&mut map, &refresh_claims(&jti, &fam), NOW).expect("live rotates");
@@ -520,7 +694,7 @@ mod refresh_rotation_tests {
     #[test]
     fn retry_of_the_prev_token_is_idempotent_grace() {
         let mut map = HashMap::new();
-        let (jti0, fam) = register_family(&mut map, NOW);
+        let (jti0, fam) = register_family(&mut map, NOW, Role::Operator);
         let (jti1, _) = rotate(&mut map, &refresh_claims(&jti0, &fam), NOW).expect("0->1");
         // A retry presenting the just-superseded jti0 returns the CURRENT live (jti1)
         // WITHOUT advancing or revoking — a dropped-response retry isn't a logout.
@@ -534,7 +708,7 @@ mod refresh_rotation_tests {
     #[test]
     fn reuse_of_a_two_step_old_token_revokes_the_family() {
         let mut map = HashMap::new();
-        let (jti0, fam) = register_family(&mut map, NOW);
+        let (jti0, fam) = register_family(&mut map, NOW, Role::Operator);
         let (jti1, _) = rotate(&mut map, &refresh_claims(&jti0, &fam), NOW).expect("0->1");
         let (jti2, _) = rotate(&mut map, &refresh_claims(&jti1, &fam), NOW).expect("1->2");
         // jti0 is now two steps back (neither live=jti2 nor prev=jti1) → reuse → revoke.
@@ -567,7 +741,7 @@ mod refresh_rotation_tests {
     #[test]
     fn rotation_slides_the_family_expiry() {
         let mut map = HashMap::new();
-        let (jti0, fam) = register_family(&mut map, NOW);
+        let (jti0, fam) = register_family(&mut map, NOW, Role::Operator);
         // Rotate just before the original expiry...
         let almost_expired = NOW + jwt::REFRESH_TOKEN_TTL - 1;
         let (jti1, _) =
@@ -581,7 +755,7 @@ mod refresh_rotation_tests {
     #[test]
     fn retry_grace_slides_the_family_expiry() {
         let mut map = HashMap::new();
-        let (jti0, fam) = register_family(&mut map, NOW);
+        let (jti0, fam) = register_family(&mut map, NOW, Role::Operator);
         let _ = rotate(&mut map, &refresh_claims(&jti0, &fam), NOW).expect("0->1");
         // A grace retry of jti0 just before expiry re-mints the live token, whose
         // own exp is now + TTL — the family must slide to outlive it.
@@ -595,7 +769,7 @@ mod refresh_rotation_tests {
     #[test]
     fn expired_family_is_pruned_and_rejected() {
         let mut map = HashMap::new();
-        let (jti, fam) = register_family(&mut map, NOW);
+        let (jti, fam) = register_family(&mut map, NOW, Role::Operator);
         let later = NOW + jwt::REFRESH_TOKEN_TTL + 1; // past the family exp
         assert!(rotate(&mut map, &refresh_claims(&jti, &fam), later).is_none());
         assert!(map.is_empty()); // pruned
@@ -604,8 +778,8 @@ mod refresh_rotation_tests {
     #[test]
     fn two_families_are_independent() {
         let mut map = HashMap::new();
-        let (a0, fam_a) = register_family(&mut map, NOW);
-        let (b0, fam_b) = register_family(&mut map, NOW);
+        let (a0, fam_a) = register_family(&mut map, NOW, Role::Operator);
+        let (b0, fam_b) = register_family(&mut map, NOW, Role::Operator);
         let (a1, _) = rotate(&mut map, &refresh_claims(&a0, &fam_a), NOW).unwrap();
         let _ = rotate(&mut map, &refresh_claims(&a1, &fam_a), NOW).unwrap();
         // Reuse a two-steps-old A token → revokes family A only.
@@ -700,6 +874,7 @@ mod presented_tokens_tests {
 #[cfg(test)]
 mod authorization_table {
     use super::{authorizes, gateway_credentials, presented_tokens};
+    use crate::guest_mode::ClientKeys;
     use crate::jwt;
     use crate::service_keys::ServiceKeyStore;
     use crate::settings::ServiceEntry;
@@ -718,6 +893,10 @@ mod authorization_table {
         public: true,
     };
 
+    fn client_keys() -> ClientKeys {
+        ClientKeys { operator: API_KEY.into(), guest: None }
+    }
+
     /// A store holding one live key for `(alpha, dashboard)`, plus that key's secret.
     fn store_with_live_key() -> (ServiceKeyStore, String) {
         let mut store = ServiceKeyStore::default();
@@ -727,7 +906,7 @@ mod authorization_table {
 
     /// The decision for a request to the private `(alpha, dashboard)` service.
     fn opens_private(presented: &[&str], keys: &ServiceKeyStore) -> bool {
-        authorizes(presented, API_KEY, AGENT, SERVICE, Some(&PRIVATE), keys, NOW)
+        authorizes(presented, &client_keys(), AGENT, SERVICE, Some(&PRIVATE), keys, NOW)
     }
 
     /// The proxy removes the gateway's own credentials and forwards every other value, so the
@@ -747,7 +926,7 @@ mod authorization_table {
             HeaderValue::from_str(&format!("Bearer {secret}")).expect("ascii header"),
         );
         assert_eq!(
-            gateway_credentials(&headers, &uri, API_KEY),
+            gateway_credentials(&headers, &uri, &client_keys()),
             vec![API_KEY.to_string(), access]
         );
     }
@@ -757,7 +936,7 @@ mod authorization_table {
         let keys = ServiceKeyStore::default();
         assert!(authorizes(
             &[],
-            API_KEY,
+            &client_keys(),
             AGENT,
             SERVICE,
             Some(&PUBLIC),
@@ -806,7 +985,7 @@ mod authorization_table {
         let (keys, secret) = store_with_live_key();
         assert!(!authorizes(
             &[secret.as_str()],
-            API_KEY,
+            &client_keys(),
             "beta",
             SERVICE,
             Some(&PRIVATE),
@@ -820,7 +999,7 @@ mod authorization_table {
         let (keys, secret) = store_with_live_key();
         assert!(!authorizes(
             &[secret.as_str()],
-            API_KEY,
+            &client_keys(),
             AGENT,
             "voice",
             Some(&PRIVATE),
@@ -837,14 +1016,14 @@ mod authorization_table {
         let (keys, secret) = store_with_live_key();
         assert!(!authorizes(
             &[secret.as_str()],
-            API_KEY,
+            &client_keys(),
             AGENT,
             SERVICE,
             None,
             &keys,
             NOW
         ));
-        assert!(authorizes(&[API_KEY], API_KEY, AGENT, SERVICE, None, &keys, NOW));
+        assert!(authorizes(&[API_KEY], &client_keys(), AGENT, SERVICE, None, &keys, NOW));
     }
 
     #[test]
@@ -864,13 +1043,19 @@ mod authorization_table {
 
 #[cfg(test)]
 mod api_auth_tests {
-    use super::has_valid_api_auth;
+    use super::strongest_credential;
+    use crate::guest_mode::ClientKeys;
     use crate::service_keys::ServiceKeyStore;
     use axum::http::{HeaderMap, HeaderValue, Uri};
 
     const API_KEY: &str = "the-api-key";
     const NOW: u64 = 1_800_000_000;
     const NO_QUERY: &str = "/agents/alpha/dashboard/";
+
+    fn has_valid_api_auth(headers: &HeaderMap, uri: &Uri, api_key: &str) -> bool {
+        let keys = ClientKeys { operator: api_key.into(), guest: None };
+        strongest_credential(headers, uri, &keys).is_some()
+    }
 
     fn bearer(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -912,7 +1097,7 @@ mod api_auth_tests {
     }
 
     /// Every api-key middleware (gateway admin, agent admin, `/sync`, the mint route
-    /// itself) runs on `has_valid_api_auth`. A service key opening none of them is what
+    /// itself) runs on `strongest_credential`. A service key opening none of them is what
     /// keeps a key scoped to its one service instead of becoming a gateway credential,
     /// so it must be refused in both carriers the proxy also reads it from.
     #[test]
@@ -929,5 +1114,110 @@ mod api_auth_tests {
             &query_uri(&secret),
             API_KEY
         ));
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use axum::http::Uri;
+
+    fn keys() -> ClientKeys {
+        ClientKeys { operator: "operator-key".into(), guest: Some("guest-key".into()) }
+    }
+
+    fn role_of(token: &str, keys: &ClientKeys) -> Option<Role> {
+        verify_credential(token, keys).map(|credential| credential.role)
+    }
+
+    #[test]
+    fn the_key_that_verifies_a_token_is_its_role() {
+        let (operator, guest) = (
+            jwt::create_token("operator-key", "access", 60),
+            jwt::create_token("guest-key", "access", 60),
+        );
+        assert_eq!(role_of("operator-key", &keys()), Some(Role::Operator));
+        assert_eq!(role_of(&operator, &keys()), Some(Role::Operator));
+        assert_eq!(role_of("guest-key", &keys()), Some(Role::Guest));
+        assert_eq!(role_of(&guest, &keys()), Some(Role::Guest));
+        assert_eq!(role_of("other", &keys()), None);
+        assert_eq!(role_of("", &keys()), None);
+        assert_eq!(role_of(&jwt::create_refresh_token("guest-key", "a", "b"), &keys()), None);
+
+        let mode_off = ClientKeys { guest: None, ..keys() };
+        assert_eq!(role_of("guest-key", &mode_off), None);
+        assert_eq!(role_of(&guest, &mode_off), None);
+    }
+
+    #[test]
+    fn the_strongest_of_several_credentials_wins_and_the_first_of_equals() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer guest-key".parse().expect("header"));
+        let keys = keys();
+        let strongest = |uri: &'static str| {
+            let uri = Uri::from_static(uri);
+            strongest_credential(&headers, &uri, &keys)
+                .map(|credential| (credential.role, credential.token.to_string()))
+        };
+        assert_eq!(strongest("/sync"), Some((Role::Guest, "guest-key".into())));
+        assert_eq!(strongest("/sync?token=operator-key"), Some((Role::Operator, "operator-key".into())));
+
+        let access = jwt::create_token("guest-key", "access", 60);
+        let uri: Uri = format!("/sync?token={access}").parse().expect("uri");
+        let first = strongest_credential(&headers, &uri, &keys).expect("a credential");
+        assert_eq!(first.token, "guest-key");
+    }
+
+    #[test]
+    fn both_kinds_of_client_credential_are_removed_before_a_service_sees_the_request() {
+        let guest = jwt::create_token("guest-key", "access", 60);
+        let uri: Uri = format!("/agents/a/s/?token={guest}&token=theirs&token=operator-key")
+            .parse()
+            .expect("uri");
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer guest-key".parse().expect("header"));
+        assert_eq!(
+            gateway_credentials(&headers, &uri, &keys()),
+            vec!["guest-key".to_string(), guest, "operator-key".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_page_of_this_gateway_is_known_by_its_origin() {
+        const TUNNEL: Option<&str> = Some("https://calm-otter.example.com");
+        const LAN: Option<&str> = Some("https://192.168.1.9:7860");
+        let from = |origins: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", "Gate.example.com:7860".parse().expect("host"));
+            for origin in origins {
+                headers.append("origin", origin.parse().expect("origin"));
+            }
+            from_own_page(&headers, &Uri::from_static("/auth/session"), &[TUNNEL, LAN, None])
+        };
+        for own in [
+            "null",
+            "",
+            "https://",
+            "https://gate.example.com:7860",
+            "https://GATE.example.com.",
+            "http://gate.example.com",
+            "https://calm-otter.example.com",
+            "https://192.168.1.9:7860",
+        ] {
+            assert!(from(&[own]), "{own:?}");
+        }
+        for other in ["vesta://app", "https://elsewhere.example.com", "https://localhost:5173"] {
+            assert!(!from(&[other]), "{other:?}");
+        }
+        assert!(!from(&[]), "a client that is no browser sends none");
+        assert!(from(&["vesta://app", "null"]), "every value counts");
+    }
+
+    #[test]
+    fn a_request_line_that_names_the_host_counts_as_the_host_header_does() {
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", "https://[::1]:7860".parse().expect("origin"));
+        assert!(from_own_page(&headers, &Uri::from_static("https://[::1]:7860/auth/session"), &[]));
+        assert!(!from_own_page(&headers, &Uri::from_static("https://a.example/auth/session"), &[]));
     }
 }

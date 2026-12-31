@@ -11,6 +11,7 @@ import {
 import { useAgentRequest } from "@vesta/core/react";
 import { ControllerContext } from "@/controller/context";
 import { usePreferences } from "@/preferences/PreferencesProvider";
+import { useRoster } from "@/session/RosterProvider";
 import { Text } from "@/components/ui/Typography";
 
 export function AgentStatusBadge({
@@ -32,16 +33,20 @@ export function AgentStatusBadge({
   centered?: boolean;
 }) {
   const { colors } = usePreferences();
+  const { access } = useRoster();
   const { request } = useAgentRequest(use(ControllerContext), name ?? null);
   const { label, orbState } = agentVisualStatus(
     { status, operation, booting, rateLimited },
     request,
     activityState,
+    access,
   );
   const active = status === "alive" && !booting;
   const limited = active && operation === null && rateLimited != null;
   const thinking = active && !limited && activityState === "thinking";
-  const attention = operation === null && agentNeedsUser(status);
+  // The attention color asks the user to act, and a guest has nothing to do.
+  const attention =
+    access !== "guest" && operation === null && agentNeedsUser(status);
   const color =
     request !== "idle"
       ? orbState === "deleting"

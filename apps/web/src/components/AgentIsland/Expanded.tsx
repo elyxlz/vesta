@@ -10,6 +10,8 @@ interface AgentIslandExpandedProps {
   statusLabel: string;
   error: string;
   providerIdentity: ProviderIdentity | null;
+  /** Name the model alone, for a guest, whose provider is the gateway owner's concern. */
+  modelOnly: boolean;
 }
 
 // Self-sized content view (no motion / no layoutId). The shell crossfades whole
@@ -20,6 +22,7 @@ export function AgentIslandExpanded({
   statusLabel,
   error,
   providerIdentity,
+  modelOnly,
 }: AgentIslandExpandedProps) {
   return (
     <div className="relative -top-2 flex h-[168px] w-[168px] flex-col items-center justify-center gap-2">
@@ -43,7 +46,14 @@ export function AgentIslandExpanded({
         >
           {statusLabel}
         </CardDescription>
-        {providerIdentity && <ProviderLine identity={providerIdentity} />}
+        {providerIdentity &&
+          (modelOnly ? (
+            <span className="max-w-[150px] truncate px-0.5 text-[10px] text-muted-foreground">
+              {providerIdentity.modelName}
+            </span>
+          ) : (
+            <ProviderLine identity={providerIdentity} />
+          ))}
       </div>
     </div>
   );

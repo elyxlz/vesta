@@ -12,7 +12,7 @@ import { AppBehindScreen } from "../../src/controller/AppBehindScreen";
 import { GatewayUpdateGate } from "../../src/controller/gateway-update-gate";
 import { GatewayOperationContext } from "../../src/controller/gateway-operation-context";
 import { ControllerContext } from "../../src/controller/context";
-import { visualSwitch } from "./launch-query";
+import { visualAccess, visualSwitch } from "./launch-query";
 import { fixtureAgents, fixtureDevices } from "./roster-provider";
 import { notifications } from "./session-provider";
 import { ReadyScreen } from "./ready-screen";
@@ -45,6 +45,7 @@ function fixtureTree(): Tree {
       tunnelUrl: "https://home.vesta.run",
       updateAvailable: false,
       latestVersion: null,
+      access: visualAccess,
       managed: false,
       operation: null,
     },

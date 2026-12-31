@@ -9,6 +9,7 @@ import type {
 import { cn } from "@/lib/utils";
 import type { VoiceMode } from "@/stores/use-voice";
 import { usePreferences } from "@/stores/use-preferences";
+import { useGateway } from "@/providers/GatewayProvider/context";
 import { useIsMobile } from "@/hooks/use-mobile";
 import type { AttachmentDrafts } from "@/stores/use-attachment-drafts";
 import { rightSlot } from "./right-slot";
@@ -17,20 +18,20 @@ import { FloatingComposer, type ComposerControls } from "./floating-composer";
 function placeholderText({
   recordingMode,
   listening,
-  notAuthenticated,
+  askSignIn,
   agentName,
   hasAttachments,
 }: {
   recordingMode: VoiceMode | null;
   listening: boolean;
-  notAuthenticated: boolean;
+  askSignIn: boolean;
   agentName: string;
   hasAttachments: boolean;
 }) {
   if (recordingMode === "dictation") {
     return listening ? "listening..." : "connecting...";
   }
-  if (notAuthenticated) return "sign in to chat";
+  if (askSignIn) return "sign in to chat";
   if (hasAttachments) return "add a caption";
   return `message ${agentName}`.toLowerCase();
 }
@@ -94,6 +95,7 @@ export function ChatComposer({
   textareaRef,
 }: ChatComposerProps) {
   const isMobile = useIsMobile();
+  const { canSignIn } = useGateway();
   const activation = usePreferences((s) => s.voiceActivation);
   // The input shows what dictation has captured so far; a conversation lives in its drawer.
   const useLiveTranscript = recordingMode === "dictation";
@@ -105,7 +107,7 @@ export function ChatComposer({
   const placeholder = placeholderText({
     recordingMode,
     listening,
-    notAuthenticated,
+    askSignIn: notAuthenticated && canSignIn,
     agentName,
     hasAttachments,
   });

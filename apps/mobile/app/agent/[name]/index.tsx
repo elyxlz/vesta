@@ -25,8 +25,8 @@ import { getAgentPageKeys, type AgentPageKey } from "@/agent/pager-model";
 import { AgentStackHeader } from "@/components/AgentHeader";
 import { agentHoldKey } from "@vesta/core";
 import { agentHolds } from "@/holds/agent-holds";
+import { useRoster } from "@/session/RosterProvider";
 import { useSession } from "@/session/SessionProvider";
-import { connectionKeyOf } from "@/session/session-model";
 import {
   AgentPagerTabs,
   type AgentPagerTab,
@@ -71,12 +71,13 @@ function AgentPages() {
   const insets = useSafeAreaInsets();
   const { showDashboardPage, showNotificationsPage, showLogsPage } =
     usePreferences();
+  const { access, servesGuests } = useRoster();
   // The name comes from the route, not useAgent(): the agent context re-identifies on every
   // chat tick and would re-render the whole pager shell with it.
   const parameters = useLocalSearchParams<{ name?: string }>();
   const name = typeof parameters.name === "string" ? parameters.name : "";
-  const { connection } = useSession();
-  const holdKey = agentHoldKey(name, connectionKeyOf(connection) ?? "");
+  const { connectionKey } = useSession();
+  const holdKey = agentHoldKey(name, connectionKey ?? "");
   const pager = useRef<PagerView>(null);
   const [pagerScrollLocked, setPagerScrollLocked] = useState(false);
   const tabVisibility = useSharedValue(1);
@@ -92,8 +93,16 @@ function AgentPages() {
         showDashboardPage,
         showNotificationsPage,
         showLogsPage,
+        access,
+        servesGuests,
       }),
-    [showDashboardPage, showLogsPage, showNotificationsPage],
+    [
+      access,
+      servesGuests,
+      showDashboardPage,
+      showLogsPage,
+      showNotificationsPage,
+    ],
   );
   // Reopen on the page the user last used for this agent (held above navigation), falling back to
   // chat when the held page is hidden by preferences.

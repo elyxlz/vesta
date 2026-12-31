@@ -1,5 +1,6 @@
 import "./clock";
 import * as Linking from "expo-linking";
+import type { GatewayAccess } from "@vesta/core";
 
 // The one reader of the launch URL's visual switches. Every fixture module
 // reads its switch here, so the query is parsed once and a value is either
@@ -11,6 +12,10 @@ export function visualSwitch(name: string): string | null {
   const value = query?.[name];
   return typeof value === "string" ? value : null;
 }
+
+// visualAccess=guest connects with a guest's link instead of the operator's.
+export const visualAccess: GatewayAccess =
+  visualSwitch("visualAccess") === "guest" ? "guest" : "operator";
 
 // A delay in ms the flow asks the fixtures to hold pending answers for, so a
 // loading or in-flight state stays on screen long enough to capture.

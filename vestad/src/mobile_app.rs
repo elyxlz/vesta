@@ -8,12 +8,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{extract::State, http::StatusCode, Extension, Json};
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::device_registry::{DeviceRegistry, PushSubscription};
+use crate::guest_access::{leaves_no_trace, Caller};
 use crate::state::{err_response, ok_json, SharedState};
 use crate::time_utils::now_epoch_secs;
 use crate::types::MobilePlatform;
@@ -283,16 +284,24 @@ async fn run_delivery_queue(
 
 pub(crate) async fn register_device_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Json(input): Json<RegisterMobileDevice>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if leaves_no_trace(state.env_config.guest_mode, caller) {
+        return Ok(ok_json());
+    }
     state.mobile_app.register_device(input).await?;
     Ok(ok_json())
 }
 
 pub(crate) async fn delete_device_handler(
     State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
     Json(input): Json<DeleteMobileDevice>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if leaves_no_trace(state.env_config.guest_mode, caller) {
+        return Ok(ok_json());
+    }
     state.mobile_app.delete_device(&input.token).await?;
     Ok(ok_json())
 }

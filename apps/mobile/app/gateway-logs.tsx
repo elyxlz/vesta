@@ -16,6 +16,7 @@ import {
 import { NativeSheetCloseButton } from "@/components/native-sheet-close-button";
 import { SheetChrome } from "@/components/sheet-chrome";
 import { SheetTitle } from "@/components/sheet-title";
+import { OperatorOnly } from "@/session/operator-only";
 import { useSession } from "@/session/SessionProvider";
 
 // The gateway's own log, read over the api client like the agent log so the stream presents
@@ -73,11 +74,11 @@ function GatewayLogs() {
 
 export default function GatewayLogsScreen() {
   return (
-    <>
+    <OperatorOnly>
       <SheetTitle>Gateway logs</SheetTitle>
       <NativeSheetCloseButton accessibilityLabel="Close gateway logs" />
       <SheetChrome title="Gateway logs" closeLabel="Close gateway logs" />
       <GatewayLogs />
-    </>
+    </OperatorOnly>
   );
 }

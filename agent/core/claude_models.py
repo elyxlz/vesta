@@ -57,7 +57,9 @@ def parse_models(payload: pyd.JsonValue) -> list[ClaudeModelOption]:
     return [{"slug": m.id, "label": m.display_name, "author": "Anthropic"} for m in parsed.data]
 
 
-async def fetch_claude_models(access_token: str) -> list[ClaudeModelOption]:
+async def fetch_claude_models(access_token: str, *, relay_url: str | None = None) -> list[ClaudeModelOption]:
+    """`relay_url` is the loopback relay, for a token that the gateway holds."""
+    url = _MODELS_URL if relay_url is None else f"{relay_url}/v1/models"
     headers = {
         "Authorization": f"Bearer {access_token}",
         "anthropic-version": _ANTHROPIC_VERSION,
@@ -65,7 +67,7 @@ async def fetch_claude_models(access_token: str) -> list[ClaudeModelOption]:
     }
     async with (
         aiohttp.ClientSession() as session,
-        session.get(_MODELS_URL, headers=headers, params={"limit": _MODELS_PAGE_LIMIT}, timeout=_HTTP_TIMEOUT) as resp,
+        session.get(url, headers=headers, params={"limit": _MODELS_PAGE_LIMIT}, timeout=_HTTP_TIMEOUT) as resp,
     ):
         resp.raise_for_status()
         return parse_models(await resp.json())
