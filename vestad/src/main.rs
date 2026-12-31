@@ -674,7 +674,7 @@ fn run_server_foreground(port: Option<u16>, no_tunnel: bool, expose_lan: bool, f
                 pid: std::process::id(),
             };
             status.persist(&config);
-            status.print_banner(&api_key);
+            status.print_banner(&config, &api_key);
 
             // Keep status.json honest: on a SUSTAINED tunnel outage the supervisor
             // flips the tunnel field to an error and back to enabled on recovery.
@@ -809,7 +809,11 @@ fn run_server_systemd(port: Option<u16>, no_tunnel: bool, expose_lan: bool, forc
         env!("CARGO_PKG_VERSION")
     );
     status::print_status_banner(&config, read_api_key(&config).as_deref());
-    eprintln!("scan the QR or open the link to create your first agent. manage with vestad status | logs | restart.");
+    // Guest mode has no QR, and the banner already says who uses which link.
+    if !guest_mode::enabled() {
+        eprintln!("scan the QR or open the link to create your first agent.");
+    }
+    eprintln!("manage with vestad status | logs | restart.");
 }
 
 /// Check Docker and install (or refresh) the systemd user unit. Asks nothing.
