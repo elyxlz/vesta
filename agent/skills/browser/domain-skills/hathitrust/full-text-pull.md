@@ -48,9 +48,11 @@ The working path, all inside one `browser exec`:
 ```python
 import json
 
-info = js("fetch('<modal href>').then(function(r){"
-          "return r.text().then(function(t){window.__vol=t;"
-          "return JSON.stringify({status:r.status, len:t.length, head:t.slice(0,150)})})})")
+info = js(
+    "fetch('<modal href>').then(function(r){"
+    "return r.text().then(function(t){window.__vol=t;"
+    "return JSON.stringify({status:r.status, len:t.length, head:t.slice(0,150)})})})"
+)
 total = json.loads(info)["len"]
 parts = []
 for i in range(0, total, 200000):
