@@ -2405,20 +2405,31 @@ pub(crate) fn host_public_addresses() -> Result<BTreeSet<std::net::Ipv4Addr>, Do
     ))
 }
 
+async fn run_in_sidecar<Arg: AsRef<std::ffi::OsStr>>(
+    sidecar: &str,
+    command: impl IntoIterator<Item = Arg>,
+) -> Result<std::process::Output, DockerError> {
+    let limit = std::time::Duration::from_secs(FILTER_READY_TIMEOUT_SECS);
+    answer_within(limit, tokio::process::Command::new("docker").args(["exec", sidecar]).args(command)).await
+}
+
+/// A Docker that does not answer is an error, so the start of a guest agent never waits forever.
+async fn answer_within(
+    limit: std::time::Duration,
+    command: &mut tokio::process::Command,
+) -> Result<std::process::Output, DockerError> {
+    tokio::time::timeout(limit, command.kill_on_drop(true).output())
+        .await
+        .map_err(|_| DockerError::Failed("the guest network filter did not answer in time".into()))?
+        .map_err(|e| DockerError::Failed(format!("failed to run docker exec: {e}")))
+}
+
 /// Make the filter in a running guest `sidecar` refuse the host's public `addresses`.
 pub(crate) async fn refuse_host_addresses(
     sidecar: &str,
     addresses: &BTreeSet<std::net::Ipv4Addr>,
 ) -> Result<(), DockerError> {
-    let change = tokio::process::Command::new("docker")
-        .args(["exec", sidecar])
-        .args(crate::guest_net::host_addresses_command(addresses))
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(std::time::Duration::from_secs(FILTER_READY_TIMEOUT_SECS), change)
-        .await
-        .map_err(|_| DockerError::Failed("the guest network filter did not take the host's addresses in time".into()))?
-        .map_err(|e| DockerError::Failed(format!("failed to run docker exec: {e}")))?;
+    let output = run_in_sidecar(sidecar, crate::guest_net::host_addresses_command(addresses)).await?;
     if !output.status.success() {
         return Err(DockerError::Failed(format!(
             "the guest network filter did not take the host's addresses: {}",
@@ -2502,12 +2513,7 @@ async fn wait_for_guest_filter(docker: &Docker, sidecar: &str) -> Result<(), Doc
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(FILTER_READY_TIMEOUT_SECS);
     loop {
-        let probe = tokio::process::Command::new("docker")
-            .args(["exec", sidecar])
-            .args(crate::guest_net::FILTER_PROBE)
-            .output()
-            .await
-            .map_err(|e| DockerError::Failed(format!("failed to run docker exec: {e}")))?;
+        let probe = run_in_sidecar(sidecar, crate::guest_net::FILTER_PROBE).await?;
         if probe.status.success() {
             return Ok(());
         }
@@ -4544,6 +4550,12 @@ pub async fn rename_agent(
 mod tests {
     use super::*;
     use crate::fake_docker::FakeDocker;
+
+    #[tokio::test]
+    async fn a_guest_filter_that_never_answers_is_an_error() {
+        let answer = answer_within(std::time::Duration::from_millis(50), tokio::process::Command::new("sleep").arg("600")).await;
+        assert!(answer.expect_err("no answer").to_string().contains("did not answer in time"));
+    }
 
     #[test]
     fn socket_defaults_when_unset_or_blank() {
