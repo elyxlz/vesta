@@ -4,6 +4,7 @@ import type {
   AgentStatus,
   GatewayInfo,
   RateLimitedInfo,
+  Tree,
 } from "../protocol/tree";
 
 // What an AgentStatus means for the user, which is what every surface actually branches on: is the
@@ -150,6 +151,14 @@ export function agentStatusLabel(
 
 export function isGuestGateway(gateway: GatewayInfo | null): boolean {
   return gateway?.access === "guest";
+}
+
+// Whether this user is the operator of a gateway in guest mode. There, sign-in is done on the host,
+// and the operator's link opens no dashboard and no host folder. False for a guest, whose access
+// says what they may do.
+export function selectServesGuests(tree: Tree | null): boolean {
+  const gateway = tree?.gateway ?? null;
+  return gateway?.guestMode === true && !isGuestGateway(gateway);
 }
 
 // What a guest reads in the chat while the agent cannot take messages, or null when it can or when

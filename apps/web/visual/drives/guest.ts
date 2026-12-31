@@ -140,12 +140,10 @@ const PAUSED: Partial<AgentInfo> = {
   rateLimited: { resetsAt: BACK_IN_TWO_HOURS, window: null },
 };
 
-// The operator of a gateway set up for guests: it keeps the host's folders, which is how the app
-// knows, and every sign-in route.
-const HOST_REFUSAL: RouteFixture = {
-  path: "/host/folders",
-  status: 403,
-  json: { error: "not available through the gateway" },
+// The operator of a gateway in guest mode.
+const SERVING_GUESTS: Partial<GatewayInfo> = {
+  access: "operator",
+  guestMode: true,
 };
 
 function servingGuests(id: string, status: AgentStatus): ScenarioState {
@@ -154,8 +152,11 @@ function servingGuests(id: string, status: AgentStatus): ScenarioState {
     : reused(AGENT_SETTINGS, id);
   return {
     ...state,
-    sync: { ...state.sync, agents: { [AGENT]: guestAgent({ status }) } },
-    routes: [...(state.routes ?? []), HOST_REFUSAL],
+    sync: {
+      ...state.sync,
+      agents: { [AGENT]: guestAgent({ status }) },
+      gateway: { ...state.sync?.gateway, ...SERVING_GUESTS },
+    },
   };
 }
 
@@ -194,7 +195,7 @@ export const GUEST: Record<string, Scenario> = {
     drive: (page) => openTab(page, "provider"),
   },
   "host-sign-in-new-agent": {
-    state: { routes: [HOST_REFUSAL] },
+    state: { sync: { gateway: SERVING_GUESTS } },
     drive: async (page) => {
       await page.getByPlaceholder("name your agent").fill(AGENT);
       await page.getByRole("button", { name: "continue" }).click();

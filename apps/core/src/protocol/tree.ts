@@ -107,6 +107,9 @@ export interface GatewayInfo {
   lastUserNotificationAt?: number | null;
   // Absent on older gateways, so readers treat undefined as "operator".
   access?: GatewayAccess;
+  // Whether the gateway runs in guest mode, told to the operator: to a guest, `access` says it.
+  // Sent only when true, so readers treat undefined as false.
+  guestMode?: boolean;
 }
 
 export interface AgentNode {

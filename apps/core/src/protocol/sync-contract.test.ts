@@ -57,6 +57,7 @@ describe("sync protocol contract (vestad fixtures)", () => {
   it("carries the operator role on the gateway node", () => {
     expect(fixtures.snapshot.tree.gateway.access).toBe("operator");
     expect(fixtures.deltas.state.value.access).toBe("operator");
+    expect(fixtures.snapshot.tree.gateway.guestMode).toBe(true);
   });
 
   it("reads a gateway that sends no role as the operator's", () => {

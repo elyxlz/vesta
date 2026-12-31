@@ -1,6 +1,5 @@
 import type { ReleaseChannel } from "../protocol/tree";
 import { ApiError, jsonInit, type HttpClient } from "../transport/http";
-import { getHostFolderSuggestions } from "./mounts";
 
 // Read-only daemon reachability facts (GET /gateway/info). Distinct from the replica's GatewayInfo
 // branch, which carries the live gateway state; this is the connect-time answer a settings page
@@ -48,18 +47,6 @@ export async function updateGatewaySettings(
     "/gateway/settings",
     jsonInit("PUT", patch),
   );
-}
-
-// Whether this gateway is set up for guests, asked as the operator. Such a gateway keeps the host's
-// folders from every link, so the refusal of that read is the answer. A failure with no answer throws.
-export async function gatewayServesGuests(http: HttpClient): Promise<boolean> {
-  try {
-    await getHostFolderSuggestions(http);
-    return false;
-  } catch (error: unknown) {
-    if (error instanceof ApiError) return error.status === 403;
-    throw error;
-  }
 }
 
 // A manual check fetches from GitHub server-side, so allow longer than vestad's own 10s fetch.

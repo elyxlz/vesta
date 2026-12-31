@@ -24,6 +24,7 @@ function snapshot(names: string[], version = "0.2.0"): RosterSnapshot {
     gatewayVersion: version,
     gatewayChannel: "stable",
     access: "operator",
+    servesGuests: false,
     managed: false,
     updateAvailable: false,
     latestVersion: null,

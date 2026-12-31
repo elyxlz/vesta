@@ -592,6 +592,7 @@ async fn build_gateway_info(state: &SharedState, role: Role) -> GatewayInfo {
         user_notifications_seen_at,
         last_user_notification_at,
         access: GatewayAccess::Operator,
+        guest_mode: state.env_config.guest_mode,
     }
     .project_for(role)
 }

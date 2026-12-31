@@ -1,7 +1,7 @@
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, type SyncState, type Tree } from "@vesta/core";
+import type { SyncState, Tree } from "@vesta/core";
 import { usePreferences } from "@/stores/use-preferences";
 import {
   ControllerContext,
@@ -179,14 +179,14 @@ describe("GatewayProvider", () => {
     expect(gateway().isOperator).toBe(false);
   });
 
-  it("offers no sign-in to the operator of a gateway set up for guests", async () => {
-    const fake = fakeController(fakeTree());
-    fake.json.mockRejectedValue(new ApiError(403, "refused"));
-    const { gateway } = mount(fake);
-    await waitFor(() => {
-      expect(gateway().servesGuests).toBe(true);
+  it("offers no sign-in to the operator of a gateway set up for guests", () => {
+    const guestMode = fakeGatewayInfo({ access: "operator", guestMode: true });
+    const { gateway } = mount(fakeController(fakeTree({ gateway: guestMode })));
+    expect(gateway()).toMatchObject({
+      isOperator: true,
+      servesGuests: true,
+      canSignIn: false,
     });
-    expect(gateway()).toMatchObject({ isOperator: true, canSignIn: false });
   });
 
   it("holds the gateway-behind screen until the snapshot says who the user is", () => {

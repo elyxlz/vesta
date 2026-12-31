@@ -39,6 +39,10 @@ pub(crate) struct GatewayInfo {
     /// Who this connection acts as. Defaulted so a tree written by an older gateway still parses.
     #[serde(default)]
     pub access: GatewayAccess,
+    /// Whether this gateway runs in guest mode, told to the operator: to a guest, `access` says it.
+    /// On the wire only when true, so an absent field reads as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_mode: bool,
 }
 
 /// The role of a `/sync` connection: the operator manages the gateway, a guest uses its agents.
@@ -305,6 +309,7 @@ impl GatewayInfo {
             user_notifications_seen_at,
             last_user_notification_at,
             access: _,
+            guest_mode: _,
         } = self;
         Self {
             version,
@@ -320,6 +325,7 @@ impl GatewayInfo {
             user_notifications_seen_at,
             last_user_notification_at,
             access: role.into(),
+            guest_mode: false,
         }
     }
 }
@@ -405,6 +411,7 @@ pub(crate) fn protocol_fixtures() -> serde_json::Value {
         user_notifications_seen_at: 1_700_000_000,
         last_user_notification_at: Some(1_700_000_400),
         access: GatewayAccess::Operator,
+        guest_mode: true,
     };
     let mut services = BTreeMap::new();
     services.insert("dashboard".to_string(), ServiceInfo { port: 8080, rev: 3, public: false });
@@ -491,6 +498,7 @@ mod tests {
             user_notifications_seen_at: 0,
             last_user_notification_at: None,
             access: GatewayAccess::Operator,
+            guest_mode: false,
         }
     }
 
@@ -585,6 +593,22 @@ mod tests {
         assert_eq!(parsed.access, GatewayAccess::Operator);
     }
 
+    #[test]
+    fn guest_mode_reaches_the_operator_and_an_absent_field_is_off() {
+        let normal = serde_json::to_value(sample_gateway()).expect("serialize");
+        assert!(normal.get("guestMode").is_none());
+
+        let serving = GatewayInfo { guest_mode: true, ..sample_gateway() }.project_for(Role::Operator);
+        let value = serde_json::to_value(serving).expect("serialize");
+        assert_eq!(value["access"], serde_json::json!("operator"));
+        assert_eq!(value["guestMode"], serde_json::json!(true));
+
+        let mut older = value;
+        older.as_object_mut().expect("gateway object").remove("guestMode");
+        let parsed: GatewayInfo = serde_json::from_value(older).expect("parse a gateway without the field");
+        assert!(!parsed.guest_mode);
+    }
+
     fn busy_gateway(phase: GatewayOperationPhase) -> GatewayInfo {
         GatewayInfo {
             channel: "beta".into(),
@@ -605,6 +629,7 @@ mod tests {
             }),
             user_notifications_seen_at: 5,
             last_user_notification_at: Some(9),
+            guest_mode: true,
             ..sample_gateway()
         }
     }

@@ -9,12 +9,12 @@ import {
   rostersEqual,
   selectDevices,
   selectGatewayOperation,
+  selectServesGuests,
   triggerGatewayRestart as requestGatewayRestart,
   triggerGatewayUpdate as requestGatewayUpdate,
 } from "@vesta/core";
 import {
   useReplica,
-  useServesGuests,
   useSyncState,
   useUpdateResolution,
 } from "@vesta/core/react";
@@ -113,11 +113,7 @@ function ConnectedGateway({
   const access = useGatewayAccess(controller);
   const said = useReplica(replica, selectAccess);
   const url = getConnection()?.url ?? null;
-  const servesGuests = useServesGuests(
-    controller?.http ?? null,
-    said === undefined ? null : url,
-    access,
-  );
+  const servesGuests = useReplica(replica, selectServesGuests);
 
   // Remember who the user is, for the times this gateway does not answer.
   useEffect(() => {

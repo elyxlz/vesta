@@ -10,6 +10,7 @@ import {
   agentStatusLabel,
   guestChatLine,
   isGuestGateway,
+  selectServesGuests,
   orbIsLive,
   type AgentStatusKind,
   type OrbVisualState,
@@ -268,6 +269,24 @@ describe("isGuestGateway", () => {
     expect(isGuestGateway({ ...gateway, access: "operator" })).toBe(false);
     expect(isGuestGateway(gateway)).toBe(false);
     expect(isGuestGateway(null)).toBe(false);
+  });
+
+  it.each([
+    [
+      "the operator in guest mode",
+      { access: "operator", guestMode: true },
+      true,
+    ],
+    ["a guest", { access: "guest", guestMode: true }, false],
+    ["a normal operator", { access: "operator", guestMode: false }, false],
+    ["the user of an older gateway", {}, false],
+  ] as const)("finds that %s serves guests: %j -> %s", (_who, said, serves) => {
+    const tree = { gateway: { ...gateway, ...said }, agents: {}, devices: [] };
+    expect(selectServesGuests(tree)).toBe(serves);
+  });
+
+  it("serves no guests before the first snapshot", () => {
+    expect(selectServesGuests(null)).toBe(false);
   });
 });
 

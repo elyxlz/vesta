@@ -79,6 +79,7 @@ export const syncProtocolFixtures = {
         "access": "operator",
         "autoUpdate": true,
         "channel": "stable",
+        "guestMode": true,
         "lan": {
           "exposed": false,
           "url": null
@@ -182,6 +183,7 @@ export const syncProtocolFixtures = {
         "access": "operator",
         "autoUpdate": true,
         "channel": "stable",
+        "guestMode": true,
         "lan": {
           "exposed": false,
           "url": null

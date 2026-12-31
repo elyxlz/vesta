@@ -19,8 +19,9 @@ import {
   rosterFromTree,
   rostersEqual,
   selectDevices,
+  selectServesGuests,
 } from "@vesta/core";
-import { useReplica, useServesGuests, useSyncState } from "@vesta/core/react";
+import { useReplica, useSyncState } from "@vesta/core/react";
 import { ControllerContext } from "@/controller/context";
 import { useSession } from "@/session/SessionProvider";
 import {
@@ -50,7 +51,7 @@ interface RosterValue {
 
 const RosterContext = createContext<RosterValue | null>(null);
 
-// The roster consumes six gateway fields; selecting them with their own equality keeps every
+// The roster consumes these gateway fields; selecting them with their own equality keeps every
 // unrelated gateway delta (e.g. an operation phase tick) from re-identifying the context value.
 type GatewaySummary = Omit<RosterSnapshot, "agents">;
 
@@ -61,6 +62,7 @@ function selectGatewaySummary(tree: Tree | null): GatewaySummary | null {
     gatewayVersion: gateway.version,
     gatewayChannel: gateway.channel,
     access: isGuestGateway(gateway) ? "guest" : "operator",
+    servesGuests: selectServesGuests(tree),
     managed: gateway.managed,
     updateAvailable: gateway.updateAvailable,
     latestVersion: gateway.latestVersion,
@@ -76,6 +78,7 @@ function gatewaySummariesEqual(
     a.gatewayVersion === b.gatewayVersion &&
     a.gatewayChannel === b.gatewayChannel &&
     a.access === b.access &&
+    a.servesGuests === b.servesGuests &&
     a.managed === b.managed &&
     a.updateAvailable === b.updateAvailable &&
     a.latestVersion === b.latestVersion
@@ -116,7 +119,7 @@ function useRosterHold(): RosterHoldStore {
   return store;
 }
 
-type ServedRoster = Omit<RosterValue, "devices" | "servesGuests">;
+type ServedRoster = Omit<RosterValue, "devices">;
 
 function servedRoster(
   hold: RosterHold,
@@ -129,6 +132,7 @@ function servedRoster(
     gatewayVersion: hold.gatewayVersion,
     gatewayChannel: hold.gatewayChannel,
     access: hold.access,
+    servesGuests: hold.servesGuests,
     managed: hold.managed,
     updateAvailable: hold.updateAvailable,
     latestVersion: hold.latestVersion,
@@ -160,9 +164,8 @@ function useServedRoster(
 // so backgrounding cannot unmount the navigation tree or replay native sheet presentation.
 export function RosterProvider({ children }: { children: ReactNode }) {
   const controller = use(ControllerContext);
-  const session = useSession();
+  const connectionKey = useSession().connectionKey ?? "";
   const store = useRosterHold();
-  const connectionKey = session.connectionKey ?? "";
   const replica = controller?.replica ?? null;
   const syncState = useSyncState(controller);
   const agents = useReplica(replica, rosterFromTree, rostersEqual);
@@ -183,16 +186,7 @@ export function RosterProvider({ children }: { children: ReactNode }) {
     fresh,
     syncState === "open",
   );
-  // Asked over the session, not the controller, which is gone while the app is in the background.
-  const servesGuests = useServesGuests(
-    session.api,
-    session.connectionKey,
-    value.access,
-  );
-  const contextValue = useMemo(
-    () => ({ ...value, devices, servesGuests }),
-    [value, devices, servesGuests],
-  );
+  const contextValue = useMemo(() => ({ ...value, devices }), [value, devices]);
 
   return (
     <RosterContext.Provider value={contextValue}>

@@ -5,6 +5,7 @@ export interface RosterSnapshot {
   gatewayVersion: string;
   gatewayChannel: ReleaseChannel;
   access: GatewayAccess;
+  servesGuests: boolean;
   managed: boolean;
   updateAvailable: boolean;
   latestVersion: string | null;
@@ -18,6 +19,7 @@ export interface RosterHold {
   gatewayChannel: ReleaseChannel | undefined;
   // Undefined until this gateway's first snapshot, so no screen can take a guest for the operator.
   access: GatewayAccess | undefined;
+  servesGuests: boolean;
   managed: boolean;
   updateAvailable: boolean;
   latestVersion: string | null;
@@ -30,6 +32,7 @@ export const emptyRosterHold: RosterHold = {
   gatewayVersion: undefined,
   gatewayChannel: undefined,
   access: undefined,
+  servesGuests: false,
   managed: false,
   updateAvailable: false,
   latestVersion: null,
@@ -53,6 +56,7 @@ export function reconcileRosterHold(
     gatewayVersion: fresh.gatewayVersion,
     gatewayChannel: fresh.gatewayChannel,
     access: fresh.access,
+    servesGuests: fresh.servesGuests,
     managed: fresh.managed,
     updateAvailable: fresh.updateAvailable,
     latestVersion: fresh.latestVersion,
