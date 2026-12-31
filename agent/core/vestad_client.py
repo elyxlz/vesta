@@ -22,7 +22,7 @@ class AgentEndpoint(tp.NamedTuple):
     token: str
 
 
-def _agent_endpoint(path: str) -> AgentEndpoint | None:
+def agent_endpoint(path: str) -> AgentEndpoint | None:
     """The self-scoped vestad URL `/agents/{me}/{path}` plus this agent's token, or None (logged) when
     the identity env is incomplete."""
     host = os.environ["BOX_HOST"] if "BOX_HOST" in os.environ else ""
@@ -45,7 +45,7 @@ async def _request_lifecycle(action: str, *, reason: lifecycle.RestartReason | N
     """POST /agents/{me}/{action} to vestad (action = "restart" | "stop"). Returns True when vestad
     accepted it — including the connection being cut mid-request, the expected path once vestad
     starts tearing the container down — and False only when vestad could not be reached at all."""
-    endpoint = _agent_endpoint(action)
+    endpoint = agent_endpoint(action)
     if endpoint is None:
         return False
     url, token = endpoint
@@ -79,7 +79,7 @@ async def fetch_user_devices() -> pyd.JsonValue:
     """GET /agents/{me}/devices: every device the user has, with what each reported about itself (its
     IANA timezone; on a phone that shares it, its position plus the macro place). None (logged) when
     vestad cannot answer, so the caller reports that instead of guessing."""
-    endpoint = _agent_endpoint("devices")
+    endpoint = agent_endpoint("devices")
     if endpoint is None:
         return None
     url, token = endpoint

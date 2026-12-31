@@ -658,9 +658,18 @@ def _openai_sdk_settings(provider: cfg.OpenAIConfig, state: vm.State) -> _SDKSet
     return env, _adaptive_thinking()
 
 
-def _claude_sdk_settings(provider: cfg.ClaudeConfig) -> _SDKSettings:
+def _claude_sdk_settings(provider: cfg.ClaudeConfig, state: vm.State) -> _SDKSettings:
     chosen = provider.max_context_tokens
     env = _context_cap_env(chosen) if chosen is not None else {}
+    if cfg.claude_token_held_by_gateway():
+        if state.claude_relay_url is None:
+            raise RuntimeError("Claude relay not started before building client options")
+        env["ANTHROPIC_BASE_URL"] = state.claude_relay_url
+        # With a base URL of its own, the CLI runs its background calls on the main model unless told.
+        auxiliary_model = cfg.provider_auxiliary_model(provider.kind)
+        if auxiliary_model is None:
+            raise RuntimeError(f"provider catalog has no auxiliary model for {provider.kind}")
+        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = auxiliary_model
     return env, provider.thinking
 
 
@@ -674,7 +683,7 @@ def _provider_sdk_settings(provider: cfg.Provider, state: vm.State) -> _SDKSetti
         return _kimi_sdk_settings(provider)
     if isinstance(provider, cfg.OpenAIConfig):
         return _openai_sdk_settings(provider, state)
-    return _claude_sdk_settings(provider)
+    return _claude_sdk_settings(provider, state)
 
 
 def _harness_model(provider: cfg.Provider) -> str:

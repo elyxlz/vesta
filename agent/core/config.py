@@ -105,7 +105,7 @@ class _ProviderCatalogEntry(pyd.BaseModel):
                 raise ValueError("live model catalogs cannot declare a static default")
         elif self.default_model not in self.models:
             raise ValueError("default_model must be present in models")
-        if self.auxiliary_model is not None and (not isinstance(self.models, list) or self.auxiliary_model not in self.models):
+        if self.auxiliary_model is not None and isinstance(self.models, list) and self.auxiliary_model not in self.models:
             raise ValueError("auxiliary_model must be present in fixed models")
         unknown_contexts = set(self.context_by_model) - set(self.models if isinstance(self.models, list) else [])
         if unknown_contexts:
@@ -373,6 +373,15 @@ def read_claude_oauth() -> "ClaudeOAuth | None":
         logger.error(f"credentials file {CREDENTIALS_PATH} unreadable ({exc}); ignoring it")
         return None
     return None
+
+
+# The access token that stands in the credentials file while the gateway holds the real one.
+CLAUDE_TOKEN_HELD_BY_GATEWAY = "held-by-gateway"
+
+
+def claude_token_held_by_gateway() -> bool:
+    oauth = read_claude_oauth()
+    return oauth is not None and oauth.access_token == CLAUDE_TOKEN_HELD_BY_GATEWAY
 
 
 # The provider config is a discriminated union by `kind` — it carries the shape invariants (key-backed

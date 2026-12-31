@@ -39,6 +39,7 @@ from aiohttp import web
 
 from . import claude_models, provider_setup
 from .config import (
+    CLAUDE_TOKEN_HELD_BY_GATEWAY,
     ClaudeConfig,
     KeyProviderKind,
     VestaConfig,
@@ -435,13 +436,17 @@ async def _personalities_handler(_request: web.Request) -> web.Response:
     return web.json_response(catalog)
 
 
-async def _provider_models_handler(_request: web.Request) -> web.Response:
+async def _provider_models_handler(request: web.Request) -> web.Response:
     """The signed-in Claude account's live model catalog, for the settings model picker."""
     token = await asyncio.to_thread(claude_models.read_claude_access_token)
     if token is None:
         return web.json_response({"error": "no claude credentials"}, status=409)
+    state: State = request.app["state"]
+    if token == CLAUDE_TOKEN_HELD_BY_GATEWAY and state.claude_relay_url is None:
+        return web.json_response({"error": "restart the agent to use its new sign-in"}, status=409)
+    relay_url = state.claude_relay_url if token == CLAUDE_TOKEN_HELD_BY_GATEWAY else None
     try:
-        models = await claude_models.fetch_claude_models(token)
+        models = await claude_models.fetch_claude_models(token, relay_url=relay_url)
     # ValueError covers a malformed 200 body: pydantic ValidationError and json.JSONDecodeError.
     except (_aiohttp.ClientError, TimeoutError, ValueError) as exc:
         logger.error("claude models fetch failed: %s", exc)

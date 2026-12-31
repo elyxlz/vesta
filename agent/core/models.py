@@ -96,6 +96,9 @@ class State:
     # so requests can be rewritten for prompt-cache hits. Both set once at boot.
     openrouter_proxy_url: str | None = None
     cache_proxy_runner: AppRunner | None = None
+    # Loopback relay to vestad, set while the gateway holds the Claude sign-in (claude_relay.py).
+    claude_relay_url: str | None = None
+    claude_relay_runner: AppRunner | None = None
     # ChatGPT subscription bridge: an external Anthropic-compatible proxy scoped to this agent.
     # It binds a private loopback port and reads refreshable OAuth from the agent data directory.
     codex_proxy_url: str | None = None

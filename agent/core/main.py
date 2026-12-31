@@ -149,6 +149,8 @@ async def run_vesta(
         await state.ws_runner.cleanup()
     if state.cache_proxy_runner is not None:
         await state.cache_proxy_runner.cleanup()
+    if state.claude_relay_runner is not None:
+        await state.claude_relay_runner.cleanup()
     state.event_bus.close()
     logger.shutdown("sweet dreams!")
     return crashed

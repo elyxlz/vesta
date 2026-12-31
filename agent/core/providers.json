@@ -7,6 +7,7 @@
       "auth_kind": "claude_oauth",
       "models": "live",
       "default_model": null,
+      "auxiliary_model": "claude-haiku-5-5",
       "context": {
         "default": 1000000,
         "max": 1000000,

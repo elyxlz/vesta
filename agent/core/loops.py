@@ -14,6 +14,7 @@ from watchfiles import Change, awatch
 from . import config as cfg
 from . import lifecycle, logger, notification_interrupt_policy, state_store, vestad_client
 from . import models as vm
+from .claude_relay import start_claude_relay
 from .client import (
     SDK_ERRORS,
     QueryNotDeliveredError,
@@ -447,6 +448,8 @@ async def message_processor(queue: asyncio.Queue[vm.QueuedTurn], *, state: vm.St
             await start_cache_proxy(config, state)
     elif isinstance(config.provider, cfg.OpenAIConfig):
         await start_codex_proxy(config, state)
+    elif isinstance(config.provider, cfg.ClaudeConfig) and cfg.claude_token_held_by_gateway():
+        await start_claude_relay(state)
     async with client_session(state=state, config=config):
         while not state.shutdown_event.is_set():
             try:

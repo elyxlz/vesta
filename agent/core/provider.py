@@ -24,6 +24,7 @@ from .config import (
     VestaConfig,
     ZaiConfig,
     atomic_write_text,
+    claude_token_held_by_gateway,
     codex_proxy_auth_path,
     config_store_path,
     config_write_lock,
@@ -169,6 +170,10 @@ def _clear_inactive_credentials(kind: ProviderStatusKind) -> None:
         CREDENTIALS_PATH.unlink(missing_ok=True)
     if kind != "openai":
         codex_proxy_auth_path().unlink(missing_ok=True)
+    # The gateway holds the sign-in to keep it out of this container, so no copy beside the file stays.
+    if claude_token_held_by_gateway():
+        for copy in CREDENTIALS_PATH.parent.glob(f"{CREDENTIALS_PATH.name}.*"):
+            copy.unlink(missing_ok=True)
 
 
 def _snapshot_files(paths: tp.Iterable[pl.Path]) -> dict[pl.Path, tuple[str | None, int | None]]:
@@ -480,6 +485,8 @@ async def _claude_usage() -> Usage:
     token = _read_oauth_token()
     if token is None:
         raise UsageError("no oauth credentials")
+    if claude_token_held_by_gateway():
+        raise UsageError("the gateway holds the sign-in, and plan usage is not read through it")
     headers = {
         "Authorization": f"Bearer {token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
