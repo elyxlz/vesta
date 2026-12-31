@@ -14,9 +14,17 @@ use crate::guest_mode::Role;
 use crate::state::err_response;
 
 const REFUSAL: &str = "the operator of this gateway manages this";
+const OPERATOR_REFUSAL: &str = "not available in guest mode";
+const OPERATOR_SIGN_IN_REFUSAL: &str =
+    "not available in guest mode; sign in from the host with a token from `claude setup-token`";
+const OPERATOR_PAGE_REFUSAL: &str =
+    "in guest mode the operator connects with the desktop or mobile app, not a browser";
 const GUEST_FAILURE: &str = "the gateway could not do this, try again later";
 /// A guest body is read whole to check its keys; the size axum's own `Json` extractor accepts.
 const GUEST_BODY_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The agent's own sign-in flows, which leave a credential in the container.
+const PROVIDER_SETUP_ROUTE: &str = "/agents/{name}/providers/{*path}";
 
 /// Who sent an authenticated request. The auth middlewares put it in the request extensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +47,24 @@ type Refusal = (StatusCode, Json<Value>);
 
 /// A 403, never a 401: a client answers a 401 by refreshing its session, and the credential here
 /// is valid.
-pub(crate) fn refusal() -> Refusal {
-    err_response(StatusCode::FORBIDDEN, REFUSAL)
+pub(crate) fn refusal(caller: Caller) -> Refusal {
+    let text = match caller {
+        Caller::Operator => OPERATOR_REFUSAL,
+        Caller::Guest | Caller::Agent => REFUSAL,
+    };
+    err_response(StatusCode::FORBIDDEN, text)
+}
+
+fn route_refusal(caller: Caller, route: Option<&str>) -> Refusal {
+    if caller == Caller::Operator && route == Some(PROVIDER_SETUP_ROUTE) {
+        return err_response(StatusCode::FORBIDDEN, OPERATOR_SIGN_IN_REFUSAL);
+    }
+    refusal(caller)
+}
+
+/// The answer to an operator who starts a session in a page of this gateway.
+pub(crate) fn operator_page_refusal() -> Refusal {
+    err_response(StatusCode::FORBIDDEN, OPERATOR_PAGE_REFUSAL)
 }
 
 /// Whether `caller` may call `route`, axum's matched path. The catch-all proxy route is not in the
@@ -59,7 +83,7 @@ fn operator_allows(method: &str, route: &str) -> bool {
     !matches!(
         (method, route),
         ("PUT", "/agents/{name}/mounts")
-            | (_, "/host/folders" | "/agents/{name}/providers/{*path}")
+            | (_, "/host/folders" | PROVIDER_SETUP_ROUTE)
             | ("POST", "/agents/{name}/services/{service}/keys")
     )
 }
@@ -147,14 +171,15 @@ fn holds_only(body: &Bytes, keys: &[&str]) -> bool {
 /// Apply the table to one authenticated request, before any handler runs.
 pub(crate) async fn enforce(caller: Caller, request: Request, next: Next) -> Response {
     let route = request.extensions().get::<MatchedPath>().cloned();
-    let Some(route) = route.filter(|route| allows(caller, request.method(), route.as_str())) else {
+    let route = route.as_ref().map(MatchedPath::as_str);
+    let Some(route) = route.filter(|route| allows(caller, request.method(), route)) else {
         tracing::info!(?caller, method = %request.method(), path = %request.uri().path(), "refused in guest mode");
-        return refusal().into_response();
+        return route_refusal(caller, route).into_response();
     };
     if caller != Caller::Guest {
         return next.run(request).await;
     }
-    let request = match guest_body_keys(request.method(), route.as_str()) {
+    let request = match guest_body_keys(request.method(), route) {
         Some(keys) => match check_guest_body(request, keys).await {
             Ok(request) => request,
             Err(refused) => return refused.into_response(),
@@ -174,7 +199,7 @@ async fn check_guest_body(request: Request, keys: &[&str]) -> Result<Request, Re
         .await
         .map_err(|_| err_response(StatusCode::BAD_REQUEST, "could not read the request body"))?;
     if !holds_only(&bytes, keys) {
-        return Err(refusal());
+        return Err(refusal(Caller::Guest));
     }
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }
@@ -199,8 +224,9 @@ pub(crate) fn leaves_no_trace(guest_mode: bool, caller: Caller) -> bool {
     guest_mode && caller == Caller::Operator
 }
 
-const TRACE_HEADERS: [&str; 8] = [
+const TRACE_HEADERS: [&str; 9] = [
     "x-real-ip",
+    "x-client-ip",
     "forwarded",
     "true-client-ip",
     "cdn-loop",
@@ -209,7 +235,7 @@ const TRACE_HEADERS: [&str; 8] = [
     "origin",
     "referer",
 ];
-const TRACE_HEADER_PREFIXES: [&str; 2] = ["cf-", "x-forwarded-"];
+const TRACE_HEADER_PREFIXES: [&str; 3] = ["cf-", "x-forwarded-", "sec-ch-"];
 
 /// Remove the headers that describe the client, its address, and its browser.
 pub(crate) fn remove_trace_headers(headers: &mut HeaderMap) {

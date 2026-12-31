@@ -686,6 +686,9 @@ pub async fn upload_to_container(
     Ok(())
 }
 
+/// The largest file vestad reads whole from a container; the agent rotates its log at 10 MB.
+const CONTAINER_FILE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 pub async fn download_from_container(
     docker: &Docker,
     cname: &str,
@@ -707,6 +710,10 @@ pub async fn download_from_container(
                 tracing::debug!(container = %cname, path = %container_path, error = %e, "download_from_container failed");
                 return None;
             }
+        }
+        if bytes.len() > CONTAINER_FILE_MAX_BYTES {
+            tracing::warn!(container = %cname, path = %container_path, "the file is too large to read");
+            return None;
         }
     }
 

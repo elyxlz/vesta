@@ -35,6 +35,35 @@ const HOP_BY_HOP_HEADERS: [&str; 4] = ["host", "connection", "transfer-encoding"
 /// are the agent's, so in guest mode the answer loses it.
 const SERVICE_WORKER_SCOPE_HEADER: &str = "service-worker-allowed";
 
+/// The host a relative `Location` resolves to in `leaves_own_path`, which stands for this gateway.
+const RELATIVE_HOST: &str = "gateway.invalid";
+/// `/agents/{name}/{service}`: the path segments a redirect of a service must keep.
+const SERVICE_PATH_SEGMENTS: usize = 3;
+
+/// Whether a redirect goes to a path of this gateway outside the service that answers. A client
+/// repeats its request at the new address with its credential and its origin, so such a redirect
+/// would let a service choose a gateway route that the client then calls.
+fn leaves_own_path(location: &str, request_path: &str, own_hosts: &[String]) -> bool {
+    let own_segments = request_path.split('/').skip(1).take(SERVICE_PATH_SEGMENTS);
+    // A `Location` such as `https:x` is relative only for a page of that same scheme.
+    ["http", "https"].into_iter().any(|scheme| {
+        let base = format!("{scheme}://{RELATIVE_HOST}{request_path}");
+        let Ok(target) = reqwest::Url::parse(&base).and_then(|base| base.join(location)) else {
+            return true;
+        };
+        let Some(host) = target.host_str().map(auth::host_of) else {
+            return false;
+        };
+        (host == RELATIVE_HOST || own_hosts.contains(&host))
+            && !target
+                .path()
+                .split('/')
+                .skip(1)
+                .take(SERVICE_PATH_SEGMENTS)
+                .eq(own_segments.clone())
+    })
+}
+
 /// Send the request, retrying connection failures within the bind-grace window when `grace`
 /// (registered services only; the raw agent port is up whenever its container is). The last
 /// error is handed back for diagnosis.
@@ -335,7 +364,7 @@ async fn proxy_to_agent(
     if let Some(role) = role.filter(|_| state.env_config.guest_mode && resolved.is_none()) {
         if !guest_access::may_reach_agent_api(role, request.method(), &path) {
             tracing::info!(?role, path = %request.uri().path(), "refused in guest mode");
-            return Err(guest_access::refusal());
+            return Err(guest_access::refusal(role.into()));
         }
     }
 
@@ -632,6 +661,7 @@ async fn forward_http_to_container(
     bind_grace: bool,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let (parts, body) = request.into_parts();
+    let own_hosts = auth::own_hosts(&parts.headers, &parts.uri, &auth::public_urls(&state.env_config));
     let url = build_target_url("http", target.host, target.port, target.path);
 
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
@@ -680,6 +710,15 @@ async fn forward_http_to_container(
 
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let location = upstream.headers().get(axum::http::header::LOCATION);
+    if let Some(location) = location.filter(|_| status.is_redirection()) {
+        if leaves_own_path(&String::from_utf8_lossy(location.as_bytes()), parts.uri.path(), &own_hosts) {
+            return Err(err_response(
+                StatusCode::BAD_GATEWAY,
+                "the service redirects to another path of this gateway; it may redirect only below its own path or to another host",
+            ));
+        }
+    }
     let mut builder = Response::builder().status(status);
     for (name, value) in upstream.headers() {
         let n = name.as_str().to_ascii_lowercase();

@@ -41,6 +41,15 @@ pub(crate) fn prune_expired(map: &mut HashMap<String, RefreshFamily>, now: u64) 
     map.retain(|_, f| f.exp > now);
 }
 
+/// The client that dials agents. An agent chooses what its service answers, so a followed redirect
+/// would make the host dial an address of the agent's choice: every redirect stays an answer.
+fn agent_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("a client with no TLS files or proxy of its own always builds")
+}
+
 /// Path of the persisted registry (small JSON in the config dir).
 fn refresh_store_path(config_dir: &Path) -> std::path::PathBuf {
     config_dir.join("refresh-tokens.json")
@@ -106,7 +115,7 @@ pub struct AppState {
     /// Per-connection client presence fed by the `/sync` socket. Read by the mobile push path to
     /// suppress a push while any client is focused, and fanned to sessions for return-to-focus.
     pub(crate) presence: Arc<crate::sync::Presence>,
-    /// The durable, uncapped log of user-facing notifications, appended by every
+    /// The durable log of user-facing notifications, appended by every
     /// `UserNotifier::notify` and paged by `GET /notifications`.
     pub(crate) user_notification_log: Arc<crate::user_notification_log::UserNotificationLog>,
     /// Which agents have been told which device zone or place, so each change is delivered once.
@@ -157,7 +166,7 @@ impl AppState {
         // is moved into the struct below.
         let refresh_live = load_refresh_live(&env_config.config_dir);
         let service_keys = crate::service_keys::load_store(&env_config.config_dir);
-        let http_client = reqwest::Client::new();
+        let http_client = agent_http_client();
         let presence = Arc::new(crate::sync::Presence::new());
         let device_registry = Arc::new(crate::device_registry::DeviceRegistry::load(&env_config.config_dir));
         let user_notification_log = Arc::new(

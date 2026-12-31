@@ -456,7 +456,7 @@ fn session_response(api_key: &str, jti: &str, fam: &str) -> SessionResponse {
 type SessionError = (StatusCode, Json<serde_json::Value>);
 
 /// The host of a `host[:port]`, normalized so that two spellings of one host compare equal.
-fn host_of(authority: &str) -> String {
+pub(crate) fn host_of(authority: &str) -> String {
     let host = match authority.rsplit_once(':') {
         Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
         _ => authority,
@@ -469,18 +469,27 @@ fn url_host(url: &str) -> Option<String> {
     uri.authority().map(|authority| host_of(authority.host()))
 }
 
-/// Whether a page this gateway serves sent the request, read from the `Origin` that a browser
-/// always sends with a POST and a page cannot change. One that names no host counts as such a page.
-fn from_own_page(headers: &HeaderMap, uri: &axum::http::Uri, public_urls: &[Option<&str>]) -> bool {
+pub(crate) fn public_urls(env_config: &crate::docker::AgentEnvConfig) -> [Option<&str>; 2] {
+    [env_config.vestad_tunnel.as_deref(), env_config.vestad_lan_url.as_deref()]
+}
+
+/// Every host this gateway is known by for one request: the one the client named and the public ones.
+pub(crate) fn own_hosts(headers: &HeaderMap, uri: &axum::http::Uri, public_urls: &[Option<&str>]) -> Vec<String> {
     let request_host = headers
         .get(axum::http::header::HOST)
         .and_then(|host| host.to_str().ok())
         .map(host_of);
-    let own_hosts: Vec<String> = request_host
+    request_host
         .into_iter()
         .chain(uri.authority().map(|authority| host_of(authority.host())))
         .chain(public_urls.iter().flatten().filter_map(|url| url_host(url)))
-        .collect();
+        .collect()
+}
+
+/// Whether a page this gateway serves sent the request, read from the `Origin` that a browser
+/// always sends with a POST and a page cannot change. One that names no host counts as such a page.
+fn from_own_page(headers: &HeaderMap, uri: &axum::http::Uri, public_urls: &[Option<&str>]) -> bool {
+    let own_hosts = own_hosts(headers, uri, public_urls);
     headers
         .get_all(axum::http::header::ORIGIN)
         .iter()
@@ -505,16 +514,12 @@ fn check_session_origin(
     headers: &HeaderMap,
     uri: &axum::http::Uri,
 ) -> Result<(), SessionError> {
-    let public_urls = [
-        state.env_config.vestad_tunnel.as_deref(),
-        state.env_config.vestad_lan_url.as_deref(),
-    ];
     if state.env_config.guest_mode
         && role == Role::Operator
-        && from_own_page(headers, uri, &public_urls)
+        && from_own_page(headers, uri, &public_urls(&state.env_config))
     {
         tracing::warn!("refused an operator session in a page of this gateway");
-        return Err(guest_access::refusal());
+        return Err(guest_access::operator_page_refusal());
     }
     Ok(())
 }

@@ -47,6 +47,8 @@ const RESERVED_SERVICE_NAMES: &[&str] = &[
 /// The one provider an agent can use in guest mode.
 const GUEST_MODE_PROVIDER: &str = "claude";
 const DEFAULT_LOG_TAIL_LINES: u64 = 500;
+/// A log line longer than this goes to the client in parts.
+const LOG_LINE_MAX_BYTES: usize = 1024 * 1024;
 
 // --- TLS cert generation ---
 
@@ -691,13 +693,26 @@ async fn agent_status_handler(
     Ok(Json(status))
 }
 
+/// The write guard of an agent that exists, so a request that names no agent stores nothing.
+async fn known_agent_guard(
+    state: &SharedState,
+    name: &str,
+) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, (StatusCode, Json<serde_json::Value>)> {
+    docker::validate_name(name).map_err(map_docker_err)?;
+    let guard = agent_write_guard(state, name).await;
+    docker::ensure_exists(&state.docker, &docker::container_name(name))
+        .await
+        .map_err(map_docker_err)?;
+    Ok(guard)
+}
+
 async fn start_agent_handler(
     State(state): State<SharedState>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     tracing::info!(name = %name, "starting agent");
     ensure_not_rebuilding(&state.rebuilding, &name)?;
-    let _guard = agent_write_guard(&state, &name).await;
+    let _guard = known_agent_guard(&state, &name).await?;
 
     {
         let mut settings = state.settings.write().await;
@@ -747,7 +762,7 @@ async fn stop_agent_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     tracing::info!(name = %name, "stopping agent");
     ensure_not_rebuilding(&state.rebuilding, &name)?;
-    let _guard = agent_write_guard(&state, &name).await;
+    let _guard = known_agent_guard(&state, &name).await?;
     // The agent exits before Docker reports the container stopped; for that window the roster
     // projects Stopped instead of the container reading's Starting, and the lifecycle push treats
     // the transition as the planned work it is.
@@ -831,7 +846,7 @@ async fn restart_agent_handler(
     // container this stops, so the loopback drops the instant rebuild_agent stops it. An inline await
     // would be cancelled before the recreate finishes, leaving the agent down (see spawn_detached).
     Box::pin(spawn_detached(async move {
-        let _guard = agent_write_guard(&state, &name).await;
+        let _guard = known_agent_guard(&state, &name).await?;
         // A vestad-performed restart (often the agent restarting itself, e.g. after the nightly
         // dream) is planned work: registering it keeps the stop/start cycle out of the lifecycle push.
         let _operation =
@@ -1248,6 +1263,9 @@ async fn logs_handler(
                         partial_line = partial_line[newline_pos + 1..].to_string();
                         yield Ok(Event::default().data(line));
                     }
+                    if partial_line.len() > LOG_LINE_MAX_BYTES {
+                        yield Ok(Event::default().data(std::mem::take(&mut partial_line)));
+                    }
                 }
                 Err(e) => {
                     yield Ok(Event::default().data(format!("error: {e}")));
@@ -1383,6 +1401,10 @@ struct ExecResult {
     exit_code: i64,
 }
 
+/// The most output vestad reads whole from a command in a container; the largest real one lists
+/// the files of an agent's home.
+const EXEC_OUTPUT_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 async fn docker_exec_capture(
     docker: &bollard::Docker,
     cname: &str,
@@ -1413,6 +1435,7 @@ async fn docker_exec_capture(
 
     let mut stdout: Vec<u8> = Vec::new();
     let mut stderr = String::new();
+    let mut received = 0;
 
     if let bollard::exec::StartExecResults::Attached {
         mut output,
@@ -1427,7 +1450,12 @@ async fn docker_exec_capture(
         drop(input);
 
         while let Some(chunk) = output.next().await {
-            match chunk.map_err(|e| e.to_string())? {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            received += chunk.as_ref().len();
+            if received > EXEC_OUTPUT_MAX_BYTES {
+                return Err(format!("the command printed more than {EXEC_OUTPUT_MAX_BYTES} bytes"));
+            }
+            match chunk {
                 bollard::container::LogOutput::StdOut { message } => {
                     stdout.extend_from_slice(&message);
                 }
@@ -1787,6 +1815,12 @@ fn resolve_public(requested: Option<bool>, cached: Option<ServiceEntry>) -> bool
 const USER_NOTIFICATION_TITLE_MAX_CHARS: usize = 120;
 const USER_NOTIFICATION_BODY_MAX_CHARS: usize = 180;
 
+/// What one agent may register, far above what any agent runs.
+const SERVICE_NAME_MAX_BYTES: usize = 128;
+const SERVICES_PER_AGENT_MAX: usize = 1000;
+/// The longest label of a service key.
+const SERVICE_KEY_LABEL_MAX_BYTES: usize = 1024;
+
 #[derive(Deserialize)]
 struct UserNotificationBody {
     kind: String,
@@ -1823,6 +1857,26 @@ async fn user_notification_handler(
     Ok(ok_json())
 }
 
+/// Whether an agent with `registered` services may register `service_name` beside them.
+fn check_new_service(
+    service_name: &str,
+    registered: usize,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if service_name.len() > SERVICE_NAME_MAX_BYTES {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            &format!("a service name has at most {SERVICE_NAME_MAX_BYTES} bytes"),
+        ));
+    }
+    if registered >= SERVICES_PER_AGENT_MAX {
+        return Err(err_response(
+            StatusCode::CONFLICT,
+            &format!("this agent already has {registered} services; unregister some first"),
+        ));
+    }
+    Ok(())
+}
+
 async fn register_service_handler(
     State(state): State<SharedState>,
     Path(name): Path<String>,
@@ -1854,6 +1908,10 @@ async fn register_service_handler(
         .get(&name)
         .and_then(|services| services.get(&service_name))
         .copied();
+    if cached_entry.is_none() {
+        let registered = settings.services.get(&name).map_or(0, HashMap::len);
+        check_new_service(&service_name, registered)?;
+    }
     let port = port_for_registration(cached_entry.map(|entry| entry.port), &settings.services, &name)
         .ok_or_else(no_free_ports_err)?;
     let public = resolve_public(body.public, cached_entry);
@@ -1965,11 +2023,23 @@ async fn mint_service_key_handler(
             "ttl_secs must be greater than 0; omit it for the default, or pass never_expires",
         ));
     }
+    if body.label.as_ref().is_some_and(|label| label.len() > SERVICE_KEY_LABEL_MAX_BYTES) {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            &format!("a label has at most {SERVICE_KEY_LABEL_MAX_BYTES} bytes"),
+        ));
+    }
     require_registered_service(&state, &name, &service).await?;
 
     let mut store = state.service_keys.write().await;
-    let (info, secret) = store.mint(&name, &service, body.label, expires_at, now);
     store.prune_expired(now);
+    if store.count(&name) >= crate::service_keys::KEYS_PER_AGENT_MAX {
+        return Err(err_response(
+            StatusCode::CONFLICT,
+            &format!("agent '{name}' has too many service keys; revoke some first"),
+        ));
+    }
+    let (info, secret) = store.mint(&name, &service, body.label, expires_at, now);
     crate::service_keys::save_store(&state.env_config.config_dir, &store);
     tracing::info!(agent = %name, service = %service, id = %info.id, expires_at = ?info.expires_at, "service key minted");
     Ok(Json(MintServiceKeyResponse {
@@ -3530,10 +3600,18 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::{
-        allocate_service_port, ensure_not_rebuilding, ephemeral_port_high, port_for_registration,
+        allocate_service_port, check_new_service, ensure_not_rebuilding, ephemeral_port_high, port_for_registration,
         resolve_public, spawn_pipeline_sse, truncate_chars, RegisterServiceBody, SERVICE_PORT_MAX,
         SERVICE_PORT_MIN,
     };
+
+    #[test]
+    fn a_new_service_needs_a_short_name_and_a_free_place() {
+        let status = |name: &str, registered| check_new_service(name, registered).map_err(|(status, _)| status.as_u16());
+        assert_eq!(status(&"n".repeat(128), 999), Ok(()));
+        assert_eq!(status(&"n".repeat(129), 0), Err(400));
+        assert_eq!(status("page", 1000), Err(409));
+    }
 
     #[test]
     fn truncate_chars_cuts_on_char_boundaries_with_an_ellipsis() {

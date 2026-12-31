@@ -20,6 +20,9 @@ const SET_TIMEOUT: Duration = Duration::from_secs(10);
 /// Models API with a 15s budget (`claude_models.py`), so the relay must outlast it.
 const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The largest answer vestad reads whole from an agent; a real one is a few kilobytes.
+const ANSWER_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// The agent's `GET /status`: the readiness slice vestad needs to gate Alive vs `SettingUp` vs
 /// `NotAuthenticated`. Distinct from the provider config it relays to the app via `GET /provider`.
 #[derive(Deserialize, Debug)]
@@ -136,9 +139,10 @@ impl<'a> AgentProvider<'a> {
         if !resp.status().is_success() {
             return Err(format!("agent {label} returned HTTP {}", resp.status()));
         }
-        resp.json()
+        let body = read_answer(resp)
             .await
-            .map_err(|e| format!("agent {label} parse failed: {e}"))
+            .map_err(|e| format!("agent {label} read failed: {e}"))?;
+        serde_json::from_slice(&body).map_err(|e| format!("agent {label} parse failed: {e}"))
     }
 
     /// Shared body for the write endpoints: send `method path` with the agent token and an optional
@@ -170,7 +174,8 @@ impl<'a> AgentProvider<'a> {
         if status.is_success() {
             return Ok(());
         }
-        let body_text = resp.text().await.unwrap_or_default();
+        let body = read_answer(resp).await.unwrap_or_default();
+        let body_text = String::from_utf8_lossy(&body);
         Err(format!("agent {path} returned HTTP {status}: {body_text}"))
     }
 
@@ -184,6 +189,17 @@ impl<'a> AgentProvider<'a> {
             )),
         }
     }
+}
+
+async fn read_answer(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > ANSWER_MAX_BYTES {
+            return Err(format!("the answer is larger than {ANSWER_MAX_BYTES} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]

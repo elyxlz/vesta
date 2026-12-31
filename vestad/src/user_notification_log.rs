@@ -1,9 +1,10 @@
-//! The durable, uncapped log of user-facing notifications: every notification
+//! The durable log of user-facing notifications: every notification
 //! `UserNotifier::notify` delivers is appended here, one JSON line per entry
 //! (`user-notifications.jsonl` beside `settings.json`), so appends stay O(1)
 //! forever. The whole log is held in memory (entries are small and a personal
-//! gateway produces a handful a day), pages serve from memory newest-first,
-//! and the file is only ever appended, never rewritten.
+//! gateway produces a handful a day) and pages serve from memory newest-first.
+//! `LOG_MAX_BYTES` bounds it: past that, the oldest half goes and the file is
+//! rewritten once.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,9 @@ use crate::time_utils::now_epoch_secs;
 
 const LOG_FILE: &str = "user-notifications.jsonl";
 const SEEN_FILE: &str = "user-notifications-seen";
+
+/// Years of entries at a hundred a day.
+const LOG_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The log and its seen mark, for `guest_mode` to delete while no vestad runs.
 pub(crate) fn store_files(config_dir: &Path) -> [PathBuf; 2] {
@@ -34,10 +38,18 @@ pub(crate) struct LoggedUserNotification {
 }
 
 #[derive(Debug)]
+struct Entries {
+    list: Vec<LoggedUserNotification>,
+    /// The size of the file.
+    bytes: u64,
+}
+
+#[derive(Debug)]
 pub(crate) struct UserNotificationLog {
     path: PathBuf,
     seen_path: PathBuf,
-    entries: Mutex<Vec<LoggedUserNotification>>,
+    max_bytes: u64,
+    entries: Mutex<Entries>,
     seen_at: AtomicU64,
 }
 
@@ -46,20 +58,25 @@ impl UserNotificationLog {
     /// (a torn final write) is skipped rather than poisoning the rest. The seen
     /// watermark loads from its sidecar; missing or unreadable is 0 (nothing seen).
     pub(crate) fn load(config_dir: &Path) -> Self {
+        Self::load_with_limit(config_dir, LOG_MAX_BYTES)
+    }
+
+    fn load_with_limit(config_dir: &Path, max_bytes: u64) -> Self {
         let path = config_dir.join(LOG_FILE);
-        let entries = match std::fs::read_to_string(&path) {
-            Ok(content) => content
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let entries = Entries {
+            list: content
                 .lines()
                 .filter_map(|line| serde_json::from_str::<LoggedUserNotification>(line).ok())
                 .collect(),
-            Err(_) => Vec::new(),
+            bytes: content.len() as u64,
         };
         let seen_path = config_dir.join(SEEN_FILE);
         let seen_at = std::fs::read_to_string(&seen_path)
             .ok()
             .and_then(|content| content.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        Self { path, seen_path, entries: Mutex::new(entries), seen_at: AtomicU64::new(seen_at) }
+        Self { path, seen_path, max_bytes, entries: Mutex::new(entries), seen_at: AtomicU64::new(seen_at) }
     }
 
     /// The feed's seen watermark: unix seconds of the user's last catch-up, 0 before the first.
@@ -83,7 +100,7 @@ impl UserNotificationLog {
     /// The newest logged entry's delivery stamp, `None` on an empty log.
     pub(crate) fn last_at(&self) -> Option<u64> {
         let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.last().map(|entry| entry.at)
+        entries.list.last().map(|entry| entry.at)
     }
 
     /// Append one delivered notification, assigning the next monotonic id, and return the logged
@@ -91,7 +108,7 @@ impl UserNotificationLog {
     /// best-effort: a full disk costs history, never delivery.
     pub(crate) fn append(&self, agent: &str, kind: &str, title: &str, body: String) -> LoggedUserNotification {
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::push_entry(&self.path, &mut entries, agent, kind, title, body)
+        self.push_entry(&mut entries, agent, kind, title, body)
     }
 
     /// Append unless an entry with this kind and title is already logged, the check and the
@@ -100,22 +117,22 @@ impl UserNotificationLog {
     /// Returns the new logged entry, or `None` when it was already logged.
     pub(crate) fn append_once(&self, agent: &str, kind: &str, title: &str, body: String) -> Option<LoggedUserNotification> {
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if entries.iter().any(|entry| entry.kind == kind && entry.title == title) {
+        if entries.list.iter().any(|entry| entry.kind == kind && entry.title == title) {
             return None;
         }
-        Some(Self::push_entry(&self.path, &mut entries, agent, kind, title, body))
+        Some(self.push_entry(&mut entries, agent, kind, title, body))
     }
 
     fn push_entry(
-        path: &Path,
-        entries: &mut Vec<LoggedUserNotification>,
+        &self,
+        entries: &mut Entries,
         agent: &str,
         kind: &str,
         title: &str,
         body: String,
     ) -> LoggedUserNotification {
         let entry = LoggedUserNotification {
-            id: entries.last().map_or(1, |last| last.id + 1),
+            id: entries.list.last().map_or(1, |last| last.id + 1),
             at: now_epoch_secs(),
             agent: agent.to_string(),
             kind: kind.to_string(),
@@ -127,16 +144,36 @@ impl UserNotificationLog {
                 let written = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(path)
+                    .open(&self.path)
                     .and_then(|mut file| writeln!(file, "{line}"));
-                if let Err(error) = written {
-                    tracing::warn!(%error, "could not persist a user notification; kept in memory only");
+                match written {
+                    Ok(()) => entries.bytes += line.len() as u64 + 1,
+                    Err(error) => tracing::warn!(%error, "could not persist a user notification; kept in memory only"),
                 }
             }
             Err(error) => tracing::warn!(%error, "could not serialize a user notification"),
         }
-        entries.push(entry.clone());
+        entries.list.push(entry.clone());
+        if entries.bytes > self.max_bytes {
+            self.drop_oldest_half(entries);
+        }
         entry
+    }
+
+    fn drop_oldest_half(&self, entries: &mut Entries) {
+        entries.list.drain(..entries.list.len() / 2);
+        let content: String = entries
+            .list
+            .iter()
+            .filter_map(|entry| serde_json::to_string(entry).ok())
+            .map(|line| line + "\n")
+            .collect();
+        let tmp = self.path.with_extension("tmp");
+        let written = std::fs::write(&tmp, &content).and_then(|()| std::fs::rename(&tmp, &self.path));
+        match written {
+            Ok(()) => entries.bytes = content.len() as u64,
+            Err(error) => tracing::warn!(%error, "could not shorten the user notification log"),
+        }
     }
 
     /// A newest-first page: entries with id below `before` (all when `None`),
@@ -145,6 +182,7 @@ impl UserNotificationLog {
     pub(crate) fn page(&self, before: Option<u64>, limit: usize) -> Vec<LoggedUserNotification> {
         let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         entries
+            .list
             .iter()
             .rev()
             .filter(|entry| before.is_none_or(|cursor| entry.id < cursor))
@@ -184,6 +222,24 @@ mod tests {
         reloaded.append("aria", "message", "aria", "after restart".to_string());
         let ids: Vec<u64> = reloaded.page(None, 10).iter().map(|entry| entry.id).collect();
         assert_eq!(ids, vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn a_full_log_drops_its_oldest_entries_and_keeps_the_numbering() {
+        const MAX_BYTES: u64 = 10_000;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let log = UserNotificationLog::load_with_limit(directory.path(), MAX_BYTES);
+        for _ in 0..500 {
+            log.append("aria", "message", "aria", "hi".to_string());
+            let size = std::fs::metadata(directory.path().join(LOG_FILE)).expect("log file").len();
+            assert!(size <= MAX_BYTES, "{size}");
+        }
+        let kept = log.page(None, 500);
+        assert_eq!(kept[0].id, 500);
+        assert!((10..500).contains(&kept.len()), "{}", kept.len());
+        let reloaded = UserNotificationLog::load_with_limit(directory.path(), MAX_BYTES);
+        assert_eq!(reloaded.page(None, 500), kept);
+        assert_eq!(reloaded.append("aria", "message", "aria", "next".to_string()).id, 501);
     }
 
     #[test]

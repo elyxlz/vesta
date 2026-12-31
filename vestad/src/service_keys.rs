@@ -14,6 +14,9 @@ const SERVICE_KEY_ID_BYTES: usize = 8;
 /// Lifetime of a minted key when the caller does not ask for one, so a key the agent
 /// mints and forgets ages out instead of living forever.
 pub(crate) const DEFAULT_KEY_TTL_SECS: u64 = 30 * 86_400;
+/// The most live keys one agent may hold. The apps mint one for each page they open, so a real
+/// agent stays in the hundreds.
+pub(crate) const KEYS_PER_AGENT_MAX: usize = 10_000;
 /// Permissions for the store file on disk.
 const OWNER_ONLY_FILE_MODE: u32 = 0o600;
 
@@ -97,6 +100,11 @@ impl ServiceKeyStore {
             .or_default()
             .push(key);
         (info, secret)
+    }
+
+    /// How many keys the agent holds over all its services.
+    pub(crate) fn count(&self, agent: &str) -> usize {
+        self.by_agent.get(agent).map_or(0, |services| services.values().map(Vec::len).sum())
     }
 
     /// Drop the key with this id. False when no such key exists, so revoke is idempotent.

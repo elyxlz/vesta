@@ -29,6 +29,7 @@ const SERVICE: &str = "dashboard";
 const TUNNEL_URL: &str = "https://calm-otter.example.com";
 const LAN_URL: &str = "https://192.0.2.7:7860";
 const REFUSAL: &str = "the operator of this gateway manages this";
+const OPERATOR_REFUSAL: &str = "not available in guest mode";
 const CATCH_ALL: &str = "/agents/{name}/{*path}";
 /// A sign-in with this model fails in the fake agent.
 pub(crate) const REFUSED_MODEL: &str = "no-such-model";
@@ -438,6 +439,10 @@ fn refused() -> (u16, Value) {
     (403, json!({ "error": REFUSAL }))
 }
 
+fn refused_to_operator() -> (u16, Value) {
+    (403, json!({ "error": OPERATOR_REFUSAL }))
+}
+
 fn concrete(route: &str) -> String {
     route
         .replace("{name}", AGENT)
@@ -459,7 +464,15 @@ async fn every_closed_route_refuses_through_the_real_router() {
         let path = concrete(route);
         for (letter, key) in [('G', GUEST_KEY), ('G', guest_session.as_str()), ('O', OPERATOR_KEY)] {
             if !who.contains(letter) {
-                assert_eq!(rig.send(method, &path, key, json!({})).await, refused(), "{letter} {method} {route}");
+                let expected = match (letter, *route) {
+                    ('G', _) => refused(),
+                    (_, "/agents/{name}/providers/{*path}") => {
+                        let hint = "sign in from the host with a token from `claude setup-token`";
+                        (403, json!({ "error": format!("{OPERATOR_REFUSAL}; {hint}") }))
+                    }
+                    _ => refused_to_operator(),
+                };
+                assert_eq!(rig.send(method, &path, key, json!({})).await, expected, "{letter} {method} {route}");
             }
         }
         if !who.contains('A') {
@@ -711,7 +724,10 @@ async fn a_failure_of_the_gateway_reaches_a_guest_without_its_text() {
 
 // --- Services ---
 
-const CLIENT_HEADERS: [(&str, &str); 14] = [
+const CLIENT_HEADERS: [(&str, &str); 17] = [
+    ("x-client-ip", "192.0.2.1"),
+    ("sec-ch-ua", "Browser"),
+    ("sec-ch-ua-platform", "System"),
     ("cf-connecting-ip", "192.0.2.1"),
     ("cf-ipcountry", "IT"),
     ("x-forwarded-for", "192.0.2.1"),
@@ -785,7 +801,7 @@ async fn a_service_cannot_widen_the_scope_of_its_worker_in_guest_mode() {
 async fn a_guest_can_make_a_key_for_their_dashboard_and_the_operator_cannot() {
     let rig = rig(true).await;
     let path = format!("/agents/{AGENT}/services/{SERVICE}/keys");
-    assert_eq!(rig.send("POST", &path, OPERATOR_KEY, json!({})).await, refused());
+    assert_eq!(rig.send("POST", &path, OPERATOR_KEY, json!({})).await, refused_to_operator());
     let (status, body) = rig.send("POST", &path, GUEST_KEY, json!({})).await;
     assert_eq!(status, 200);
     let key = body["key"].as_str().expect("a key");
@@ -841,7 +857,10 @@ async fn a_page_of_the_gateway_starts_no_operator_session() {
     ];
     for origin in ["null", own.as_str(), TUNNEL_URL, LAN_URL] {
         for (path, body, key) in &mints {
-            assert_eq!(rig.session(path, body.clone(), *key, Some(origin)).await, refused(), "{path} {origin}");
+            let (status, answer) = rig.session(path, body.clone(), *key, Some(origin)).await;
+            assert_eq!(status, 403, "{path} {origin}");
+            let text = "in guest mode the operator connects with the desktop or mobile app, not a browser";
+            assert_eq!(answer, json!({ "error": text }));
         }
         let (status, _) = rig.session("/auth/session", json!({"api_key": GUEST_KEY}), None, Some(origin)).await;
         assert_eq!(status, 200, "a guest may use {origin}");
@@ -1019,4 +1038,144 @@ async fn with_the_mode_off_the_operator_sees_and_does_what_they_did_before() {
         }
     }
     assert_eq!(rig.state.device_registry.snapshot().len(), 1);
+}
+
+// --- What a service answers and stores ---
+
+async fn redirecting_service(status: StatusCode, location: String) -> u16 {
+    listen(Router::new().fallback(move || {
+        let location = location.clone();
+        async move { (status, [("location", location)]) }
+    }))
+    .await
+}
+
+async fn register(rig: &Rig, service: &str, port: u16) {
+    let mut settings = rig.state.settings.write().await;
+    let services = settings.services.get_mut(AGENT).expect("the agent's services");
+    services.insert(service.into(), ServiceEntry { port, public: false });
+}
+
+/// The rig's own client would follow a redirect itself.
+fn client_that_follows_nothing() -> reqwest::Client {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("client")
+}
+
+#[tokio::test]
+async fn a_redirect_reaches_the_caller_and_the_host_never_follows_it() {
+    let hits: Record = Arc::default();
+    let target_port = listen(Router::new().fallback(fake_agent).with_state(hits.clone())).await;
+    let target = format!("http://localhost:{target_port}/private");
+    for guest_mode in [true, false] {
+        let rig = rig(guest_mode).await;
+        register(&rig, "moved", redirecting_service(StatusCode::TEMPORARY_REDIRECT, target.clone()).await).await;
+        let url = format!("http://127.0.0.1:{}/agents/{AGENT}/moved/x", rig.port);
+        for method in [Method::GET, Method::POST] {
+            let request = client_that_follows_nothing().request(method, &url).bearer_auth(OPERATOR_KEY);
+            let response = request.body("content").send().await.expect("an answer");
+            assert_eq!(response.status(), 307);
+            assert_eq!(response.headers()["location"], target.as_str());
+        }
+        let socket = format!("ws://127.0.0.1:{}/agents/{AGENT}/moved/x?token={OPERATOR_KEY}", rig.port);
+        let (mut socket, _) = tokio_tungstenite::connect_async(socket).await.expect("open the socket");
+        assert_eq!(next_frame(&mut socket).await, None);
+
+        let api = redirecting_service(StatusCode::TEMPORARY_REDIRECT, target.clone()).await;
+        docker::write_agent_env_file(&rig.state.env_config, AGENT, api, AGENT_TOKEN).expect("env file");
+        let provider = format!("/agents/{AGENT}/provider");
+        assert_eq!(rig.get(&provider, OPERATOR_KEY).await.0, 502);
+        assert!(rig.send("PATCH", &provider, OPERATOR_KEY, json!({"model": "opus"})).await.0 >= 400);
+    }
+    assert!(hits.lock().expect("record").is_empty(), "the host dialed the address of the service");
+}
+
+#[tokio::test]
+async fn a_redirect_into_another_part_of_the_gateway_is_not_passed_on() {
+    let rig = rig(false).await;
+    let base = format!("http://127.0.0.1:{}/agents/{AGENT}", rig.port);
+    let below = format!("/agents/{AGENT}/moved/next");
+    let elsewhere = format!("/agents/{AGENT}/stop");
+    for (location, expected) in [
+        (below.clone(), 307),
+        ("next?x=1".into(), 307),
+        (format!("{TUNNEL_URL}{below}"), 307),
+        ("https://elsewhere.example.com/auth/session".into(), 307),
+        (elsewhere.clone(), 502),
+        ("../stop".into(), 502),
+        ("%2e%2e/stop".into(), 502),
+        (format!("{TUNNEL_URL}{elsewhere}"), 502),
+        (format!("{LAN_URL}/auth/exchange"), 502),
+        (format!("//127.0.0.1:{}/auth/exchange", rig.port), 502),
+        ("https:/auth/exchange".into(), 502),
+        ("http:/auth/exchange".into(), 502),
+        ("/".into(), 502),
+    ] {
+        register(&rig, "moved", redirecting_service(StatusCode::TEMPORARY_REDIRECT, location.clone()).await).await;
+        let request = client_that_follows_nothing().post(format!("{base}/moved/x")).bearer_auth(OPERATOR_KEY);
+        assert_eq!(answer(request).await.0, expected, "{location}");
+    }
+    register(&rig, "moved", redirecting_service(StatusCode::CREATED, elsewhere).await).await;
+    let created = client_that_follows_nothing().post(format!("{base}/moved/x")).bearer_auth(OPERATOR_KEY);
+    assert_eq!(answer(created).await.0, 201, "only a redirect moves the client");
+}
+
+#[tokio::test]
+async fn an_agent_answer_past_the_limit_is_refused_before_it_is_read_whole() {
+    const CHUNK: usize = 1024 * 1024;
+    let sent = Arc::new(Mutex::new(0_usize));
+    let counter = sent.clone();
+    let large = listen(Router::new().fallback(move || {
+        let counter = counter.clone();
+        async move {
+            axum::body::Body::from_stream(futures_util::stream::iter(0..512).map(move |_| {
+                *counter.lock().expect("count") += 1;
+                Ok::<_, std::convert::Infallible>(vec![b' '; CHUNK])
+            }))
+        }
+    }))
+    .await;
+    let rig = rig(true).await;
+    docker::write_agent_env_file(&rig.state.env_config, AGENT, large, AGENT_TOKEN).expect("env file");
+    assert_eq!(rig.get(&format!("/agents/{AGENT}/provider/models"), OPERATOR_KEY).await.0, 502);
+    assert!(*sent.lock().expect("count") < 100);
+}
+
+#[tokio::test]
+async fn what_an_agent_registers_has_a_limit() {
+    let rig = rig(false).await;
+    let post = |path: &str, body: Value| {
+        let url = format!("http://127.0.0.1:{}/agents/{AGENT}/{path}", rig.port);
+        answer(rig.http.post(url).header("x-agent-token", AGENT_TOKEN).json(&body))
+    };
+    assert_eq!(post("services", json!({"name": "n".repeat(129)})).await.0, 400);
+    let keys = format!("services/{SERVICE}/keys");
+    assert_eq!(post(&keys, json!({"label": "x".repeat(1024)})).await.0, 200);
+    assert_eq!(post(&keys, json!({"label": "x".repeat(1025)})).await.0, 400);
+
+    {
+        let mut settings = rig.state.settings.write().await;
+        let services = settings.services.get_mut(AGENT).expect("the agent's services");
+        services.extend((0..1000).map(|index| (format!("s{index}"), ServiceEntry { port: 60_999, public: false })));
+        let mut store = rig.state.service_keys.write().await;
+        for _ in 0..crate::service_keys::KEYS_PER_AGENT_MAX {
+            store.mint(AGENT, "page", None, None, 0);
+        }
+    }
+    assert_eq!(post("services", json!({"name": "one-more"})).await.0, 409);
+    assert_eq!(post(&keys, json!({})).await.0, 409);
+}
+
+#[tokio::test]
+async fn a_lifecycle_request_for_no_agent_stores_nothing() {
+    for guest_mode in [true, false] {
+        let rig = rig(guest_mode).await;
+        let long = "Not_An_Agent".repeat(500);
+        for (name, expected) in [(long.as_str(), 400), ("ghost", 404)] {
+            for action in ["start", "stop", "restart"] {
+                let path = format!("/agents/{name}/{action}");
+                assert_eq!(rig.send("POST", &path, OPERATOR_KEY, json!({})).await.0, expected, "{action}");
+            }
+        }
+        assert!(rig.state.settings.read().await.agents.is_empty());
+    }
 }
