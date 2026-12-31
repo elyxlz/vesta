@@ -31,7 +31,7 @@ from claude_agent_sdk.types import (
 from . import config as cfg
 from . import diagnostics, logger, sdk_parsing, state_store
 from . import models as vm
-from .helpers import get_constitution_path, get_memory_path
+from .helpers import get_constitution_path, get_memory_path, load_prompt
 from .provider import (
     OPENROUTER_SMALL_FAST_MODEL,
     is_terminal_provider_error,
@@ -689,6 +689,12 @@ def build_client_options(config: cfg.VestaConfig, state: vm.State) -> ClaudeAgen
     if not memory_path.exists():
         raise FileNotFoundError(f"MEMORY.md not found at {memory_path}, cannot start agent without it")
     system_prompt = memory_path.read_text()
+
+    if config.guest_mode:
+        guest_prompt = load_prompt("guest_mode", config)
+        if guest_prompt is None:
+            raise FileNotFoundError(f"guest_mode.md not found in {config.core_prompts_dir}")
+        system_prompt = f"{guest_prompt.strip()}\n\n{system_prompt}"
 
     # Constitution: a user-authored charter set from vestad and bind-mounted read-only,
     # so the agent cannot edit it. Prepend it ahead of MEMORY.md when non-empty.

@@ -478,6 +478,9 @@ def _coerce_thinking(value: object) -> object:
     return value
 
 
+_GUEST_MODE_ENV = "VESTA_GUEST_MODE"
+
+
 class VestaConfig(pyd_settings.BaseSettings):
     """Vesta agent configuration: one central config.json (nested), per-agent.
 
@@ -525,6 +528,9 @@ class VestaConfig(pyd_settings.BaseSettings):
     agent_token: pyd.SecretStr | None = None
     agent_dir: pl.Path = pyd.Field(default=_DEFAULT_AGENT_DIR)
     agent_name: str = "vesta"
+    # Identity, from the env file vestad writes: someone other than the user runs this gateway. Excluded
+    # from the dump, which also keeps it out of the config a caller can read or write.
+    guest_mode: bool = pyd.Field(default=False, validation_alias=_GUEST_MODE_ENV, exclude=True)
     # IANA timezone, owned here (not env): clients deliver it via PUT /config and main.py applies it
     # to the process once at boot (tzset). The TZ alias lets a legacy agent seed the field.
     timezone: str = pyd.Field(default="UTC", validation_alias=pyd.AliasChoices("timezone", "TZ"))
@@ -655,7 +661,7 @@ def validate_config_updates(config: "VestaConfig", data: object) -> dict[str, py
     if not isinstance(data, dict):
         raise ValueError("config body must be a JSON object")
     data = tp.cast("dict[str, pyd.JsonValue]", data)  # narrowed by the isinstance above
-    unknown = [key for key in data if key not in VestaConfig.model_fields]
+    unknown = [key for key in data if key not in VestaConfig.model_fields or VestaConfig.model_fields[key].exclude]
     if unknown:
         raise ValueError(f"not config fields: {', '.join(sorted(unknown))}")
     candidate = stored_config(config)
@@ -727,13 +733,14 @@ def load_config() -> tuple[VestaConfig, list[str]]:
             if not progressed:
                 # Bad store value or invalid field default: fall back to a default claude provider
                 # rather than crash-loop. model_construct skips validators, so build provider by hand
-                # and preserve the agent token from env so the HTTP/WS API stays authenticated.
+                # and preserve the agent token and guest mode from env, which the store does not own.
                 issues.append(f"configuration could not be validated, using all defaults: {exc}")
                 token = os.environ["AGENT_TOKEN"] if os.environ.get("AGENT_TOKEN") else None
                 return (
                     VestaConfig.model_construct(
                         provider=ClaudeConfig(oauth=read_claude_oauth()),
                         agent_token=pyd.SecretStr(token) if token is not None else None,
+                        guest_mode=_GUEST_MODE_ENV in os.environ,
                     ),
                     issues,
                 )
