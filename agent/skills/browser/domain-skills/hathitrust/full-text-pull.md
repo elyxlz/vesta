@@ -19,7 +19,8 @@ for its cookies, because Cloudflare fronts both hosts.
   links point at `https://babel.hathitrust.org/cgi/pt?id=<volume id>`.
 - The unauthenticated text-only view, `cgi/ssd?id=<volume id>&seq=<n>`, serves one page at
   a time ("You have one page at a time access to this item"). There is no anonymous
-  whole-book text there.
+  whole-book text there, and no Download accordion: that lives only on the `cgi/pt`
+  book-viewer page, which `https://hdl.handle.net/<volume id>` redirects to.
 
 ## Getting the whole volume as text
 
@@ -37,7 +38,11 @@ The working path, all inside one `browser exec`:
 1. Expand the Download accordion with a coordinate click on its header; the form
    elements only exist in the DOM once it is open.
 2. Click the "Text (.txt)" radio and the accordion's Download button. The site builds
-   the file and opens a modal.
+   the file and opens a modal. Any modal opening collapses the accordion and shifts the
+   sidebar: if a click opens the help/contact modal instead, close it, re-expand the
+   accordion, re-check both radios, and locate the panel's Download button fresh (a
+   screenshot is the cheap check; coordinates from an earlier dump can hit another
+   trigger at the same point).
 3. Read the modal's Download anchor: its href is the real endpoint,
    `https://babel.hathitrust.org/cgi/imgsrv/download/plaintext?id=<volume id>;bundle_format=text;marker=<token>;attachment=1`,
    where the marker token is issued by the server and cannot be constructed.
@@ -64,6 +69,10 @@ Positive control: the text starts with `Title:` / `Publisher:` lines and the ite
 handle (`hdl.handle.net/<volume id>`). A multi-million character volume should also
 return nonzero counts for common words; zero everywhere means the pull failed, not that
 the word is absent.
+
+`js()` returns string values raw, without JSON encoding: validate each slice against
+the exact expected length instead of JSON-parsing it, and retry the slice on a wrong or
+empty return.
 
 ## Notes that save time
 
