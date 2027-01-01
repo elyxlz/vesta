@@ -363,6 +363,7 @@ func runOneShot(command string) {
 	if err != nil {
 		failJSON("could not read the body from stdin: %v", err)
 	}
+	args = resolvePathArgs(args, "file-path")
 	output, exitCode, connected := trySocketCommand(sockPath, command, args)
 	if !connected {
 		failJSON("whatsapp daemon is not answering; run `whatsapp status`")
@@ -777,6 +778,39 @@ func cmdSendMessage(args []string, wac *WhatsAppClient) (any, error) {
 		result["delivery_warning"] = "Message contains a user@IP pattern which WhatsApp spam filters may silently drop. Use 'check-delivery' to verify delivery."
 	}
 	return result, nil
+}
+
+// resolvePathArgs makes a relative path flag absolute against this process's working directory
+// before the command is forwarded to the daemon, whose cwd is not ours. Accepts `--flag value`
+// and `--flag=value`.
+func resolvePathArgs(args []string, pathFlags ...string) []string {
+	out := slices.Clone(args)
+	for i, arg := range out {
+		name, value, inline := strings.Cut(arg, "=")
+		if !strings.HasPrefix(name, "-") || !slices.Contains(pathFlags, strings.TrimLeft(name, "-")) {
+			continue
+		}
+		at := i
+		if !inline {
+			at = i + 1
+			if at >= len(out) {
+				continue
+			}
+			value = out[at]
+		}
+		if value == "" || value == "-" || filepath.IsAbs(value) {
+			continue
+		}
+		abs, err := filepath.Abs(value)
+		if err != nil {
+			continue
+		}
+		if inline {
+			abs = name + "=" + abs
+		}
+		out[at] = abs
+	}
+	return out
 }
 
 // resolveStdinArgs replaces a `-` body value with this process's stdin, before the command is
