@@ -127,7 +127,7 @@ answer `handover_in_use`.
 Search these before inventing an approach to a site, and read only the file that matches:
 `rg "<selector or keyword>" ~/agent/skills/browser/{domain,interaction}-skills/`.
 
-- [interaction-skills/](interaction-skills/): mechanics that repeat across sites (forms and missing fields, clicking, tabs, dialogs, cross-origin iframes, screenshots, rich-text editors, Cloudflare challenges).
+- [interaction-skills/](interaction-skills/): mechanics that repeat across sites (forms and missing fields, clicking, tabs, dialogs, cross-origin iframes, screenshots, rich-text editors, Cloudflare challenges, file downloads).
 - [domain-skills/](domain-skills/): one directory per host, holding selectors, private APIs, URL patterns, and the traps found there.
 
 Map a recipe onto `browser exec` while you read it. The helpers are bound as globals already, so
