@@ -4,6 +4,7 @@ When curl gets a captcha or challenge page for a file URL (PMC, for one, serves 
 
 ```python
 import base64
+
 goto_url(url)
 wait(5)  # let the site's cookies and challenge settle
 b64 = js("""fetch(location.href, {credentials: 'include'}).then(r => r.arrayBuffer()).then(b => {
