@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	waProto "go.mau.fi/whatsmeow/binary/proto"
@@ -350,6 +351,9 @@ func (wac *WhatsAppClient) handleMessage(evt *events.Message) {
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
 
 	if content == "" && mediaType == "" {
+		if fields := unreadableFields(msg); len(fields) > 0 {
+			wac.logger.Warnf("Dropped message %s in %s: unreadable type %s", info.ID, info.Chat, strings.Join(fields, ", "))
+		}
 		return
 	}
 
