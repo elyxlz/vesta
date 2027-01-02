@@ -13,6 +13,10 @@ class Account(NamedTuple):
     account_id: str
 
 
+# msal waits without limit unless told otherwise, and the monitor polls on one thread.
+_IDENTITY_TIMEOUT_SECONDS = 30.0
+
+
 def _read_cache(cache_file: pl.Path) -> str | None:
     try:
         return cache_file.read_text()
@@ -58,7 +62,9 @@ def get_app(cache_file: pl.Path, client_id: str | None = None) -> msal.PublicCli
     if cache_content:
         cache.deserialize(cache_content)
 
-    return msal.PublicClientApplication(client_id or settings.microsoft_mcp_client_id, authority=authority, token_cache=cache)
+    return msal.PublicClientApplication(
+        client_id or settings.microsoft_mcp_client_id, authority=authority, token_cache=cache, timeout=_IDENTITY_TIMEOUT_SECONDS
+    )
 
 
 def get_token_silent(cache_file: pl.Path, scopes: list[str], *, account_id: str | None = None, client_id: str | None = None) -> str | None:
