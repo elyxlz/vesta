@@ -9,6 +9,10 @@ The base URL of the Plex Media Server, including port. Examples:
 - Same physical machine as this container: `http://$BOX_HOST:32400`
 - Remote/DNS: `https://plex.yourdomain.com`
 
+When the server's "Secure connections" setting is Required, a plain `http://` URL gets an empty reply (the connection closes with no response), and `https://<lan-ip>:32400` fails certificate verification, because the server's certificate is issued for `*.<hash>.plex.direct`, not for the IP. Use the plex.direct name instead: `https://<ip-with-dashes>.<hash>.plex.direct:32400`, e.g. `https://192-168-1-50.<hash>.plex.direct:32400`. Read `<hash>` from the certificate (`echo | openssl s_client -connect <lan-ip>:32400 2>/dev/null | openssl x509 -noout -subject`); public DNS resolves the name back to the LAN IP.
+
+A `401 Unauthorized` once connected means the token is no longer valid (signing out all devices on the account revokes it); confirm with `curl -H "X-Plex-Token: <token>" https://plex.tv/api/v2/user` and fetch a new token below.
+
 ## 2. PLEX_TOKEN
 
 An `X-Plex-Token`. Easiest way to grab one:
