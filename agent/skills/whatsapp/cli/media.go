@@ -8,13 +8,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // extractDirectPath returns the URL path + query (no host) so callers can
@@ -317,7 +320,68 @@ func extractTextContent(msg *waProto.Message) string {
 	if contact := msg.GetContactMessage(); contact != nil {
 		return formatContactCard(contact.GetDisplayName(), contact.GetVcard())
 	}
-	return ""
+	return extractRichResponseText(richResponse(msg))
+}
+
+// richResponse returns the Meta AI answer in msg, inside the wrapper a forwarded one arrives in or bare.
+func richResponse(msg *waProto.Message) *waE2E.AIRichResponseMessage {
+	if rich := msg.GetBotForwardedMessage().GetMessage().GetRichResponseMessage(); rich != nil {
+		return rich
+	}
+	return msg.GetRichResponseMessage()
+}
+
+// extractRichResponseText flattens a Meta AI answer, which carries its text, tables and code
+// as ordered submessages instead of a conversation body. Table cells are tab-separated.
+func extractRichResponseText(rich *waE2E.AIRichResponseMessage) string {
+	var parts []string
+	for _, sub := range rich.GetSubmessages() {
+		if text := strings.TrimSpace(sub.GetMessageText()); text != "" {
+			parts = append(parts, text)
+		}
+		if table := sub.GetTableMetadata(); table != nil {
+			var lines []string
+			if table.GetTitle() != "" {
+				lines = append(lines, table.GetTitle())
+			}
+			for _, row := range table.GetRows() {
+				lines = append(lines, strings.Join(row.GetItems(), "\t"))
+			}
+			parts = append(parts, strings.Join(lines, "\n"))
+		}
+		var code strings.Builder
+		for _, block := range sub.GetCodeMetadata().GetCodeBlocks() {
+			code.WriteString(block.GetCodeContent())
+		}
+		if code.Len() > 0 {
+			parts = append(parts, code.String())
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// routineFields carry no user content, so a message holding only these is dropped quietly.
+var routineFields = map[string]bool{
+	"messageContextInfo":                         true,
+	"senderKeyDistributionMessage":               true,
+	"fastRatchetKeySenderKeyDistributionMessage": true,
+	"protocolMessage":                            true,
+	"reactionMessage":                            true,
+	"encReactionMessage":                         true,
+}
+
+// unreadableFields names the populated message fields nothing here can read. Names only:
+// the log never carries message content.
+func unreadableFields(msg *waProto.Message) []string {
+	var names []string
+	msg.ProtoReflect().Range(func(field protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if name := string(field.Name()); !routineFields[name] {
+			names = append(names, name)
+		}
+		return true
+	})
+	sort.Strings(names)
+	return names
 }
 
 func formatContactCard(displayName, vcard string) string {
@@ -363,6 +427,8 @@ func messageContextInfo(msg *waProto.Message) *waProto.ContextInfo {
 		return msg.GetVideoMessage().GetContextInfo()
 	case msg.GetDocumentMessage() != nil:
 		return msg.GetDocumentMessage().GetContextInfo()
+	case richResponse(msg) != nil:
+		return richResponse(msg).GetContextInfo()
 	}
 	return nil
 }
